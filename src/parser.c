@@ -44,16 +44,12 @@ struct InitDesg {
   Obj *var;
 };
 
-// All local variable instances created during parsing are collected here
-// in declaration order.
-static ObjArray locals;
-
-// Points to the function object the parser is currently parsing.
-static Obj *current_fn;
-
-// Lists of all goto statements and labels in the curent function.
-static Node *gotos;
-static Node *labels;
+// Context for the function definition currently being parsed.
+typedef struct {
+  Obj *obj;
+  Node *gotos;
+  Node *labels;
+} FunctionContext;
 
 // Current "goto" and "continue" jump targets.
 static char *brk_label;
@@ -69,6 +65,7 @@ struct Parser {
   Token *tok;
   Scope *scope;
   int unique_id;
+  FunctionContext *fn;
 };
 
 static Token *peek(Parser *p) { return p->tok; }
@@ -404,7 +401,9 @@ static Obj *new_var(Parser *p, char *name, Type *ty, ObjKind kind) {
 
 static Obj *new_lvar(Parser *p, char *name, Type *ty) {
   Obj *var = new_var(p, name, ty, OBJ_LOCAL);
-  obj_array_push(&locals, var);
+  // Temporaries parsed outside functions are not owned by any function.
+  if (p->fn)
+    obj_array_push(&p->fn->obj->fn->locals, var);
   return var;
 }
 
@@ -1674,9 +1673,9 @@ static Node *stmt(Parser *p) {
     expect(p, TK_SEMICOLON);
 
     add_type(exp, false);
-    Type *ty = current_fn->ty->return_ty;
+    Type *ty = p->fn->obj->ty->return_ty;
     if (ty->kind != TY_STRUCT && ty->kind != TY_UNION)
-      exp = new_cast(exp, current_fn->ty->return_ty);
+      exp = new_cast(exp, ty);
 
     node->lhs = exp;
     return node;
@@ -1848,8 +1847,8 @@ static Node *stmt(Parser *p) {
     Node *node = new_node(ND_GOTO, tok);
     node->label = get_ident(peek(p));
     advance(p);
-    node->goto_next = gotos;
-    gotos = node;
+    node->goto_next = p->fn->gotos;
+    p->fn->gotos = node;
     expect(p, TK_SEMICOLON);
     return node;
   }
@@ -1881,8 +1880,8 @@ static Node *stmt(Parser *p) {
     advance(p);
     advance(p);
     node->lhs = stmt(p);
-    node->goto_next = labels;
-    labels = node;
+    node->goto_next = p->fn->labels;
+    p->fn->labels = node;
     return node;
   }
 
@@ -2622,13 +2621,15 @@ static Node *unary(Parser *p) {
 
   // [GNU] labels-as-values
   if (tok->kind == TK_LOGAND) {
+    if (!p->fn)
+      error_tok(tok, "label address used outside of a function");
     Node *node = new_node(ND_LABEL_VAL, tok);
     advance(p);
     node->label = get_ident(peek(p));
     advance(p);
-    node->goto_next = gotos;
-    node->parent_fn = current_fn;
-    gotos = node;
+    node->goto_next = p->fn->gotos;
+    node->parent_fn = p->fn->obj;
+    p->fn->gotos = node;
     return node;
   }
 
@@ -3166,6 +3167,8 @@ static Node *primary(Parser *p) {
   // "(" "{" stmt+ "}" ")"
   if (tok->kind == TK_LPAREN && lookahead(p, 1)->kind == TK_LBRACE) {
     // [GNU] statement expression
+    if (!p->fn)
+      error_tok(tok, "statement expression used outside of a function");
     Node *node = new_node(ND_STMT_EXPR, tok);
     advance(p);
     advance(p);
@@ -3395,9 +3398,9 @@ static void create_param_lvars(Parser *p, Type *param) {
 // We cannot resolve gotos as we parse a function because gotos
 // can refer a label that appears later in the function.
 // So, we need to do this after we parse the entire function.
-static void resolve_goto_labels(void) {
-  for (Node *x = gotos; x; x = x->goto_next) {
-    for (Node *y = labels; y; y = y->goto_next) {
+static void resolve_goto_labels(FunctionContext *fn) {
+  for (Node *x = fn->gotos; x; x = x->goto_next) {
+    for (Node *y = fn->labels; y; y = y->goto_next) {
       if (!strcmp(x->label, y->label)) {
         x->unique_label = y->unique_label;
         break;
@@ -3408,7 +3411,7 @@ static void resolve_goto_labels(void) {
       error_tok(x->tok + 1, "use of undeclared label");
   }
 
-  gotos = labels = NULL;
+  fn->gotos = fn->labels = NULL;
 }
 
 // Handle a single variable declarator. Called once per declarator in a
@@ -3513,20 +3516,21 @@ static bool parse_func_decl(Parser *p, Type *basety, VarAttr *attr, Type *ty) {
   assert(fn->is_definition);
   Type *fty = fn->ty;
   fn->is_live = true;
-  current_fn = fn;
-  locals = (ObjArray){0};
+
+  // Allocate Function data before parameters; prototypes keep fn == NULL.
+  if (!fn->fn)
+    fn->fn = calloc(1, sizeof(Function));
+  Function *func = fn->fn;
+
+  FunctionContext fn_ctx = {.obj = fn};
+  FunctionContext *prev_fn = p->fn;
+  p->fn = &fn_ctx;
   enter_scope(p);
   if (is_large_agg_type(fty->return_ty))
     new_lvar(p, "", pointer_to(fty->return_ty));
   create_param_lvars(p, fty->params);
-  int param_count = locals.len;
+  func->param_count = func->locals.len;
   expect(p, TK_LBRACE);
-
-  // Allocate Function data only for definitions; prototypes keep fn == NULL.
-  if (!fn->fn)
-    fn->fn = calloc(1, sizeof(Function));
-  Function *func = fn->fn;
-  func->param_count = param_count;
 
   Token *body_tok = peek(p);
   Obj *func_name_str = new_string_literal(
@@ -3534,10 +3538,9 @@ static bool parse_func_decl(Parser *p, Type *basety, VarAttr *attr, Type *ty) {
   push_scope(p, "__func__")->var = func_name_str;
   push_scope(p, "__FUNCTION__")->var = func_name_str;
   func->body = compound_stmt(p);
-  func->locals = locals;
-  locals = (ObjArray){0};
   leave_scope(p);
-  resolve_goto_labels();
+  resolve_goto_labels(&fn_ctx);
+  p->fn = prev_fn;
   return false;
 }
 
@@ -3553,12 +3556,10 @@ void parse(TranslationUnit *tu) {
       .tok = tu->tokens.data,
       .scope = &global_scope,
       .unique_id = 0,
+      .fn = NULL,
   };
   Parser *p = &parser;
   tu->globals = NULL;
-  locals = (ObjArray){0};
-  current_fn = NULL;
-  gotos = labels = NULL;
   brk_label = cont_label = NULL;
   current_switch = NULL;
   declare_builtin_symbols();

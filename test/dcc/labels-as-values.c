@@ -1,5 +1,27 @@
 #include "test.h"
 
+static int same_label_a(void) {
+  void *p = &&done;
+  goto *p;
+done:
+  return 1;
+}
+
+static int same_label_b(void) {
+  void *p = &&done;
+  goto *p;
+done:
+  return 2;
+}
+
+static int forward_goto(int x) {
+  if (x)
+    goto target;
+  return 0;
+target:
+  return 1;
+}
+
 int main() {
   // Test 1: Basic label address retrieval
   // Labels can be converted to pointers
@@ -82,6 +104,12 @@ case1:
 
 after_switch:
   ASSERT(200, counter);
+
+  // Test 8: Same label names in different functions and forward goto
+  ASSERT(1, same_label_a());
+  ASSERT(2, same_label_b());
+  ASSERT(1, forward_goto(1));
+  ASSERT(0, forward_goto(0));
 
   printf("OK\n");
 }
