@@ -994,25 +994,26 @@ static Token *skip_excess_element(Token *tok) {
 static void string_initializer(Token **rest, Token *tok, Initializer *init) {
   if (init->is_flexible)
     *init =
-        *new_initializer(array_of(init->ty->base, tok->ty->array_len), false);
+        *new_initializer(array_of(init->ty->base, tok->literal->ty->array_len),
+                         false);
 
-  int len = MIN(init->ty->array_len, tok->ty->array_len);
+  int len = MIN(init->ty->array_len, tok->literal->ty->array_len);
 
   switch (init->ty->base->size) {
   case 1: {
-    char *str = tok->str;
+    char *str = tok->literal->str;
     for (int i = 0; i < len; i++)
       init->children[i]->expr = new_num(str[i], tok);
     break;
   }
   case 2: {
-    uint16_t *str = (uint16_t *)tok->str;
+    uint16_t *str = (uint16_t *)tok->literal->str;
     for (int i = 0; i < len; i++)
       init->children[i]->expr = new_num(str[i], tok);
     break;
   }
   case 4: {
-    uint32_t *str = (uint32_t *)tok->str;
+    uint32_t *str = (uint32_t *)tok->literal->str;
     for (int i = 0; i < len; i++)
       init->children[i]->expr = new_num(str[i], tok);
     break;
@@ -1556,9 +1557,9 @@ static Node *asm_stmt(Token **rest, Token *tok) {
     tok++;
 
   tok = skip(tok, TK_LPAREN);
-  if (tok->kind != TK_STR || tok->ty->base->kind != TY_CHAR)
+  if (tok->kind != TK_STR || tok->literal->ty->base->kind != TY_CHAR)
     error_tok(tok, "expected string literal");
-  node->asm_str = tok->str;
+  node->asm_str = tok->literal->str;
   *rest = skip(tok + 1, TK_RPAREN);
   return node;
 }
@@ -3192,7 +3193,7 @@ static Node *primary(Token **rest, Token *tok) {
   }
 
   if (tok->kind == TK_STR) {
-    Obj *var = new_string_literal(tok->str, tok->ty, tok);
+    Obj *var = new_string_literal(tok->literal->str, tok->literal->ty, tok);
     // referenced string literal is a anonymous variable and  must be created in
     // global scope
     var->is_live = true;
@@ -3202,11 +3203,11 @@ static Node *primary(Token **rest, Token *tok) {
 
   if (tok->kind == TK_NUM) {
     Node *node = new_node(ND_NUM, tok);
-    node->ty = tok->ty;
-    if (is_flonum(tok->ty)) {
-      node->fval = tok->fval;
+    node->ty = tok->literal->ty;
+    if (is_flonum(tok->literal->ty)) {
+      node->fval = tok->literal->fval;
     } else {
-      node->val = tok->val;
+      node->val = tok->literal->val;
     }
     *rest = tok + 1;
     return node;
@@ -3319,7 +3320,7 @@ static Token *parse_asm_label(Token *tok, Obj *fn) {
   if (tok->kind != TK_STR) {
     error_tok(tok, "expect string as the asm-label");
   }
-  fn->asm_label = tok->str;
+  fn->asm_label = tok->literal->str;
   tok++;
   tok = skip(tok, TK_RPAREN);
   return tok;

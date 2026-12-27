@@ -5,3 +5,9 @@ if ifx
 before_marker
 # 77 "marker.c"
 after_marker
+
+after_blank
+/* comment
+# 999 "inside.c"
+*/
+after_comment

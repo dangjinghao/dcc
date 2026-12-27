@@ -11,6 +11,7 @@
 
 typedef struct Type Type;
 typedef struct Token Token;
+typedef struct Literal Literal;
 typedef struct Node Node;
 typedef struct Obj Obj;
 typedef struct Member Member;
@@ -52,11 +53,6 @@ void ptrarray_free(PtrArray *arr);
 /// tokenizer.c
 //
 
-typedef struct {
-  char *name;
-  char *contents;
-} DFile;
-
 typedef enum {
   TK_EOF,   // End-of-file markers
   TK_IDENT, // Identifiers
@@ -71,19 +67,22 @@ typedef enum {
 
 } TokenKind;
 
-struct Token {
-  TokenKind kind;
-  int len;
-  char *loc; // token location
+// Only TK_NUM and TK_STR tokens own a Literal. Allocating it separately keeps
+// its address stable when the Token array grows or is compacted.
+struct Literal {
   Type *ty; // TK_NUM or TK_STR
-  DFile *file; // Source location
-  char *filename;
-  int line_no;
   union {
     char *str;
     uint64_t val;     // TK_NUM
     long double fval; // TK_NUM
   };
+};
+
+struct Token {
+  TokenKind kind;
+  int len;
+  char *loc; // token location
+  Literal *literal;
 };
 
 bool equal(Token *tok, char *op);
@@ -95,6 +94,10 @@ noreturn void error(char *fmt, ...);
 noreturn void error_tok(Token *tok, char *fmt, ...);
 noreturn void error_at(char *loc, char *fmt, ...);
 void warn_tok(Token *tok, char *fmt, ...);
+
+// Look up the cpp-mapped filename and line for a source location.
+bool get_source_loc(char *loc, char **filename, int *filename_len,
+                    int *line_no);
 
 // Tokenize the file and return a stable, contiguous array of tokens terminated
 // by a TK_EOF token. Returns NULL if the file cannot be read.

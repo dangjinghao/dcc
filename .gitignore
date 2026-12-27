@@ -2,3 +2,5 @@
 /astrepr/data.json
 /.vscode/
 *.out
+
+/internal/

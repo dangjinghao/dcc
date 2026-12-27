@@ -9,7 +9,26 @@
 #include <string.h>
 #include <strings.h>
 
-static DFile *current_file;
+// Every tokenized buffer stays alive and registered with an eager line index
+// so token loc pointers can be mapped to their filename and line.
+typedef struct {
+  char *start;
+  char *filename;
+  int filename_len;
+  int line_no;
+} LineInfo;
+
+typedef struct DFile {
+  char *name;
+  char *contents;
+  char *end;
+  LineInfo *lines;
+  int line_count;
+  int line_cap;
+  struct DFile *next;
+} DFile;
+
+static DFile *files;
 
 typedef struct {
   Token *data;
@@ -32,7 +51,11 @@ static Token *push_token(TokenArray *tokens, TokenKind kind, char *start,
   tok->kind = kind;
   tok->loc = start;
   tok->len = end - start;
-  tok->file = current_file;
+  if (kind == TK_NUM || kind == TK_STR) {
+    tok->literal = calloc(1, sizeof(Literal));
+    if (!tok->literal)
+      error("out of memory");
+  }
   return tok;
 }
 
@@ -95,22 +118,68 @@ static TokenKind read_punct(char *p, int *len) {
   return kind;
 }
 
+static DFile *find_file(char *loc) {
+  uintptr_t addr = (uintptr_t)loc;
+  for (DFile *file = files; file; file = file->next) {
+    // Include the trailing NUL so TK_EOF loc, which points at it, maps here.
+    if ((uintptr_t)file->contents <= addr && addr <= (uintptr_t)file->end)
+      return file;
+  }
+  return NULL;
+}
+
+// Append the current line metadata and advance the local line number.
+static void record_line(DFile *file, LineInfo *line, char *start) {
+  if (file->line_count == file->line_cap) {
+    file->line_cap = file->line_cap ? file->line_cap * 2 : 64;
+    file->lines = realloc(file->lines, file->line_cap * sizeof(LineInfo));
+    if (!file->lines)
+      error("out of memory");
+  }
+
+  LineInfo *recorded = &file->lines[file->line_count++];
+  *recorded = *line;
+  recorded->start = start;
+  line->line_no++;
+}
+
+static LineInfo *find_line(DFile *file, char *loc) {
+  // Binary search for the last line whose start is <= loc.
+  int lo = 0;
+  int hi = file->line_count;
+  while (lo < hi) {
+    int mid = lo + (hi - lo) / 2;
+    if (file->lines[mid].start <= loc)
+      lo = mid + 1;
+    else
+      hi = mid;
+  }
+  return &file->lines[lo ? lo - 1 : 0];
+}
+
+bool get_source_loc(char *loc, char **filename, int *filename_len,
+                    int *line_no) {
+  DFile *file = find_file(loc);
+  if (!file)
+    return false;
+  LineInfo *line = find_line(file, loc);
+  *filename = line->filename;
+  *filename_len = line->filename_len;
+  *line_no = line->line_no;
+  return true;
+}
+
 // Throw an error message with this format:
 // <filename>:<line>: a = b + c;
 //                    ^ <error message>
-static void verror_at(char *filename, char *input, int line_no, char *loc,
-                      char *fmt, va_list ap) {
-  // Find the line which containing loc
-  char *line = loc;
-  while (input < line && line[-1] != '\n') {
-    line -= 1;
-  }
-
+static void verror_at(LineInfo *info, char *loc, char *fmt, va_list ap) {
+  char *line = info->start;
   char *end = loc;
   while (*end && *end != '\n') {
     end += 1;
   }
-  int indent = fprintf(stderr, "%s:%d: ", filename, line_no);
+  int indent = fprintf(stderr, "%.*s:%d: ", info->filename_len,
+                       info->filename, info->line_no);
   fprintf(stderr, "%.*s\n", (int)(end - line), line);
 
   int pos = display_width(line, loc - line) + indent;
@@ -120,31 +189,39 @@ static void verror_at(char *filename, char *input, int line_no, char *loc,
   fprintf(stderr, "\n");
 }
 
-void error_at(char *loc, char *fmt, ...) {
-  int line_no = 1;
-  for (char *p = current_file->contents; p < loc; p++)
-    if (*p == '\n')
-      line_no++;
+static void verror_loc(char *loc, char *fmt, va_list ap) {
+  DFile *file = find_file(loc);
+  if (!file) {
+    fprintf(stderr, "dcc: ");
+    vfprintf(stderr, fmt, ap);
+    fprintf(stderr, "\n");
+    return;
+  }
 
+  LineInfo *line = find_line(file, loc);
+  verror_at(line, loc, fmt, ap);
+}
+
+void error_at(char *loc, char *fmt, ...) {
   va_list ap;
   va_start(ap, fmt);
-  verror_at(current_file->name, current_file->contents, line_no, loc, fmt, ap);
+  verror_loc(loc, fmt, ap);
+  va_end(ap);
   exit(1);
 }
 
 void error_tok(Token *tok, char *fmt, ...) {
   va_list ap;
   va_start(ap, fmt);
-  verror_at(tok->filename ?: tok->file->name, tok->file->contents, tok->line_no,
-            tok->loc, fmt, ap);
+  verror_loc(tok->loc, fmt, ap);
+  va_end(ap);
   exit(1);
 }
 
 void warn_tok(Token *tok, char *fmt, ...) {
   va_list ap;
   va_start(ap, fmt);
-  verror_at(tok->filename ?: tok->file->name, tok->file->contents, tok->line_no,
-            tok->loc, fmt, ap);
+  verror_loc(tok->loc, fmt, ap);
   va_end(ap);
 }
 
@@ -305,8 +382,8 @@ static Token *read_string_literal(TokenArray *tokens, char *start, char *quote,
   char *buf = decode_string_literal(quote, end, basety, &len);
 
   Token *tok = push_token(tokens, TK_STR, start, end + 1);
-  tok->ty = array_of(basety, len + 1);
-  tok->str = buf;
+  tok->literal->ty = array_of(basety, len + 1);
+  tok->literal->str = buf;
   return tok;
 }
 
@@ -327,8 +404,8 @@ static Token *read_char_literal(TokenArray *tokens, char *start, char *quote,
     error_at(p, "unclosed char literal");
 
   Token *tok = push_token(tokens, TK_NUM, start, end + 1);
-  tok->val = c;
-  tok->ty = ty;
+  tok->literal->val = c;
+  tok->literal->ty = ty;
   return tok;
 }
 
@@ -444,8 +521,8 @@ static bool convert_number_integer_type(Token *tok) {
     else
       ty = ty_int;
   }
-  tok->val = val;
-  tok->ty = ty;
+  tok->literal->val = val;
+  tok->literal->ty = ty;
   return tok;
 }
 
@@ -472,54 +549,8 @@ static void convert_number(Token *tok) {
   if (tok->loc + tok->len != end) {
     error_tok(tok, "invalid numeric constant");
   }
-  tok->fval = val;
-  tok->ty = ty;
-}
-
-// Initialize line info for all tokens, including the EOF sentinel.
-static void add_line_numbers(TokenArray *tokens, DFile *file) {
-  char *p = file->contents;
-  int n = 1;
-  char *filename = file->name;
-  bool at_bol = true;
-
-  for (int i = 0; i < tokens->len; i++) {
-    Token *tok = &tokens->data[i];
-
-    while (*p && p < tok->loc) {
-      if (at_bol && *p == '#') {
-        p++;
-        while (isspace((unsigned char)*p))
-          p++;
-        if (isdigit((unsigned char)*p)) {
-          n = strtol(p, &p, 10) - 1;
-          while (isspace((unsigned char)*p))
-            p++;
-          if (*p == '"') {
-            char *start = p + 1;
-            p++;
-            while (*p && *p != '"' && *p != '\n')
-              p++;
-            filename = strndup(start, p - start);
-          }
-        }
-        while (*p && *p != '\n')
-          p++;
-        continue;
-      }
-
-      if (*p == '\n') {
-        n++;
-        at_bol = true;
-      } else if (!isspace((unsigned char)*p)) {
-        at_bol = false;
-      }
-      p++;
-    }
-
-    tok->line_no = n;
-    tok->filename = filename;
-  }
+  tok->literal->fval = val;
+  tok->literal->ty = ty;
 }
 
 // Returns the contents of a given file.
@@ -667,7 +698,12 @@ static void convert_ident_to_keyword(Token *tok) {
 }
 
 static TokenArray tokenize(DFile *file) {
-  current_file = file;
+  LineInfo line = {
+      .filename = file->name,
+      .filename_len = strlen(file->name),
+      .line_no = 1,
+  };
+  record_line(file, &line, file->contents);
 
   char *p = file->contents;
   TokenArray tokens = {};
@@ -675,6 +711,21 @@ static TokenArray tokenize(DFile *file) {
 
   while (*p) {
     if (at_bol && *p == '#') {
+      char *q = p + 1;
+      while (*q && *q != '\n' && isspace((unsigned char)*q))
+        q++;
+      if (isdigit((unsigned char)*q)) {
+        line.line_no = strtol(q, &q, 10);
+        while (*q && *q != '\n' && isspace((unsigned char)*q))
+          q++;
+        if (*q == '"') {
+          line.filename = q + 1;
+          q++;
+          while (*q && *q != '"' && *q != '\n')
+            q++;
+          line.filename_len = q - line.filename;
+        }
+      }
       while (*p && *p != '\n')
         p++;
       continue;
@@ -692,14 +743,25 @@ static TokenArray tokenize(DFile *file) {
       if (!q) {
         error_at(p, "unclosed block comment");
       }
-      p = q + 2;
+      char *end = q + 2;
+      for (char *r = p; r < end; r++) {
+        if (*r == '\n') {
+          at_bol = true;
+          record_line(file, &line, r + 1);
+        }
+      }
+      p = end;
       continue;
     }
 
     if (isspace(*p)) {
-      if (*p == '\n')
+      if (*p == '\n') {
         at_bol = true;
-      p++;
+        p++;
+        record_line(file, &line, p);
+      } else {
+        p++;
+      }
       continue;
     }
 
@@ -757,7 +819,7 @@ static TokenArray tokenize(DFile *file) {
 
     if (*p == '\'') {
       Token *tok = read_char_literal(&tokens, p, p, ty_int);
-      tok->val = (char)tok->val;
+      tok->literal->val = (char)tok->literal->val;
       p += tok->len;
       continue;
     }
@@ -765,7 +827,7 @@ static TokenArray tokenize(DFile *file) {
     // UTF-16 character literal
     if (str_startswith(p, "u'")) {
       Token *tok = read_char_literal(&tokens, p, p + 1, ty_ushort);
-      tok->val &= 0xffff;
+      tok->literal->val &= 0xffff;
       p += tok->len;
       continue;
     }
@@ -806,10 +868,15 @@ static TokenArray tokenize(DFile *file) {
   return tokens;
 }
 
-DFile *new_file(char *name, char *contents) {
+static DFile *new_file(char *name, char *contents) {
   DFile *file = calloc(1, sizeof(DFile));
+  if (!file)
+    error("out of memory");
   file->name = name;
   file->contents = contents;
+  file->end = contents + strlen(contents);
+  file->next = files;
+  files = file;
   return file;
 }
 
@@ -852,16 +919,16 @@ static void reencode_string_literal(Token *tok, Type *basety) {
   char *end = tok->loc + tok->len - 1;
   int len;
   char *buf = decode_string_literal(quote, end, basety, &len);
-  free(tok->str);
-  tok->str = buf;
-  tok->ty = array_of(basety, len + 1);
+  free(tok->literal->str);
+  tok->literal->str = buf;
+  tok->literal->ty = array_of(basety, len + 1);
 }
 
 // Convert narrow literals in a string group to its widest type, then
 // concatenate the group into its first token.
 static void join_string_literal_group(Token *group, int count) {
   StringKind kind = STR_NONE;
-  Type *basety = group[0].ty->base;
+  Type *basety = group[0].literal->ty->base;
 
   for (int i = 0; i < count; i++) {
     StringKind k = getStringKind(&group[i]);
@@ -870,7 +937,7 @@ static void join_string_literal_group(Token *group, int count) {
 
     if (kind == STR_NONE) {
       kind = k;
-      basety = group[i].ty->base;
+      basety = group[i].literal->ty->base;
     } else if (kind != k) {
       error_tok(&group[i],
                 "unsupported non-standard concatenation of string literals");
@@ -879,27 +946,29 @@ static void join_string_literal_group(Token *group, int count) {
 
   if (basety->size > 1) {
     for (int i = 0; i < count; i++) {
-      if (group[i].ty->base->size == 1)
+      if (group[i].literal->ty->base->size == 1)
         reencode_string_literal(&group[i], basety);
     }
   }
 
-  Type *base = group[0].ty->base;
-  int len = group[0].ty->array_len;
+  Type *base = group[0].literal->ty->base;
+  int len = group[0].literal->ty->array_len;
   for (int i = 1; i < count; i++)
-    len += group[i].ty->array_len - 1;
+    len += group[i].literal->ty->array_len - 1;
 
   char *buf = calloc(len, base->size);
   int offset = 0;
   for (int i = 0; i < count; i++) {
     Token *tok = &group[i];
-    memcpy(buf + offset, tok->str, tok->ty->size);
-    offset += tok->ty->size - base->size;
-    free(tok->str);
+    memcpy(buf + offset, tok->literal->str, tok->literal->ty->size);
+    offset += tok->literal->ty->size - base->size;
+    free(tok->literal->str);
+    if (i > 0)
+      free(tok->literal);
   }
 
-  group[0].ty = array_of(base, len);
-  group[0].str = buf;
+  group[0].literal->ty = array_of(base, len);
+  group[0].literal->str = buf;
 }
 
 // Concatenate adjacent string literals in place, compacting the array.
@@ -944,7 +1013,6 @@ Token *tokenize_file(char *path) {
   DFile *file = new_file(path, p);
 
   TokenArray tokens = tokenize(file);
-  add_line_numbers(&tokens, file);
   join_adjacent_string_literals(&tokens);
 
   Token *data = realloc(tokens.data, tokens.len * sizeof(Token));
