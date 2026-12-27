@@ -37,6 +37,13 @@ int main(int argc, char **argv) {
     check(a->name && b->name, "global object missing name");
     check(strcmp(a->name, b->name) == 0,
           "global object names differ between parses");
+    check(a->kind == b->kind, "global object kinds differ between parses");
+    check(a->kind != OBJ_LOCAL, "local object in global list");
+    if (a->kind == OBJ_FUNCTION) {
+      // Prototypes have fn == NULL; both parses must agree.
+      check((a->fn != NULL) == (b->fn != NULL),
+            "function definition data differs between parses");
+    }
     if (strncmp(a->name, ".L..", 4) == 0)
       saw_anon = true;
     a = a->next;
@@ -44,5 +51,35 @@ int main(int argc, char **argv) {
   }
   check(!a && !b, "global object list lengths differ");
   check(saw_anon, "expected anonymous global object names");
+
+  Obj *g = NULL;
+  for (Obj *o = tu1.globals; o; o = o->next) {
+    if (o->name && strcmp(o->name, "g") == 0) {
+      g = o;
+      break;
+    }
+  }
+  check(g && g->kind == OBJ_FUNCTION, "missing function g");
+  check(g->fn, "missing function definition data for g");
+  check(g->fn->body, "g missing function body");
+  check(g->fn->param_count == 1, "g parameter count mismatch");
+  check(g->fn->locals.len > g->fn->param_count, "g missing local variables");
+  check(g->fn->locals.data[0]->kind == OBJ_LOCAL, "g parameter kind mismatch");
+  check(strcmp(g->fn->locals.data[0]->name, "n") == 0,
+        "g parameter declaration order mismatch");
+
+  const char *expected_locals[] = {"arr", "s", "vla"};
+  int next_local = 0;
+  for (int i = g->fn->param_count; i < g->fn->locals.len; i++) {
+    Obj *local = g->fn->locals.data[i];
+    check(local->kind == OBJ_LOCAL, "g local kind mismatch");
+    const char *name = local->name;
+    if (!name || !name[0])
+      continue;
+    check(next_local < 3 && strcmp(name, expected_locals[next_local]) == 0,
+          "g local declaration order mismatch");
+    next_local++;
+  }
+  check(next_local == 3, "g local variables missing");
   return 0;
 }

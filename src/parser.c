@@ -44,9 +44,9 @@ struct InitDesg {
   Obj *var;
 };
 
-// All local variable instances created during parsing are
-// accumulated to this list.
-static Obj *locals;
+// All local variable instances created during parsing are collected here
+// in declaration order.
+static ObjArray locals;
 
 // Points to the function object the parser is currently parsing.
 static Obj *current_fn;
@@ -392,29 +392,29 @@ static Initializer *new_string_literal_initializer(Type *ty, char *lit,
   return init;
 }
 
-static Obj *new_var(Parser *p, char *name, Type *ty) {
+static Obj *new_var(Parser *p, char *name, Type *ty, ObjKind kind) {
   Obj *var = calloc(1, sizeof(Obj));
   var->name = name;
   var->ty = ty;
   var->align = ty->align;
+  var->kind = kind;
   push_scope(p, name)->var = var;
   return var;
 }
 
 static Obj *new_lvar(Parser *p, char *name, Type *ty) {
-  Obj *var = new_var(p, name, ty);
-  var->is_local = true;
-  var->next = locals;
-  locals = var;
+  Obj *var = new_var(p, name, ty, OBJ_LOCAL);
+  obj_array_push(&locals, var);
   return var;
 }
 
 // create a static gloabl definition variable
 static Obj *new_gvar(Parser *p, char *name, Type *ty) {
-  Obj *var = new_var(p, name, ty);
+  Obj *var = new_var(p, name, ty, OBJ_GLOBAL);
   var->next = p->tu->globals;
   var->is_static = true;
   var->is_definition = true;
+  var->init = NULL;
   p->tu->globals = var;
   return var;
 }
@@ -2080,7 +2080,7 @@ int64_t eval2(Node *node, Node **label_node) {
 static int64_t eval_lval_addr_offset(Node *node, Node **label_node) {
   switch (node->kind) {
   case ND_VAR:
-    if (node->var->is_local)
+    if (node->var->kind == OBJ_LOCAL)
       error_tok(node->tok, "not a compile-time constant");
     node->var->is_live = true;
     *label_node = node;
@@ -3383,8 +3383,7 @@ static void parse_typedef(Parser *p, Type *basety) {
 }
 
 static void create_param_lvars(Parser *p, Type *param) {
-  if (param) {
-    create_param_lvars(p, param->next);
+  for (; param; param = param->next) {
     if (!param->name)
       error_tok(param->name_pos, "parameter name omitted");
     new_lvar(p, get_ident(param->name), param);
@@ -3423,7 +3422,7 @@ static void parse_gvar_decl(Parser *p, Type *basety, VarAttr *attr, Type *ty) {
   VarScope *sc = find_var(p, ty->name);
   if (sc) {
     var = sc->var;
-    if (!var || var->is_function)
+    if (!var || var->kind != OBJ_GLOBAL)
       error_tok(tok, "redeclared as a different kind of symbol");
     if (var->is_static != attr->is_static)
       error_tok(tok, "static declaration conflicts with a same name non-static "
@@ -3483,7 +3482,7 @@ static bool parse_func_decl(Parser *p, Type *basety, VarAttr *attr, Type *ty) {
   VarScope *sym = find_var(p, ty->name);
   if (sym) {
     fn = sym->var;
-    if (!fn || !fn->is_function)
+    if (!fn || fn->kind != OBJ_FUNCTION)
       error_tok(tok, "redeclared %s as a different kind of symbol", name_str);
     if (fn->is_definition && tok->kind == TK_LBRACE)
       error_tok(tok, "redefinition of %s", name_str);
@@ -3498,7 +3497,8 @@ static bool parse_func_decl(Parser *p, Type *basety, VarAttr *attr, Type *ty) {
     }
   } else {
     fn = new_gvar(p, name_str, ty);
-    fn->is_function = true;
+    fn->kind = OBJ_FUNCTION;
+    fn->fn = NULL;
     fn->is_definition = tok->kind == TK_LBRACE;
     fn->is_static = attr->is_static || (attr->is_inline && !attr->is_extern);
     fn->is_inline = attr->is_inline;
@@ -3514,22 +3514,28 @@ static bool parse_func_decl(Parser *p, Type *basety, VarAttr *attr, Type *ty) {
   Type *fty = fn->ty;
   fn->is_live = true;
   current_fn = fn;
-  locals = NULL;
+  locals = (ObjArray){0};
   enter_scope(p);
-  create_param_lvars(p, fty->params);
   if (is_large_agg_type(fty->return_ty))
     new_lvar(p, "", pointer_to(fty->return_ty));
-
-  fn->params = locals;
+  create_param_lvars(p, fty->params);
+  int param_count = locals.len;
   expect(p, TK_LBRACE);
+
+  // Allocate Function data only for definitions; prototypes keep fn == NULL.
+  if (!fn->fn)
+    fn->fn = calloc(1, sizeof(Function));
+  Function *func = fn->fn;
+  func->param_count = param_count;
 
   Token *body_tok = peek(p);
   Obj *func_name_str = new_string_literal(
       p, fn->name, array_of(ty_char, strlen(fn->name) + 1), body_tok);
   push_scope(p, "__func__")->var = func_name_str;
   push_scope(p, "__FUNCTION__")->var = func_name_str;
-  fn->body = compound_stmt(p);
-  fn->locals = locals;
+  func->body = compound_stmt(p);
+  func->locals = locals;
+  locals = (ObjArray){0};
   leave_scope(p);
   resolve_goto_labels();
   return false;
@@ -3550,7 +3556,7 @@ void parse(TranslationUnit *tu) {
   };
   Parser *p = &parser;
   tu->globals = NULL;
-  locals = NULL;
+  locals = (ObjArray){0};
   current_fn = NULL;
   gotos = labels = NULL;
   brk_label = cont_label = NULL;

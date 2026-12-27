@@ -159,6 +159,14 @@ static void write_obj_list(ReprCtx *ctx, ChildList *cl, Obj *o) {
   }
 }
 
+static void write_obj_array(ReprCtx *ctx, ChildList *cl, ObjArray *objs,
+                            int begin, int end) {
+  for (int i = begin; i < end; i++) {
+    childlist_add_start(cl);
+    write_obj(ctx, objs->data[i]);
+  }
+}
+
 static void write_member_list(ReprCtx *ctx, ChildList *cl, Member *mem) {
   for (Member *cur = mem; cur; cur = cur->next) {
     childlist_add_start(cl);
@@ -172,22 +180,32 @@ static void write_ref(FILE *out, const char *summary) {
   fprintf(out, "}");
 }
 
+static const char *obj_kind_suffix(ObjKind kind) {
+  switch (kind) {
+  case OBJ_LOCAL:
+    return " (local)";
+  case OBJ_FUNCTION:
+    return " (func)";
+  case OBJ_GLOBAL:
+    return "";
+  }
+  return "";
+}
+
 static void write_obj(ReprCtx *ctx, Obj *o) {
   if (!o) {
     fprintf(ctx->out, "{\"name\":\"Obj(null)\"}");
     return;
   }
+  const char *suffix = obj_kind_suffix(o->kind);
   if (seen_put(&ctx->seen_obj, o)) {
     char *summary =
-        format("Obj(ref) %s%s%s", o->name ? o->name : "(anon)",
-               o->is_function ? " (func)" : "", o->is_local ? " (local)" : "");
+        format("Obj(ref) %s%s", o->name ? o->name : "(anon)", suffix);
     write_ref(ctx->out, summary);
     return;
   }
 
-  char *name =
-      format("Obj %s%s%s", o->name ? o->name : "(anon)",
-             o->is_function ? " (func)" : "", o->is_local ? " (local)" : "");
+  char *name = format("Obj %s%s", o->name ? o->name : "(anon)", suffix);
 
   fprintf(ctx->out, "{\"name\":");
   json_write_string(ctx->out, name);
@@ -200,38 +218,40 @@ static void write_obj(ReprCtx *ctx, Obj *o) {
     write_type(ctx, o->ty);
   }
 
-  if (o->params) {
-    childlist_add_start(&cl);
-    fprintf(ctx->out, "{\"name\":\"params\"");
-    ChildList pl;
-    childlist_init(&pl, ctx->out);
-    write_obj_list(ctx, &pl, o->params);
-    childlist_close(&pl);
-    fprintf(ctx->out, "}");
-  }
+  if (o->kind == OBJ_FUNCTION && o->fn) {
+    Function *fn = o->fn;
+    if (fn->param_count > 0) {
+      childlist_add_start(&cl);
+      fprintf(ctx->out, "{\"name\":\"params\"");
+      ChildList pl;
+      childlist_init(&pl, ctx->out);
+      write_obj_array(ctx, &pl, &fn->locals, 0, fn->param_count);
+      childlist_close(&pl);
+      fprintf(ctx->out, "}");
+    }
 
-  if (o->locals) {
-    childlist_add_start(&cl);
-    fprintf(ctx->out, "{\"name\":\"locals\"");
-    ChildList ll;
-    childlist_init(&ll, ctx->out);
-    write_obj_list(ctx, &ll, o->locals);
-    childlist_close(&ll);
-    fprintf(ctx->out, "}");
-  }
+    if (fn->locals.len > fn->param_count) {
+      childlist_add_start(&cl);
+      fprintf(ctx->out, "{\"name\":\"locals\"");
+      ChildList ll;
+      childlist_init(&ll, ctx->out);
+      write_obj_array(ctx, &ll, &fn->locals, fn->param_count, fn->locals.len);
+      childlist_close(&ll);
+      fprintf(ctx->out, "}");
+    }
 
-  if (o->body) {
-    childlist_add_start(&cl);
-    fprintf(ctx->out, "{\"name\":\"body\"");
-    ChildList bl;
-    childlist_init(&bl, ctx->out);
-    childlist_add_start(&bl);
-    write_node(ctx, o->body);
-    childlist_close(&bl);
-    fprintf(ctx->out, "}");
-  }
-
-  if (o->init) {
+    if (fn->body) {
+      childlist_add_start(&cl);
+      fprintf(ctx->out, "{\"name\":\"body\"");
+      ChildList bl;
+      childlist_init(&bl, ctx->out);
+      childlist_add_start(&bl);
+      write_node(ctx, fn->body);
+      childlist_close(&bl);
+      fprintf(ctx->out, "}");
+    }
+  } else if (o->kind == OBJ_GLOBAL && o->init) {
+    // Only globals have an active init member.
     childlist_add_start(&cl);
     char *idata = format("*initialized*");
     fprintf(ctx->out, "{\"name\":");

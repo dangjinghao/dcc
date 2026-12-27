@@ -653,7 +653,7 @@ static LLVMValueRef init_global_data(Type *ty, Initializer *init) {
 }
 
 static void llvm_set_value_attr(Obj *o, LLVMValueRef v) {
-  if (o->is_function) {
+  if (o->kind == OBJ_FUNCTION) {
     if (o->is_inline) {
       unsigned int kind_id = LLVMGetEnumAttributeKindForName("inlinehint", 10);
       LLVMAttributeRef inline_attr = LLVMCreateEnumAttribute(C, kind_id, 0);
@@ -2453,7 +2453,7 @@ static void gen_switch_cmp_algo_rev_direct(Node *node,
 
 // check whether this function declared agg argument or return agg type
 static bool is_function_agg_declare(Obj *var) {
-  if (!var->is_function) {
+  if (var->kind != OBJ_FUNCTION) {
     return false;
   }
 
@@ -2471,7 +2471,7 @@ static bool is_function_agg_declare(Obj *var) {
 // this function will not modify var->codegen_data,instead this function just
 // return the LLVMValueRef and codegen_global_declare will do it.
 static LLVMValueRef declare_agg_function(Obj *var) {
-  assert(var->is_function);
+  assert(var->kind == OBJ_FUNCTION);
   Type *ty = var->ty;
 
   LLVMValueRef func =
@@ -2503,11 +2503,11 @@ static LLVMValueRef declare_agg_function(Obj *var) {
   return func;
 }
 
-static void codegen_alloca_function_local_argument(Obj *args) {
-  size_t args_count = 0;
-  for (Obj *p = args; p; p = p->next) {
+static void codegen_alloca_function_local_argument(Function *fn) {
+  for (int i = 0; i < fn->param_count; i++) {
+    Obj *p = fn->locals.data[i];
     LLVMValueRef arg_vr = NULL;
-    LLVMValueRef arg = LLVMGetParam(F, args_count);
+    LLVMValueRef arg = LLVMGetParam(F, i);
     Type *alloc_ty = p->ty->kind == TY_VLA ? pointer_to(p->ty->base) : p->ty;
     if (is_agg_type(p->ty)) {
       if (is_large_agg_type(p->ty)) {
@@ -2525,23 +2525,19 @@ static void codegen_alloca_function_local_argument(Obj *args) {
       store(alloc_ty, arg_vr, arg);
     }
     p->codegen_data = (intptr_t)arg_vr;
-    args_count++;
   }
 }
 
-// Recurisvely declare them in reversed order, so that the codegen result will
-// keep a same order as source code
-static void alloca_function_local_variable(Obj *local_vars) {
-
-  if ((!local_vars) || local_vars->codegen_data)
-    return;
-  alloca_function_local_variable(local_vars->next);
-  Type *alloc_ty = local_vars->ty->kind == TY_VLA
-                       ? pointer_to(local_vars->ty->base)
-                       : local_vars->ty;
-  LLVMValueRef lv =
-      llvm_build_alloca_at_entry(type_convert(alloc_ty), local_vars->name);
-  local_vars->codegen_data = (intptr_t)lv;
+static void alloca_function_local_variable(Function *fn) {
+  for (int i = fn->param_count; i < fn->locals.len; i++) {
+    Obj *local_var = fn->locals.data[i];
+    Type *alloc_ty = local_var->ty->kind == TY_VLA
+                         ? pointer_to(local_var->ty->base)
+                         : local_var->ty;
+    LLVMValueRef lv =
+        llvm_build_alloca_at_entry(type_convert(alloc_ty), local_var->name);
+    local_var->codegen_data = (intptr_t)lv;
+  }
 }
 
 static void build_function_default_return(Obj *var) {
@@ -2568,8 +2564,10 @@ static void restore_function_labels(LLVMValueRef fn) {
   }
 }
 
-static void build_function_body(Obj *fn) {
-  F = (LLVMValueRef)fn->codegen_data;
+static void build_function_body(Obj *var) {
+  Function *fn = var->fn;
+  assert(fn);
+  F = (LLVMValueRef)var->codegen_data;
   assert(F);
   // Restore labels for the current function that were created during global
   // initialization
@@ -2579,10 +2577,10 @@ static void build_function_body(Obj *fn) {
   LLVMBasicBlockRef entry = LLVMGetFirstBasicBlock(F);
   assert(entry);
   LLVMPositionBuilderAtEnd(B, entry);
-  codegen_alloca_function_local_argument(fn->params);
-  alloca_function_local_variable(fn->locals);
+  codegen_alloca_function_local_argument(fn);
+  alloca_function_local_variable(fn);
   gen_stmt(fn->body);
-  build_function_default_return(fn);
+  build_function_default_return(var);
   F = NULL;
   hashmap_clear(&func_labels_as_values);
 }
@@ -2600,7 +2598,7 @@ static void codegen_global_declare(Obj *var) {
     return;
 
   LLVMValueRef vr = NULL;
-  if (var->is_function) {
+  if (var->kind == OBJ_FUNCTION) {
     if (is_function_agg_declare(var)) {
       // So here we should not use the type_convert to build llvm function
       // declaration because we can't use it to solve agg param/return type
@@ -2633,7 +2631,7 @@ static void codegen_global_init(Obj *prog) {
     if (!var->is_live) {
       continue;
     }
-    if (!var->is_function) {
+    if (var->kind == OBJ_GLOBAL) {
       LLVMValueRef old_v = (LLVMValueRef)var->codegen_data;
       assert(old_v);
       if (var->init) {
@@ -2666,7 +2664,7 @@ static void codegen_global_init(Obj *prog) {
       }
       continue;
     }
-    if (var->is_function && var->body) {
+    if (var->kind == OBJ_FUNCTION && var->fn && var->fn->body) {
       build_function_body(var);
       continue;
     }

@@ -16,6 +16,7 @@ typedef struct Node Node;
 typedef struct Obj Obj;
 typedef struct Member Member;
 typedef struct Initializer Initializer;
+typedef struct Function Function;
 
 // Round up `n` to the nearest multiple of `align`. For instance,
 // align_to(5, 8) returns 8 and align_to(11, 8) returns 16.
@@ -355,6 +356,20 @@ struct Node {
   NodeSeq *_seq;
 };
 
+ARRAY_DEFINE(ObjArray, Obj *, obj_array_push, 16)
+
+typedef enum {
+  OBJ_LOCAL,
+  OBJ_GLOBAL,
+  OBJ_FUNCTION,
+} ObjKind;
+
+struct Function {
+  Node *body;
+  ObjArray locals;
+  int param_count;
+};
+
 struct Obj {
   Obj *next;
   char *name; // Variable name
@@ -365,9 +380,7 @@ struct Obj {
   // or LLVMValueRef(pointer) saved the reference to this obj for llvm backend
   intptr_t codegen_data;
 
-  uint32_t is_local : 1; // local(on stack) variable or global variable/function
-  // Global variable or function
-  uint32_t is_function : 1;
+  ObjKind kind;
   uint32_t is_definition : 1;
   uint32_t is_static : 1;
   uint32_t is_live : 1;
@@ -380,20 +393,16 @@ struct Obj {
 
   int align; // alignment
 
-  // global variable initializer
-  Initializer *init;
-  // Function
-  Obj *params; // positive order
-  Node *body;
+  // Active member is init for globals and fn for functions.
+  // A function prototype has fn == NULL; only a definition owns a Function.
+  union {
+    Initializer *init;
+    Function *fn;
+  };
   // asm-label, e.g.
   // extern int fscanf (FILE *__restrict __stream, const char *__restrict
   // __format, ...) __asm__ ("" "__isoc99_fscanf");
   char *asm_label;
-  // locals is special. the local variables are reversed order but the param
-  // variables are positive ordered. Both of them are stored in this variable
-  // layout:
-  // [local var new] -- [local var old] [param old] -- [param new]
-  Obj *locals;
 };
 
 // This struct represents a variable initializer. Since initializers
