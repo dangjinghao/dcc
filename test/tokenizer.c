@@ -27,8 +27,10 @@ int main(int argc, char **argv) {
     return 1;
   }
 
-  Token *tok = tokenize_file(argv[1]);
-  check(tok, "tokenize_file failed");
+  TokenArray list = tokenize_file(argv[1]);
+  check(list.data && list.len == 18 && list.cap >= list.len,
+        "tokenize_file failed");
+  Token *tok = list.data;
 
 #if defined(__x86_64__)
   check(sizeof(Token) == 24, "Token must be 24 bytes on x86_64");
@@ -73,8 +75,11 @@ int main(int argc, char **argv) {
   check_location(&tok[17], "marker.c", 85, "EOF location");
 
   // Tokens keep their source mapping after the same path is tokenized again.
-  Token *tok2 = tokenize_file(argv[1]);
-  check(tok2, "second tokenize_file failed");
+  TokenArray list2 = tokenize_file(argv[1]);
+  check(list2.data && list2.len == 18 && list2.cap >= list2.len,
+        "second tokenize_file failed");
+  Token *tok2 = list2.data;
+  check(tok2[17].kind == TK_EOF && !tok2[17].literal, "second EOF");
   check(tok2[6].kind == TK_STR && tok2[6].literal && tok2[6].literal->str &&
             memcmp(tok2[6].literal->str, "abcd", 5) == 0,
         "second narrow string");

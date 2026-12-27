@@ -496,9 +496,8 @@ static void collect_relocs_rec(Type *ty, Initializer *init, int base_offset,
     }
     LLVMValueRef val = gen_scalar_reloc_init(m->ty, child);
     if (val) {
-      reloc_array_push(
-          relocs,
-          (RelocEntry){base_offset + m->offset, m->ty->size, val});
+      reloc_array_push(relocs,
+                       (RelocEntry){base_offset + m->offset, m->ty->size, val});
     }
   }
 }
@@ -2674,15 +2673,15 @@ static void codegen_global_init(Obj *prog) {
   }
 }
 
-void codegen(Obj *prog, FILE *out, bool gen_asm) {
+void codegen(TranslationUnit *tu, FILE *out, bool gen_asm) {
   C = LLVMContextCreate();
   char *module_id = opt_cc1_filename ?: "<unknown>";
   M = LLVMModuleCreateWithNameInContext(module_id, C);
   B = LLVMCreateBuilderInContext(C);
 
-  codegen_global_declare(prog);
+  codegen_global_declare(tu->globals);
 
-  codegen_global_init(prog);
+  codegen_global_init(tu->globals);
   if (!opt_skip_verify) {
     if (LLVMVerifyModule(M, LLVMPrintMessageAction, NULL)) {
       error("Failed to verify module %s", module_id);

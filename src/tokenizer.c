@@ -30,8 +30,6 @@ typedef struct DFile {
 
 static DFile *files;
 
-ARRAY_DEFINE(TokenArray, Token, token_array_push, 256)
-
 // Append a zero-initialized token to the contiguous token array.
 static Token *push_token(TokenArray *tokens, TokenKind kind, char *start,
                          char *end) {
@@ -159,8 +157,8 @@ static void verror_at(LineInfo *info, char *loc, char *fmt, va_list ap) {
   while (*end && *end != '\n') {
     end += 1;
   }
-  int indent = fprintf(stderr, "%.*s:%d: ", info->filename_len,
-                       info->filename, info->line_no);
+  int indent = fprintf(stderr, "%.*s:%d: ", info->filename_len, info->filename,
+                       info->line_no);
   fprintf(stderr, "%.*s\n", (int)(end - line), line);
 
   int pos = utf8_display_width(line, loc - line) + indent;
@@ -976,8 +974,7 @@ static void join_adjacent_string_literals(TokenArray *tokens) {
   int write = 0;
 
   for (int read = 0; read < tokens->len;) {
-    if (tokens->data[read].kind == TK_STR &&
-        read + 1 < tokens->len &&
+    if (tokens->data[read].kind == TK_STR && read + 1 < tokens->len &&
         tokens->data[read + 1].kind == TK_STR) {
       int end = read + 2;
       while (end < tokens->len && tokens->data[end].kind == TK_STR)
@@ -994,10 +991,10 @@ static void join_adjacent_string_literals(TokenArray *tokens) {
   tokens->len = write;
 }
 
-Token *tokenize_file(char *path) {
+TokenArray tokenize_file(char *path) {
   char *p = read_file(path);
   if (!p)
-    return NULL;
+    return (TokenArray){0};
 
   // UTF-8 texts may start with a 3-byte "BOM" marker sequence.
   // If exists, just skip them because they are useless bytes.
@@ -1016,7 +1013,9 @@ Token *tokenize_file(char *path) {
   join_adjacent_string_literals(&tokens);
 
   Token *data = realloc(tokens.data, tokens.len * sizeof(Token));
-  if (data)
+  if (data) {
     tokens.data = data;
-  return tokens.data;
+    tokens.cap = tokens.len;
+  }
+  return tokens;
 }

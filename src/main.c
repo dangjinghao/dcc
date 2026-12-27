@@ -58,11 +58,14 @@ static void run_cc1(char *input, char *output, StringArray *args,
 }
 
 noreturn void cc1() {
-  Token *tokens = tokenize_file(opt_cc1_input);
-  Obj *ast = parse(tokens);
+  TranslationUnit tu = {};
+  tu.tokens = tokenize_file(opt_cc1_input);
+  if (!tu.tokens.data)
+    error("cannot read input file: %s", opt_cc1_input);
+  parse(&tu);
   FILE *output_file = fopen(opt_cc1_output, "wb");
 
-  codegen(ast, output_file, !opt_emit_llvm);
+  codegen(&tu, output_file, !opt_emit_llvm);
 
   fclose(output_file);
   exit(0);

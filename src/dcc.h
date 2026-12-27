@@ -81,13 +81,16 @@ void warn_tok(Token *tok, char *fmt, ...);
 
 #include "array.h"
 
+ARRAY_DEFINE(TokenArray, Token, token_array_push, 256)
+
 // Look up the cpp-mapped filename and line for a source location.
 bool get_source_loc(char *loc, char **filename, int *filename_len,
                     int *line_no);
 
-// Tokenize the file and return a stable, contiguous array of tokens terminated
-// by a TK_EOF token. Returns NULL if the file cannot be read.
-Token *tokenize_file(char *path);
+// Tokenize the file. The returned array ends with a single TK_EOF token, which
+// is included in len. Do not append after it is returned so token addresses
+// stay stable. Returns a zero-initialized array if the file cannot be read.
+TokenArray tokenize_file(char *path);
 
 #ifdef unreachable
 #undef unreachable
@@ -419,9 +422,14 @@ struct Initializer {
   Member *mem;
 };
 
+typedef struct {
+  TokenArray tokens;
+  Obj *globals;
+} TranslationUnit;
+
 Node *new_cast(Node *expr, Type *ty);
 int64_t const_expr(Token **rest, Token *tok);
-Obj *parse(Token *tok);
+void parse(TranslationUnit *tu);
 int64_t eval(Node *node);
 int64_t eval2(Node *node, Node **label_node);
 double eval_double(Node *node);
@@ -430,7 +438,7 @@ double eval_double(Node *node);
 // codegen
 //
 
-void codegen(Obj *prog, FILE *out, bool gen_asm);
+void codegen(TranslationUnit *tu, FILE *out, bool gen_asm);
 
 //
 /// strings.c

@@ -517,10 +517,13 @@ int main(int argc, char *argv[]) {
   if (argc < 2) {
     exit(1);
   }
-  Token *ts = tokenize_file(argv[1]);
+  TranslationUnit tu = {};
+  tu.tokens = tokenize_file(argv[1]);
+  if (!tu.tokens.data)
+    error("cannot read input file: %s", argv[1]);
 
-  Obj *o = parse(ts);
-  char *s = objrepr(o);
+  parse(&tu);
+  char *s = objrepr(tu.globals);
   puts(s);
   return 0;
 }

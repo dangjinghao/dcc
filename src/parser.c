@@ -989,9 +989,8 @@ static Token *skip_excess_element(Token *tok) {
 // string-initializer = string-literal
 static void string_initializer(Token **rest, Token *tok, Initializer *init) {
   if (init->is_flexible)
-    *init =
-        *new_initializer(array_of(init->ty->base, tok->literal->ty->array_len),
-                         false);
+    *init = *new_initializer(
+        array_of(init->ty->base, tok->literal->ty->array_len), false);
 
   int len = MIN(init->ty->array_len, tok->literal->ty->array_len);
 
@@ -3374,9 +3373,8 @@ static bool parse_func_decl(Token **rest, Token *tok, Type *basety,
   fn->params = locals;
   tok = skip(tok, TK_LBRACE);
 
-  Obj *func_name_str =
-      new_string_literal(fn->name, array_of(ty_char, strlen(fn->name) + 1),
-                         tok);
+  Obj *func_name_str = new_string_literal(
+      fn->name, array_of(ty_char, strlen(fn->name) + 1), tok);
   push_scope("__func__")->var = func_name_str;
   push_scope("__FUNCTION__")->var = func_name_str;
   fn->body = compound_stmt(&tok, tok);
@@ -3392,7 +3390,8 @@ static void declare_builtin_symbols(void) {
   }
 }
 
-Obj *parse(Token *tok) {
+void parse(TranslationUnit *tu) {
+  Token *tok = tu->tokens.data;
   globals = NULL;
   declare_builtin_symbols();
 
@@ -3408,5 +3407,5 @@ Obj *parse(Token *tok) {
     declaration(&tok, tok, basety, &attr, true);
   }
 
-  return globals;
+  tu->globals = globals;
 }
