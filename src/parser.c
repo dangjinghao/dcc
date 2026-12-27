@@ -44,20 +44,20 @@ struct InitDesg {
   Obj *var;
 };
 
+// Control-flow context for an enclosing loop or switch.
+typedef struct ControlContext ControlContext;
+struct ControlContext {
+  ControlContext *prev;
+  Node *node;
+};
+
 // Context for the function definition currently being parsed.
 typedef struct {
   Obj *obj;
   Node *gotos;
   Node *labels;
+  ControlContext *control;
 } FunctionContext;
-
-// Current "goto" and "continue" jump targets.
-static char *brk_label;
-static char *cont_label;
-
-// Points to a node representing a switch if we are parsing
-// a switch statement. Otherwise, NULL.
-static Node *current_switch;
 
 typedef struct Parser Parser;
 struct Parser {
@@ -1646,6 +1646,36 @@ static Node *asm_stmt(Parser *p) {
   return node;
 }
 
+static void enter_control(Parser *p, ControlContext *ctx, Node *node) {
+  ctx->prev = p->fn->control;
+  ctx->node = node;
+  p->fn->control = ctx;
+}
+
+static void leave_control(Parser *p, ControlContext *ctx) {
+  p->fn->control = ctx->prev;
+}
+
+static Node *find_break_target(FunctionContext *fn) {
+  return fn->control ? fn->control->node : NULL;
+}
+
+// Skip switches to find the nearest enclosing loop.
+static Node *find_continue_target(FunctionContext *fn) {
+  for (ControlContext *ctx = fn->control; ctx; ctx = ctx->prev)
+    if (ctx->node->kind == ND_FOR || ctx->node->kind == ND_DO)
+      return ctx->node;
+  return NULL;
+}
+
+// Skip loops to find the nearest enclosing switch.
+static Node *find_switch(FunctionContext *fn) {
+  for (ControlContext *ctx = fn->control; ctx; ctx = ctx->prev)
+    if (ctx->node->kind == ND_SWITCH)
+      return ctx->node;
+  return NULL;
+}
+
 // stmt = "return" expr? ";"
 //      | "if" "(" expr ")" stmt ("else" stmt)?
 //      | "switch" "(" expr ")" stmt
@@ -1700,21 +1730,17 @@ static Node *stmt(Parser *p) {
     node->cond = expr(p);
     expect(p, TK_RPAREN);
 
-    Node *sw = current_switch;
-    current_switch = node;
-
-    char *brk = brk_label;
-    brk_label = node->break_label = new_unique_name(p);
-
+    node->break_label = new_unique_name(p);
+    ControlContext ctx;
+    enter_control(p, &ctx, node);
     node->then = stmt(p);
-
-    current_switch = sw;
-    brk_label = brk;
+    leave_control(p, &ctx);
     return node;
   }
 
   if (tok->kind == TK_CASE) {
-    if (!current_switch)
+    Node *sw = find_switch(p->fn);
+    if (!sw)
       error_tok(tok, "stray case");
 
     Node *node = new_node(ND_CASE, tok);
@@ -1736,13 +1762,14 @@ static Node *stmt(Parser *p) {
     node->lhs = stmt(p);
     node->begin = begin;
     node->end = end;
-    node->case_next = current_switch->case_next;
-    current_switch->case_next = node;
+    node->case_next = sw->case_next;
+    sw->case_next = node;
     return node;
   }
 
   if (tok->kind == TK_DEFAULT) {
-    if (!current_switch)
+    Node *sw = find_switch(p->fn);
+    if (!sw)
       error_tok(tok, "stray default");
 
     Node *node = new_node(ND_CASE, tok);
@@ -1750,7 +1777,7 @@ static Node *stmt(Parser *p) {
     expect(p, TK_COLON);
     node->label = new_unique_name(p);
     node->lhs = stmt(p);
-    current_switch->default_case = node;
+    sw->default_case = node;
     return node;
   }
 
@@ -1761,10 +1788,10 @@ static Node *stmt(Parser *p) {
 
     enter_scope(p);
 
-    char *brk = brk_label;
-    char *cont = cont_label;
-    brk_label = node->break_label = new_unique_name(p);
-    cont_label = node->cont_label = new_unique_name(p);
+    node->break_label = new_unique_name(p);
+    node->cont_label = new_unique_name(p);
+    ControlContext ctx;
+    enter_control(p, &ctx, node);
 
     if (is_typename(p, peek(p))) {
       Type *basety = declspec(p, NULL);
@@ -1784,8 +1811,7 @@ static Node *stmt(Parser *p) {
     node->then = stmt(p);
 
     leave_scope(p);
-    brk_label = brk;
-    cont_label = cont;
+    leave_control(p, &ctx);
     return node;
   }
 
@@ -1796,31 +1822,30 @@ static Node *stmt(Parser *p) {
     node->cond = expr(p);
     expect(p, TK_RPAREN);
 
-    char *brk = brk_label;
-    char *cont = cont_label;
-    brk_label = node->break_label = new_unique_name(p);
-    cont_label = node->cont_label = new_unique_name(p);
+    node->break_label = new_unique_name(p);
+    node->cont_label = new_unique_name(p);
+    ControlContext ctx;
+    enter_control(p, &ctx, node);
 
     node->then = stmt(p);
 
-    brk_label = brk;
-    cont_label = cont;
+    leave_control(p, &ctx);
     return node;
   }
 
   if (tok->kind == TK_DO) {
     Node *node = new_node(ND_DO, tok);
 
-    char *brk = brk_label;
-    char *cont = cont_label;
-    brk_label = node->break_label = new_unique_name(p);
-    cont_label = node->cont_label = new_unique_name(p);
+    node->break_label = new_unique_name(p);
+    node->cont_label = new_unique_name(p);
+    ControlContext ctx;
+    enter_control(p, &ctx, node);
 
     advance(p);
     node->then = stmt(p);
 
-    brk_label = brk;
-    cont_label = cont;
+    // Leave before parsing the trailing condition.
+    leave_control(p, &ctx);
 
     expect(p, TK_WHILE);
     expect(p, TK_LPAREN);
@@ -1854,20 +1879,22 @@ static Node *stmt(Parser *p) {
   }
 
   if (tok->kind == TK_BREAK) {
-    if (!brk_label)
+    Node *target = find_break_target(p->fn);
+    if (!target)
       error_tok(tok, "stray break");
     Node *node = new_node(ND_GOTO, tok);
-    node->unique_label = brk_label;
+    node->unique_label = target->break_label;
     advance(p);
     expect(p, TK_SEMICOLON);
     return node;
   }
 
   if (tok->kind == TK_CONTINUE) {
-    if (!cont_label)
+    Node *target = find_continue_target(p->fn);
+    if (!target)
       error_tok(tok, "stray continue");
     Node *node = new_node(ND_GOTO, tok);
-    node->unique_label = cont_label;
+    node->unique_label = target->cont_label;
     advance(p);
     expect(p, TK_SEMICOLON);
     return node;
@@ -3560,8 +3587,6 @@ void parse(TranslationUnit *tu) {
   };
   Parser *p = &parser;
   tu->globals = NULL;
-  brk_label = cont_label = NULL;
-  current_switch = NULL;
   declare_builtin_symbols();
 
   while (!check(p, TK_EOF)) {
