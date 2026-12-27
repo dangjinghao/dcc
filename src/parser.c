@@ -68,6 +68,30 @@ struct Parser {
   FunctionContext *fn;
 };
 
+typedef enum {
+  BP_NONE = 0,
+  BP_COMMA,
+  BP_ASSIGN,
+  BP_CONDITIONAL,
+  BP_LOGOR,
+  BP_LOGAND,
+  BP_BITOR,
+  BP_BITXOR,
+  BP_BITAND,
+  BP_EQUALITY,
+  BP_RELATIONAL,
+  BP_SHIFT,
+  BP_ADD,
+  BP_MUL,
+  BP_PREFIX,
+  BP_POSTFIX,
+} BindingPower;
+
+typedef struct {
+  uint8_t left;
+  uint8_t right;
+} Binding;
+
 static Token *peek(Parser *p) { return p->tok; }
 
 // Look ahead without moving the cursor. Once EOF is reached, stay there.
@@ -163,19 +187,11 @@ static int64_t eval_lval_addr_offset(Node *node, Node **label_node);
 static bool is_const_expr(Node *node);
 static int64_t const_expr(Parser *p);
 static Node *assign(Parser *p);
-static Node *logor(Parser *p);
+static Node *parse_expr(Parser *p, int min_bp);
+static Node *parse_infix(Parser *p, Node *lhs, Token *tok, int min_bp);
 static Node *conditional(Parser *p);
-static Node *logand(Parser *p);
-static Node *bitor(Parser *p);
-static Node *bitxor(Parser *p);
-static Node *bitand(Parser *p);
-static Node *equality(Parser *p);
-static Node *relational(Parser *p);
-static Node *shift(Parser *p);
-static Node *add(Parser *p);
 static Node *new_add(Node *lhs, Node *rhs, Token *tok, bool self_assign);
 static Node *new_sub(Node *lhs, Node *rhs, Token *tok, bool self_assign);
-static Node *mul(Parser *p);
 static Node *cast(Parser *p);
 static Member *get_struct_member(Type *ty, Token *tok);
 static Type *struct_decl(Parser *p);
@@ -2384,9 +2400,9 @@ static Node *assign(Parser *p) {
   return node;
 }
 
-// conditional = logor ("?" expr? ":" conditional)?
+// conditional = parse_expr(BP_LOGOR) ("?" expr? ":" conditional)?
 static Node *conditional(Parser *p) {
-  Node *cond = logor(p);
+  Node *cond = parse_expr(p, BP_LOGOR);
   Token *tok = peek(p);
 
   if (!check(p, TK_QUESTION)) {
@@ -2417,129 +2433,6 @@ static Node *conditional(Parser *p) {
   expect(p, TK_COLON);
   node->_else = conditional(p);
   return node;
-}
-
-// logor = logand ("||" logand)*
-static Node *logor(Parser *p) {
-  Node *node = logand(p);
-  while (check(p, TK_LOGOR)) {
-    Token *start = advance(p);
-    node = new_binary(ND_LOGOR, node, logand(p), start);
-  }
-  return node;
-}
-
-// logand = bitor ("&&" bitor)*
-static Node *logand(Parser *p) {
-  Node *node = bitor(p);
-  while (check(p, TK_LOGAND)) {
-    Token *start = advance(p);
-    node = new_binary(ND_LOGAND, node, bitor(p), start);
-  }
-  return node;
-}
-
-// bitor = bitxor ("|" bitxor)*
-static Node *bitor(Parser *p) {
-  Node *node = bitxor(p);
-  while (check(p, TK_PIPE)) {
-    Token *start = advance(p);
-    node = new_binary(ND_BITOR, node, bitxor(p), start);
-  }
-  return node;
-}
-
-// bitxor = bitand ("^" bitand)*
-static Node *bitxor(Parser *p) {
-  Node *node = bitand(p);
-  while (check(p, TK_CARET)) {
-    Token *start = advance(p);
-    node = new_binary(ND_BITXOR, node, bitand(p), start);
-  }
-  return node;
-}
-
-// bitand = equality ("&" equality)*
-static Node *bitand(Parser *p) {
-  Node *node = equality(p);
-  while (check(p, TK_AMP)) {
-    Token *start = advance(p);
-    node = new_binary(ND_BITAND, node, equality(p), start);
-  }
-  return node;
-}
-
-// equality = relational ("==" relational | "!=" relational)*
-static Node *equality(Parser *p) {
-  Node *node = relational(p);
-
-  for (;;) {
-    Token *start = peek(p);
-
-    if (consume(p, TK_EQ)) {
-      node = new_binary(ND_EQ, node, relational(p), start);
-      continue;
-    }
-
-    if (consume(p, TK_NE)) {
-      node = new_binary(ND_NE, node, relational(p), start);
-      continue;
-    }
-
-    return node;
-  }
-}
-
-// relational = shift ("<" shift | "<=" shift | ">" shift | ">=" shift)*
-static Node *relational(Parser *p) {
-  Node *node = shift(p);
-
-  for (;;) {
-    Token *start = peek(p);
-
-    if (consume(p, TK_LT)) {
-      node = new_binary(ND_LT, node, shift(p), start);
-      continue;
-    }
-
-    if (consume(p, TK_LE)) {
-      node = new_binary(ND_LE, node, shift(p), start);
-      continue;
-    }
-
-    if (consume(p, TK_GT)) {
-      node = new_binary(ND_LT, shift(p), node, start);
-      continue;
-    }
-
-    if (consume(p, TK_GE)) {
-      node = new_binary(ND_LE, shift(p), node, start);
-      continue;
-    }
-
-    return node;
-  }
-}
-
-// shift = add ("<<" add | ">>" add)*
-static Node *shift(Parser *p) {
-  Node *node = add(p);
-
-  for (;;) {
-    Token *start = peek(p);
-
-    if (consume(p, TK_SHL)) {
-      node = new_binary(ND_SHL, node, add(p), start);
-      continue;
-    }
-
-    if (consume(p, TK_SHR)) {
-      node = new_binary(ND_SHR, node, add(p), start);
-      continue;
-    }
-
-    return node;
-  }
 }
 
 // In C, `+` operator is overloaded to perform the pointer arithmetic.
@@ -2618,50 +2511,85 @@ static Node *new_sub(Node *lhs, Node *rhs, Token *tok, bool self_assign) {
   error_tok(tok, "invalid operands");
 }
 
-// add = mul ("+" mul | "-" mul)*
-static Node *add(Parser *p) {
-  Node *node = mul(p);
+// Only ordinary binary operators use binding powers for now.
+static const Binding bindings[TK_COUNT] = {
+    [TK_LOGOR] = {BP_LOGOR, BP_LOGOR + 1},
+    [TK_LOGAND] = {BP_LOGAND, BP_LOGAND + 1},
+    [TK_PIPE] = {BP_BITOR, BP_BITOR + 1},
+    [TK_CARET] = {BP_BITXOR, BP_BITXOR + 1},
+    [TK_AMP] = {BP_BITAND, BP_BITAND + 1},
+    [TK_EQ] = {BP_EQUALITY, BP_EQUALITY + 1},
+    [TK_NE] = {BP_EQUALITY, BP_EQUALITY + 1},
+    [TK_LT] = {BP_RELATIONAL, BP_RELATIONAL + 1},
+    [TK_LE] = {BP_RELATIONAL, BP_RELATIONAL + 1},
+    [TK_GT] = {BP_RELATIONAL, BP_RELATIONAL + 1},
+    [TK_GE] = {BP_RELATIONAL, BP_RELATIONAL + 1},
+    [TK_SHL] = {BP_SHIFT, BP_SHIFT + 1},
+    [TK_SHR] = {BP_SHIFT, BP_SHIFT + 1},
+    [TK_PLUS] = {BP_ADD, BP_ADD + 1},
+    [TK_MINUS] = {BP_ADD, BP_ADD + 1},
+    [TK_STAR] = {BP_MUL, BP_MUL + 1},
+    [TK_SLASH] = {BP_MUL, BP_MUL + 1},
+    [TK_PERCENT] = {BP_MUL, BP_MUL + 1},
+};
+
+static Node *parse_expr(Parser *p, int min_bp) {
+  Node *lhs = cast(p);
 
   for (;;) {
-    Token *start = peek(p);
+    Token *tok = peek(p);
+    Binding bp = bindings[tok->kind];
 
-    if (consume(p, TK_PLUS)) {
-      node = new_add(node, mul(p), start, false);
-      continue;
-    }
+    if (bp.left < min_bp)
+      return lhs;
 
-    if (consume(p, TK_MINUS)) {
-      node = new_sub(node, mul(p), start, false);
-      continue;
-    }
-
-    return node;
+    advance(p);
+    lhs = parse_infix(p, lhs, tok, bp.right);
   }
 }
 
-// mul = cast ("*" cast | "/" cast | "%" cast)*
-static Node *mul(Parser *p) {
-  Node *node = cast(p);
+static Node *parse_infix(Parser *p, Node *lhs, Token *tok, int min_bp) {
+  Node *rhs = parse_expr(p, min_bp);
 
-  for (;;) {
-    Token *start = peek(p);
-
-    if (consume(p, TK_STAR)) {
-      node = new_binary(ND_MUL, node, cast(p), start);
-      continue;
-    }
-
-    if (consume(p, TK_SLASH)) {
-      node = new_binary(ND_DIV, node, cast(p), start);
-      continue;
-    }
-
-    if (consume(p, TK_PERCENT)) {
-      node = new_binary(ND_MOD, node, cast(p), start);
-      continue;
-    }
-
-    return node;
+  switch (tok->kind) {
+  case TK_PLUS:
+    return new_add(lhs, rhs, tok, false);
+  case TK_MINUS:
+    return new_sub(lhs, rhs, tok, false);
+  case TK_STAR:
+    return new_binary(ND_MUL, lhs, rhs, tok);
+  case TK_SLASH:
+    return new_binary(ND_DIV, lhs, rhs, tok);
+  case TK_PERCENT:
+    return new_binary(ND_MOD, lhs, rhs, tok);
+  case TK_SHL:
+    return new_binary(ND_SHL, lhs, rhs, tok);
+  case TK_SHR:
+    return new_binary(ND_SHR, lhs, rhs, tok);
+  case TK_LT:
+    return new_binary(ND_LT, lhs, rhs, tok);
+  case TK_LE:
+    return new_binary(ND_LE, lhs, rhs, tok);
+  case TK_GT:
+    return new_binary(ND_LT, rhs, lhs, tok);
+  case TK_GE:
+    return new_binary(ND_LE, rhs, lhs, tok);
+  case TK_EQ:
+    return new_binary(ND_EQ, lhs, rhs, tok);
+  case TK_NE:
+    return new_binary(ND_NE, lhs, rhs, tok);
+  case TK_AMP:
+    return new_binary(ND_BITAND, lhs, rhs, tok);
+  case TK_CARET:
+    return new_binary(ND_BITXOR, lhs, rhs, tok);
+  case TK_PIPE:
+    return new_binary(ND_BITOR, lhs, rhs, tok);
+  case TK_LOGAND:
+    return new_binary(ND_LOGAND, lhs, rhs, tok);
+  case TK_LOGOR:
+    return new_binary(ND_LOGOR, lhs, rhs, tok);
+  default:
+    error_tok(tok, "invalid expression");
   }
 }
 

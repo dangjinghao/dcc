@@ -51,6 +51,7 @@ typedef enum {
 #undef XMACRO
 #undef PMACRO
 
+  TK_COUNT,
 } TokenKind;
 
 // Only TK_NUM and TK_STR tokens own a Literal. Allocating it separately keeps
