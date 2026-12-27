@@ -107,12 +107,23 @@ set_tests_properties(stage1/astrepr PROPERTIES
 )
 add_dependencies(test_stage1 astrepr)
 
-add_test(
-    NAME stage1/astrepr-block-extern-leak
-    COMMAND "$<TARGET_FILE:astrepr>"
-        "${CMAKE_CURRENT_SOURCE_DIR}/block-extern-leak.c"
-)
-set_tests_properties(stage1/astrepr-block-extern-leak PROPERTIES
-    LABELS stage1
-    PASS_REGULAR_EXPRESSION "undefined variable"
-)
+function(_dcc_add_parser_error_test name pattern)
+    add_test(
+        NAME stage1/astrepr-${name}
+        COMMAND "$<TARGET_FILE:astrepr>"
+            "${CMAKE_CURRENT_SOURCE_DIR}/${name}.c"
+    )
+    set_tests_properties(stage1/astrepr-${name} PROPERTIES
+        LABELS stage1
+        PASS_REGULAR_EXPRESSION "${pattern}"
+    )
+endfunction()
+
+_dcc_add_parser_error_test(block-extern-leak "undefined variable")
+_dcc_add_parser_error_test(conflicting-function-types "conflicting types for f")
+_dcc_add_parser_error_test(conflicting-variable-types "conflicting types for x")
+_dcc_add_parser_error_test(conflicting-array-types "conflicting types for a")
+_dcc_add_parser_error_test(extern-initializer-in-block "initialized and declared 'extern'")
+_dcc_add_parser_error_test(duplicate-initialization "redefinition of x")
+_dcc_add_parser_error_test(incomplete-internal-tentative "tentative definition of a has incomplete type")
+_dcc_add_parser_error_test(incomplete-external-tentative "tentative definition of s has incomplete type")

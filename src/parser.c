@@ -185,7 +185,7 @@ static Node *funcall(Parser *p, Node *node);
 static Node *unary(Parser *p);
 static Node *primary(Parser *p);
 static void parse_typedef(Parser *p, Type *basety);
-static void parse_gvar_decl(Parser *p, Type *basety, VarAttr *attr, Type *ty);
+static void parse_gvar_decl(Parser *p, VarAttr *attr, Type *ty, bool is_global);
 static bool parse_func_decl(Parser *p, Type *basety, VarAttr *attr, Type *ty);
 static void attribute_list(Parser *p, Type *ty);
 static void parse_asm_label(Parser *p, Obj *fn);
@@ -352,6 +352,63 @@ static Linkage linkage_for_decl(Parser *p, Token *name, VarAttr *attr,
                     "declaration");
   }
   return linkage;
+}
+
+// f() without a prototype is represented as variadic with no params.
+static bool is_no_proto_func(Type *ty) {
+  return ty->kind == TY_FUNC && ty->is_variadic && !ty->params;
+}
+
+// Reuse is_compatible for declarations, keeping old-style f() compatible
+// with a non-variadic prototype (this is not a full composite-type algorithm).
+static bool is_compatible_decl(Type *t1, Type *t2, bool t1_def, bool t2_def) {
+  if (t1->origin)
+    return is_compatible_decl(t1->origin, t2, t1_def, t2_def);
+  if (t2->origin)
+    return is_compatible_decl(t1, t2->origin, t1_def, t2_def);
+
+  if (is_no_proto_func(t1) || is_no_proto_func(t2)) {
+    if (t1->kind != TY_FUNC || t2->kind != TY_FUNC)
+      return false;
+    bool t1_no_proto = is_no_proto_func(t1);
+    Type *proto = t1_no_proto ? t2 : t1;
+    if (proto->is_variadic && proto->params)
+      return false;
+    for (Type *param = proto->params; param; param = param->next) {
+      if (param->kind == TY_CHAR || param->kind == TY_SHORT ||
+          param->kind == TY_BOOL || param->kind == TY_FLOAT)
+        return false;
+    }
+    if (proto->params && (t1_no_proto ? t1_def : t2_def))
+      return false;
+    return is_compatible(t1->return_ty, t2->return_ty);
+  }
+
+  if (t1->kind == TY_PTR && t2->kind == TY_PTR)
+    return is_compatible_decl(t1->base, t2->base, false, false);
+  if (t1->kind == TY_ARRAY && t2->kind == TY_ARRAY)
+    return is_compatible_decl(t1->base, t2->base, false, false) &&
+           (t1->array_len < 0 || t2->array_len < 0 ||
+            t1->array_len == t2->array_len);
+  return is_compatible(t1, t2);
+}
+
+// Keep the most complete compatible array type without mutating shared types.
+static Type *merge_decl_type(Type *old_ty, Type *new_ty) {
+  if (old_ty->kind != TY_ARRAY || new_ty->kind != TY_ARRAY)
+    return old_ty;
+
+  Type *base = merge_decl_type(old_ty->base, new_ty->base);
+  int len = old_ty->array_len >= 0 ? old_ty->array_len : new_ty->array_len;
+  if (base == old_ty->base && len == old_ty->array_len)
+    return old_ty;
+  return array_of(base, len);
+}
+
+static bool is_incomplete_type(Type *ty) {
+  if (ty->kind == TY_ARRAY)
+    return ty->array_len < 0 || is_incomplete_type(ty->base);
+  return ty->size < 0;
 }
 
 static Initializer *new_initializer(Type *ty, bool is_flexible) {
@@ -1036,7 +1093,7 @@ static Node *declaration(Parser *p, Type *basety, VarAttr *attr,
       error_tok(peek(p), "'inline' can only appear on functions");
 
     if (is_global || (attr && attr->is_extern)) {
-      parse_gvar_decl(p, basety, attr, ty);
+      parse_gvar_decl(p, attr, ty, is_global);
       continue;
     }
 
@@ -3485,8 +3542,9 @@ static void resolve_goto_labels(FunctionContext *fn) {
 
 // Handle a single variable declarator. Called once per declarator in a
 // comma-separated top-level declaration list.
-static void parse_gvar_decl(Parser *p, Type *basety, VarAttr *attr, Type *ty) {
-  Token *tok = peek(p);
+static void parse_gvar_decl(Parser *p, VarAttr *attr, Type *ty,
+                            bool is_global) {
+  Token *tok = ty->name;
   if (attr->is_inline)
     error_tok(tok, "'inline' can only appear on functions");
   char *name_str = get_ident(ty->name);
@@ -3495,18 +3553,19 @@ static void parse_gvar_decl(Parser *p, Type *basety, VarAttr *attr, Type *ty) {
     error_tok(tok, "redeclared as a different kind of symbol");
   Linkage linkage = linkage_for_decl(p, ty->name, attr, var, false);
   if (var) {
+    if (!is_compatible_decl(var->ty, ty, false, false))
+      error_tok(tok, "conflicting types for %s", name_str);
     if (var->is_tls != attr->is_tls)
       error_tok(tok, "thread-local declaration conflicts with a same name "
                      "non-thread-local "
                      "declaration");
-    if (var->init && tok->kind == TK_ASSIGN)
-      error_tok(tok, "redefinition of %s", var->name);
-    var->is_definition = var->is_definition || !attr->is_extern;
+    var->ty = merge_decl_type(var->ty, ty);
   } else {
     var = new_gvar(p, name_str, ty);
-    var->is_definition = !attr->is_extern;
+    var->is_definition = false;
     var->linkage = linkage;
     var->is_tls = attr->is_tls;
+    var->tok = tok;
     if (attr->align)
       var->align = attr->align;
     put_symbol(p, var);
@@ -3515,17 +3574,25 @@ static void parse_gvar_decl(Parser *p, Type *basety, VarAttr *attr, Type *ty) {
   bind_var(p, ty->name, name_str, var);
   after_declaration(p, var);
 
-  if (check(p, TK_ASSIGN)) {
-    if (attr->is_extern)
-      error_tok(peek(p), "%s initialized and declared 'extern'", name_str);
+  bool has_init = check(p, TK_ASSIGN);
+  if (has_init && !is_global)
+    error_tok(peek(p), "%s initialized and declared 'extern'", name_str);
+  if (has_init && var->init)
+    error_tok(peek(p), "redefinition of %s", var->name);
+  if (is_global && (!attr->is_extern || has_init)) {
+    if (!var->is_definition || has_init)
+      var->tok = tok;
+    var->is_definition = true;
+  }
+
+  if (is_global && !attr->is_extern && !has_init &&
+      var->linkage == LINK_INTERNAL && is_incomplete_type(var->ty))
+    error_tok(tok, "tentative definition of %s has incomplete type", name_str);
+
+  if (has_init) {
     advance(p);
     gvar_initializer(p, var);
   }
-
-  if (var->is_definition && !var->is_tls && !var->init)
-    var->is_tentative = true;
-  else
-    var->is_tentative = false;
 
   var->is_live = true;
 }
@@ -3547,28 +3614,34 @@ static void parse_asm_label(Parser *p, Obj *fn) {
 // Returns false if a function definition was parsed.
 static bool parse_func_decl(Parser *p, Type *basety, VarAttr *attr, Type *ty) {
   Token *tok = peek(p);
+  Token *name_tok = ty->name;
+  bool is_def = tok->kind == TK_LBRACE;
   char *name_str = get_ident(ty->name);
   Obj *fn = lookup_symbol(p, ty->name);
-  if (fn) {
-    if (fn->kind != OBJ_FUNCTION)
-      error_tok(tok, "redeclared %s as a different kind of symbol", name_str);
-    if (fn->is_definition && tok->kind == TK_LBRACE)
-      error_tok(tok, "redefinition of %s", name_str);
-  }
+  if (fn && fn->kind != OBJ_FUNCTION)
+    error_tok(tok, "redeclared %s as a different kind of symbol", name_str);
   Linkage linkage = linkage_for_decl(p, ty->name, attr, fn, true);
   if (fn) {
-    fn->is_definition = fn->is_definition || tok->kind == TK_LBRACE;
+    if (!is_compatible_decl(fn->ty, ty, fn->is_definition, is_def))
+      error_tok(name_tok, "conflicting types for %s", name_str);
+    if (fn->is_definition && is_def)
+      error_tok(tok, "redefinition of %s", name_str);
+    fn->is_definition = fn->is_definition || is_def;
     fn->is_inline = fn->is_inline || attr->is_inline;
-    if (tok->kind == TK_LBRACE) {
+    if (is_def) {
       // update fn.ty because the previous function declaration may has
       // different param names
+      fn->ty = ty;
+    } else if (!fn->is_definition && is_no_proto_func(fn->ty) &&
+               !is_no_proto_func(ty)) {
       fn->ty = ty;
     }
   } else {
     fn = new_gvar(p, name_str, ty);
     fn->kind = OBJ_FUNCTION;
     fn->fn = NULL;
-    fn->is_definition = tok->kind == TK_LBRACE;
+    fn->tok = name_tok;
+    fn->is_definition = is_def;
     fn->linkage = linkage;
     fn->is_inline = attr->is_inline;
     fn->is_inline_internal =
@@ -3614,6 +3687,32 @@ static bool parse_func_decl(Parser *p, Type *basety, VarAttr *attr, Type *ty) {
   return false;
 }
 
+// Complete and validate tentative definitions once the whole translation
+// unit has been parsed and all declarations have been merged.
+static void finalize_tentative_definitions(TranslationUnit *tu) {
+  for (Obj *var = tu->globals; var; var = var->next) {
+    if (var->kind != OBJ_GLOBAL || var->linkage == LINK_NONE)
+      continue;
+    if (!var->is_definition || var->init)
+      continue;
+
+    Type *ty = var->ty;
+    // Only external tentative arrays with a missing bound are completed.
+    if (var->linkage == LINK_EXTERNAL && ty->kind == TY_ARRAY &&
+        ty->array_len < 0) {
+      var->ty = array_of(ty->base, 1);
+      ty = var->ty;
+    }
+
+    if (is_incomplete_type(ty))
+      error_tok(var->tok, "tentative definition of %s has incomplete type",
+                var->name);
+
+    // Preserve existing -fcommon/TLS behavior.
+    var->is_tentative = !var->is_tls;
+  }
+}
+
 static void declare_builtin_symbols(void) {
   {
   }
@@ -3644,4 +3743,6 @@ void parse(TranslationUnit *tu) {
 
     declaration(p, basety, &attr, true);
   }
+
+  finalize_tentative_definitions(tu);
 }
