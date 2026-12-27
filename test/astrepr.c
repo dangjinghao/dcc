@@ -12,3 +12,5 @@ int g(int n) {
   vla[0] = n;
   return arr[1] + s.a + vla[0];
 }
+
+void comma(int a, int b, int c) { a, b, c; }

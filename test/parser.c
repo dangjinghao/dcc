@@ -53,11 +53,12 @@ int main(int argc, char **argv) {
   check(saw_anon, "expected anonymous global object names");
 
   Obj *g = NULL;
+  Obj *comma = NULL;
   for (Obj *o = tu1.globals; o; o = o->next) {
-    if (o->name && strcmp(o->name, "g") == 0) {
+    if (o->name && strcmp(o->name, "g") == 0)
       g = o;
-      break;
-    }
+    if (o->name && strcmp(o->name, "comma") == 0)
+      comma = o;
   }
   check(g && g->kind == OBJ_FUNCTION, "missing function g");
   check(g->fn, "missing function definition data for g");
@@ -81,5 +82,19 @@ int main(int argc, char **argv) {
     next_local++;
   }
   check(next_local == 3, "g local variables missing");
+
+  check(comma && comma->kind == OBJ_FUNCTION, "missing function comma");
+  check(comma->fn, "missing function definition data for comma");
+  check(comma->fn->body, "comma missing function body");
+  Node *stmt = comma->fn->body->body;
+  check(stmt, "comma missing first statement");
+  check(stmt->kind == ND_EXPR_STMT, "comma first statement kind mismatch");
+  check(stmt->lhs, "comma missing expression");
+  check(stmt->lhs->kind == ND_COMMA, "comma expression kind mismatch");
+  check(stmt->lhs->lhs && stmt->lhs->rhs, "comma expression missing operands");
+  check(stmt->lhs->lhs->kind == ND_COMMA,
+        "comma expression not left associative");
+  check(stmt->lhs->rhs->kind == ND_VAR,
+        "comma expression right operand kind mismatch");
   return 0;
 }

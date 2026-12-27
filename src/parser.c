@@ -87,11 +87,6 @@ typedef enum {
   BP_POSTFIX,
 } BindingPower;
 
-typedef struct {
-  uint8_t left;
-  uint8_t right;
-} Binding;
-
 static Token *peek(Parser *p) { return p->tok; }
 
 // Look ahead without moving the cursor. Once EOF is reached, stay there.
@@ -2081,17 +2076,8 @@ static Node *expr_stmt(Parser *p) {
   return node;
 }
 
-// expr = assign ("," expr)?
-static Node *expr(Parser *p) {
-  Node *node = assign(p);
-
-  if (check(p, TK_COMMA)) {
-    Token *tok = advance(p);
-    return new_binary(ND_COMMA, node, expr(p), tok);
-  }
-
-  return node;
-}
+// expr = parse_expr(BP_COMMA)
+static Node *expr(Parser *p) { return parse_expr(p, BP_COMMA); }
 
 int64_t eval(Node *node) { return eval2(node, NULL); }
 
@@ -2335,81 +2321,16 @@ double eval_double(Node *node) {
   error_tok(node->tok, "not a compile-time constant");
 }
 
-// assign    = conditional (assign-op assign)?
-// assign-op = "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^="
-//           | "<<=" | ">>="
-static Node *assign(Parser *p) {
-  Node *node = conditional(p);
-  Token *tok = peek(p);
+// assign = parse_expr(BP_ASSIGN)
+static Node *assign(Parser *p) { return parse_expr(p, BP_ASSIGN); }
 
-  if (tok->kind == TK_ASSIGN) {
-    advance(p);
-    return new_binary(ND_ASSIGN, node, assign(p), tok);
-  }
+// conditional = parse_expr(BP_CONDITIONAL)
+static Node *conditional(Parser *p) { return parse_expr(p, BP_CONDITIONAL); }
 
-  if (tok->kind == TK_PLUS_ASSIGN) {
-    advance(p);
-    return new_add(node, assign(p), tok, true);
-  }
-
-  if (tok->kind == TK_MINUS_ASSIGN) {
-    advance(p);
-    return new_sub(node, assign(p), tok, true);
-  }
-
-  if (tok->kind == TK_MUL_ASSIGN) {
-    advance(p);
-    return new_binary(ND_SA_MUL, node, assign(p), tok);
-  }
-
-  if (tok->kind == TK_SLASH_ASSIGN) {
-    advance(p);
-    return new_binary(ND_SA_DIV, node, assign(p), tok);
-  }
-
-  if (tok->kind == TK_PERCENT_ASSIGN) {
-    advance(p);
-    return new_binary(ND_SA_MOD, node, assign(p), tok);
-  }
-
-  if (tok->kind == TK_AMP_ASSIGN) {
-    advance(p);
-    return new_binary(ND_SA_BITAND, node, assign(p), tok);
-  }
-
-  if (tok->kind == TK_PIPE_ASSIGN) {
-    advance(p);
-    return new_binary(ND_SA_BITOR, node, assign(p), tok);
-  }
-
-  if (tok->kind == TK_CARET_ASSIGN) {
-    advance(p);
-    return new_binary(ND_SA_BITXOR, node, assign(p), tok);
-  }
-
-  if (tok->kind == TK_SHL_ASSIGN) {
-    advance(p);
-    return new_binary(ND_SA_SHL, node, assign(p), tok);
-  }
-
-  if (tok->kind == TK_SHR_ASSIGN) {
-    advance(p);
-    return new_binary(ND_SA_SHR, node, assign(p), tok);
-  }
-
-  return node;
-}
-
-// conditional = parse_expr(BP_LOGOR) ("?" expr? ":" conditional)?
-static Node *conditional(Parser *p) {
-  Node *cond = parse_expr(p, BP_LOGOR);
-  Token *tok = peek(p);
-
-  if (!check(p, TK_QUESTION)) {
-    return cond;
-  }
-
-  if (lookahead(p, 1)->kind == TK_COLON) {
+// Parse `? expr : conditional` after `?` has been consumed.
+static Node *parse_conditional_rhs(Parser *p, Node *cond, Token *tok,
+                                   int min_bp) {
+  if (consume(p, TK_COLON)) {
     // [GNU] Compile `a ?: b` as `tmp = a, (tmp ? tmp : b)`.
     add_type(cond, false);
     Obj *var = new_lvar(p, "", cond->ty);
@@ -2417,21 +2338,17 @@ static Node *conditional(Parser *p) {
     Node *rhs = new_node(ND_COND, tok);
     rhs->cond = new_var_node(var, tok);
     rhs->then = new_var_node(var, tok);
-    advance(p);
-    advance(p);
-    rhs->_else = conditional(p);
+    rhs->_else = parse_expr(p, min_bp);
     add_type(rhs->_else, false);
-    // keep using ND_COMMA, because it's not sequnece and sometimes would be
-    // used in compile-time eval
+    // Use ND_COMMA to preserve constant evaluation support.
     return new_binary(ND_COMMA, lhs, rhs, tok);
   }
 
   Node *node = new_node(ND_COND, tok);
   node->cond = cond;
-  advance(p);
   node->then = expr(p);
   expect(p, TK_COLON);
-  node->_else = conditional(p);
+  node->_else = parse_expr(p, min_bp);
   return node;
 }
 
@@ -2511,26 +2428,40 @@ static Node *new_sub(Node *lhs, Node *rhs, Token *tok, bool self_assign) {
   error_tok(tok, "invalid operands");
 }
 
-// Only ordinary binary operators use binding powers for now.
-static const Binding bindings[TK_COUNT] = {
-    [TK_LOGOR] = {BP_LOGOR, BP_LOGOR + 1},
-    [TK_LOGAND] = {BP_LOGAND, BP_LOGAND + 1},
-    [TK_PIPE] = {BP_BITOR, BP_BITOR + 1},
-    [TK_CARET] = {BP_BITXOR, BP_BITXOR + 1},
-    [TK_AMP] = {BP_BITAND, BP_BITAND + 1},
-    [TK_EQ] = {BP_EQUALITY, BP_EQUALITY + 1},
-    [TK_NE] = {BP_EQUALITY, BP_EQUALITY + 1},
-    [TK_LT] = {BP_RELATIONAL, BP_RELATIONAL + 1},
-    [TK_LE] = {BP_RELATIONAL, BP_RELATIONAL + 1},
-    [TK_GT] = {BP_RELATIONAL, BP_RELATIONAL + 1},
-    [TK_GE] = {BP_RELATIONAL, BP_RELATIONAL + 1},
-    [TK_SHL] = {BP_SHIFT, BP_SHIFT + 1},
-    [TK_SHR] = {BP_SHIFT, BP_SHIFT + 1},
-    [TK_PLUS] = {BP_ADD, BP_ADD + 1},
-    [TK_MINUS] = {BP_ADD, BP_ADD + 1},
-    [TK_STAR] = {BP_MUL, BP_MUL + 1},
-    [TK_SLASH] = {BP_MUL, BP_MUL + 1},
-    [TK_PERCENT] = {BP_MUL, BP_MUL + 1},
+// Left-associative operators use bp+1 on the right; right-associative
+// assignment and conditional reuse bp on the right.
+static const uint8_t precedence[TK_COUNT] = {
+    [TK_COMMA] = BP_COMMA,
+    [TK_ASSIGN] = BP_ASSIGN,
+    [TK_PLUS_ASSIGN] = BP_ASSIGN,
+    [TK_MINUS_ASSIGN] = BP_ASSIGN,
+    [TK_MUL_ASSIGN] = BP_ASSIGN,
+    [TK_SLASH_ASSIGN] = BP_ASSIGN,
+    [TK_PERCENT_ASSIGN] = BP_ASSIGN,
+    [TK_AMP_ASSIGN] = BP_ASSIGN,
+    [TK_PIPE_ASSIGN] = BP_ASSIGN,
+    [TK_CARET_ASSIGN] = BP_ASSIGN,
+    [TK_SHL_ASSIGN] = BP_ASSIGN,
+    [TK_SHR_ASSIGN] = BP_ASSIGN,
+    [TK_QUESTION] = BP_CONDITIONAL,
+    [TK_LOGOR] = BP_LOGOR,
+    [TK_LOGAND] = BP_LOGAND,
+    [TK_PIPE] = BP_BITOR,
+    [TK_CARET] = BP_BITXOR,
+    [TK_AMP] = BP_BITAND,
+    [TK_EQ] = BP_EQUALITY,
+    [TK_NE] = BP_EQUALITY,
+    [TK_LT] = BP_RELATIONAL,
+    [TK_LE] = BP_RELATIONAL,
+    [TK_GT] = BP_RELATIONAL,
+    [TK_GE] = BP_RELATIONAL,
+    [TK_SHL] = BP_SHIFT,
+    [TK_SHR] = BP_SHIFT,
+    [TK_PLUS] = BP_ADD,
+    [TK_MINUS] = BP_ADD,
+    [TK_STAR] = BP_MUL,
+    [TK_SLASH] = BP_MUL,
+    [TK_PERCENT] = BP_MUL,
 };
 
 static Node *parse_expr(Parser *p, int min_bp) {
@@ -2538,20 +2469,47 @@ static Node *parse_expr(Parser *p, int min_bp) {
 
   for (;;) {
     Token *tok = peek(p);
-    Binding bp = bindings[tok->kind];
-
-    if (bp.left < min_bp)
+    int bp = precedence[tok->kind];
+    if (bp < min_bp)
       return lhs;
 
     advance(p);
-    lhs = parse_infix(p, lhs, tok, bp.right);
+    int rhs_bp = (bp == BP_ASSIGN || bp == BP_CONDITIONAL) ? bp : bp + 1;
+    lhs = parse_infix(p, lhs, tok, rhs_bp);
   }
 }
 
 static Node *parse_infix(Parser *p, Node *lhs, Token *tok, int min_bp) {
+  if (tok->kind == TK_QUESTION)
+    return parse_conditional_rhs(p, lhs, tok, min_bp);
+
   Node *rhs = parse_expr(p, min_bp);
 
   switch (tok->kind) {
+  case TK_COMMA:
+    return new_binary(ND_COMMA, lhs, rhs, tok);
+  case TK_ASSIGN:
+    return new_binary(ND_ASSIGN, lhs, rhs, tok);
+  case TK_PLUS_ASSIGN:
+    return new_add(lhs, rhs, tok, true);
+  case TK_MINUS_ASSIGN:
+    return new_sub(lhs, rhs, tok, true);
+  case TK_MUL_ASSIGN:
+    return new_binary(ND_SA_MUL, lhs, rhs, tok);
+  case TK_SLASH_ASSIGN:
+    return new_binary(ND_SA_DIV, lhs, rhs, tok);
+  case TK_PERCENT_ASSIGN:
+    return new_binary(ND_SA_MOD, lhs, rhs, tok);
+  case TK_AMP_ASSIGN:
+    return new_binary(ND_SA_BITAND, lhs, rhs, tok);
+  case TK_PIPE_ASSIGN:
+    return new_binary(ND_SA_BITOR, lhs, rhs, tok);
+  case TK_CARET_ASSIGN:
+    return new_binary(ND_SA_BITXOR, lhs, rhs, tok);
+  case TK_SHL_ASSIGN:
+    return new_binary(ND_SA_SHL, lhs, rhs, tok);
+  case TK_SHR_ASSIGN:
+    return new_binary(ND_SA_SHR, lhs, rhs, tok);
   case TK_PLUS:
     return new_add(lhs, rhs, tok, false);
   case TK_MINUS:
