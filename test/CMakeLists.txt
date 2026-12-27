@@ -84,6 +84,17 @@ add_test(
 set_tests_properties(stage1/lexer PROPERTIES LABELS stage1)
 add_dependencies(test_stage1 lexer_test)
 
+add_executable(parser_test parser.c)
+target_link_libraries(parser_test PRIVATE dcc_core)
+
+add_test(
+    NAME stage1/parser
+    COMMAND "$<TARGET_FILE:parser_test>"
+        "${CMAKE_CURRENT_SOURCE_DIR}/astrepr.c"
+)
+set_tests_properties(stage1/parser PROPERTIES LABELS stage1)
+add_dependencies(test_stage1 parser_test)
+
 add_test(
     NAME stage1/astrepr
     COMMAND "$<TARGET_FILE:astrepr>"

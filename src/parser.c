@@ -48,11 +48,6 @@ struct InitDesg {
 // accumulated to this list.
 static Obj *locals;
 
-// Likewise, global variables are accumulated to this list.
-static Obj *globals;
-
-static Scope *scope = &(Scope){};
-
 // Points to the function object the parser is currently parsing.
 static Obj *current_fn;
 
@@ -68,75 +63,151 @@ static char *cont_label;
 // a switch statement. Otherwise, NULL.
 static Node *current_switch;
 
-static bool is_typename(Token *tok);
-static Type *declspec(Token **rest, Token *tok, VarAttr *attr);
-static Type *typename(Token **rest, Token *tok);
-static Type *enum_specifier(Token **rest, Token *tok);
-static Type *typeof_specifier(Token **rest, Token *tok);
-static Type *type_suffix(Token **rest, Token *tok, Type *ty);
-static Type *declarator(Token **rest, Token *tok, Type *ty);
-static Node *declaration(Token **rest, Token *tok, Type *basety, VarAttr *attr,
+typedef struct Parser Parser;
+struct Parser {
+  TranslationUnit *tu;
+  Token *tok;
+  Scope *scope;
+  int unique_id;
+};
+
+static Token *peek(Parser *p) { return p->tok; }
+
+// Look ahead without moving the cursor. Once EOF is reached, stay there.
+static Token *lookahead(Parser *p, int n) {
+  Token *tok = p->tok;
+  for (int i = 0; i < n && tok->kind != TK_EOF; i++)
+    tok++;
+  return tok;
+}
+
+// Consume and return the current token without moving past EOF.
+static Token *advance(Parser *p) {
+  Token *tok = p->tok;
+  if (tok->kind != TK_EOF)
+    p->tok = tok + 1;
+  return tok;
+}
+
+static bool check(Parser *p, TokenKind tk) { return peek(p)->kind == tk; }
+
+static bool consume(Parser *p, TokenKind tk) {
+  if (!check(p, tk))
+    return false;
+  advance(p);
+  return true;
+}
+
+static bool token_equal(Token *tok, char *str) {
+  return strlen(str) == tok->len && memcmp(tok->loc, str, tok->len) == 0;
+}
+
+static bool check_text(Parser *p, char *str) {
+  return token_equal(peek(p), str);
+}
+
+static bool consume_text(Parser *p, char *str) {
+  if (!check_text(p, str))
+    return false;
+  advance(p);
+  return true;
+}
+
+static char *token_kind_str(TokenKind tk) {
+  switch (tk) {
+#define XMACRO(kw, str)                                                        \
+  case kw:                                                                     \
+    return str;
+#define PMACRO(punct, str)                                                     \
+  case punct:                                                                  \
+    return str;
+#include "tokens.h"
+#undef XMACRO
+#undef PMACRO
+  case TK_EOF:
+    return "<EOF>";
+  case TK_IDENT:
+    return "<IDENT>";
+  case TK_STR:
+    return "<STR>";
+  case TK_NUM:
+    return "<NUM>";
+  }
+  return "?";
+}
+
+static Token *expect(Parser *p, TokenKind tk) {
+  Token *tok = peek(p);
+  if (tok->kind != tk)
+    error_tok(tok, "expected '%s'", token_kind_str(tk));
+  return advance(p);
+}
+
+static bool is_typename(Parser *p, Token *tok);
+static Type *declspec(Parser *p, VarAttr *attr);
+static Type *typename(Parser *p);
+static Type *enum_specifier(Parser *p);
+static Type *typeof_specifier(Parser *p);
+static Type *type_suffix(Parser *p, Type *ty);
+static Type *declarator(Parser *p, Type *ty);
+static Node *declaration(Parser *p, Type *basety, VarAttr *attr,
                          bool is_global);
-static void array_initializer2(Token **rest, Token *tok, Initializer *init,
-                               int i);
-static void struct_initializer2(Token **rest, Token *tok, Initializer *init,
-                                Member *mem);
-static void initializer2(Token **rest, Token *tok, Initializer *init);
-static Initializer *initializer(Token **rest, Token *tok, Type *ty,
-                                Type **new_ty);
-static Node *lvar_initializer(Token **rest, Token *tok, Obj *var);
-static void gvar_initializer(Token **rest, Token *tok, Obj *var);
-static Node *compound_stmt(Token **rest, Token *tok);
-static Node *stmt(Token **rest, Token *tok);
-static Node *expr_stmt(Token **rest, Token *tok);
-static Node *expr(Token **rest, Token *tok);
+static void array_initializer2(Parser *p, Initializer *init, int i);
+static void struct_initializer2(Parser *p, Initializer *init, Member *mem);
+static void initializer2(Parser *p, Initializer *init);
+static Initializer *initializer(Parser *p, Type *ty, Type **new_ty);
+static Node *lvar_initializer(Parser *p, Obj *var);
+static void gvar_initializer(Parser *p, Obj *var);
+static Node *compound_stmt(Parser *p);
+static Node *stmt(Parser *p);
+static Node *expr_stmt(Parser *p);
+static Node *expr(Parser *p);
 static int64_t eval_lval_addr_offset(Node *node, Node **label_node);
 static bool is_const_expr(Node *node);
-static Node *assign(Token **rest, Token *tok);
-static Node *logor(Token **rest, Token *tok);
-static Node *conditional(Token **rest, Token *tok);
-static Node *logand(Token **rest, Token *tok);
-static Node *bitor(Token **rest, Token *tok);
-static Node *bitxor(Token **rest, Token *tok);
-static Node *bitand(Token **rest, Token *tok);
-static Node *equality(Token **rest, Token *tok);
-static Node *relational(Token **rest, Token *tok);
-static Node *shift(Token **rest, Token *tok);
-static Node *add(Token **rest, Token *tok);
+static int64_t const_expr(Parser *p);
+static Node *assign(Parser *p);
+static Node *logor(Parser *p);
+static Node *conditional(Parser *p);
+static Node *logand(Parser *p);
+static Node *bitor(Parser *p);
+static Node *bitxor(Parser *p);
+static Node *bitand(Parser *p);
+static Node *equality(Parser *p);
+static Node *relational(Parser *p);
+static Node *shift(Parser *p);
+static Node *add(Parser *p);
 static Node *new_add(Node *lhs, Node *rhs, Token *tok, bool self_assign);
 static Node *new_sub(Node *lhs, Node *rhs, Token *tok, bool self_assign);
-static Node *mul(Token **rest, Token *tok);
-static Node *cast(Token **rest, Token *tok);
+static Node *mul(Parser *p);
+static Node *cast(Parser *p);
 static Member *get_struct_member(Type *ty, Token *tok);
-static Type *struct_decl(Token **rest, Token *tok);
-static Type *union_decl(Token **rest, Token *tok);
-static Node *postfix(Token **rest, Token *tok);
-static Node *funcall(Token **rest, Token *tok, Node *node);
-static Node *unary(Token **rest, Token *tok);
-static Node *primary(Token **rest, Token *tok);
-static Token *parse_typedef(Token *tok, Type *basety);
-static Token *parse_gvar_decl(Token *tok, Type *basety, VarAttr *attr,
-                              Type *ty);
-static bool parse_func_decl(Token **rest, Token *tok, Type *basety,
-                            VarAttr *attr, Type *ty);
-static Token *attribute_list(Token *tok, Type *ty);
-static Token *parse_asm_label(Token *tok, Obj *fn);
+static Type *struct_decl(Parser *p);
+static Type *union_decl(Parser *p);
+static Node *postfix(Parser *p);
+static Node *funcall(Parser *p, Node *node);
+static Node *unary(Parser *p);
+static Node *primary(Parser *p);
+static void parse_typedef(Parser *p, Type *basety);
+static void parse_gvar_decl(Parser *p, Type *basety, VarAttr *attr, Type *ty);
+static bool parse_func_decl(Parser *p, Type *basety, VarAttr *attr, Type *ty);
+static void attribute_list(Parser *p, Type *ty);
+static void parse_asm_label(Parser *p, Obj *fn);
 
 static int align_down(int n, int align) {
   return align_to(n - align + 1, align);
 }
 
-static void enter_scope(void) {
+static void enter_scope(Parser *p) {
   Scope *sc = calloc(1, sizeof(Scope));
-  sc->next = scope;
-  scope = sc;
+  sc->next = p->scope;
+  p->scope = sc;
 }
 
-static void leave_scope(void) { scope = scope->next; }
+static void leave_scope(Parser *p) { p->scope = p->scope->next; }
 
 // Find a variable by name.
-static VarScope *find_var(Token *tok) {
-  for (Scope *sc = scope; sc; sc = sc->next) {
+static VarScope *find_var(Parser *p, Token *tok) {
+  for (Scope *sc = p->scope; sc; sc = sc->next) {
     VarScope *sc2 = hashmap_get2(&sc->vars, tok->loc, tok->len);
     if (sc2)
       return sc2;
@@ -153,8 +224,8 @@ static VarScope *find_var(Token *tok) {
   // find it in scope
   // TODO: maybe the better way is make globals be the first scope and the
   // locals be current scope.
-  for (Obj *o = globals; o; o = o->next) {
-    if (equal(tok, o->name)) {
+  for (Obj *o = p->tu->globals; o; o = o->next) {
+    if (token_equal(tok, o->name)) {
       VarScope *fake_sc = calloc(1, sizeof(VarScope));
       fake_sc->var = o;
       return fake_sc;
@@ -164,8 +235,8 @@ static VarScope *find_var(Token *tok) {
   return NULL;
 }
 
-static Type *find_tag(Token *tok) {
-  for (Scope *sc = scope; sc; sc = sc->next) {
+static Type *find_tag(Parser *p, Token *tok) {
+  for (Scope *sc = p->scope; sc; sc = sc->next) {
     Type *ty = hashmap_get2(&sc->tags, tok->loc, tok->len);
     if (ty)
       return ty;
@@ -244,9 +315,9 @@ Node *new_cast(Node *expr, Type *ty) {
   return node;
 }
 
-static VarScope *push_scope(char *name) {
+static VarScope *push_scope(Parser *p, char *name) {
   VarScope *sc = calloc(1, sizeof(VarScope));
-  hashmap_put(&scope->vars, name, sc);
+  hashmap_put(&p->scope->vars, name, sc);
   return sc;
 }
 
@@ -321,17 +392,17 @@ static Initializer *new_string_literal_initializer(Type *ty, char *lit,
   return init;
 }
 
-static Obj *new_var(char *name, Type *ty) {
+static Obj *new_var(Parser *p, char *name, Type *ty) {
   Obj *var = calloc(1, sizeof(Obj));
   var->name = name;
   var->ty = ty;
   var->align = ty->align;
-  push_scope(name)->var = var;
+  push_scope(p, name)->var = var;
   return var;
 }
 
-static Obj *new_lvar(char *name, Type *ty) {
-  Obj *var = new_var(name, ty);
+static Obj *new_lvar(Parser *p, char *name, Type *ty) {
+  Obj *var = new_var(p, name, ty);
   var->is_local = true;
   var->next = locals;
   locals = var;
@@ -339,25 +410,26 @@ static Obj *new_lvar(char *name, Type *ty) {
 }
 
 // create a static gloabl definition variable
-static Obj *new_gvar(char *name, Type *ty) {
-  Obj *var = new_var(name, ty);
-  var->next = globals;
+static Obj *new_gvar(Parser *p, char *name, Type *ty) {
+  Obj *var = new_var(p, name, ty);
+  var->next = p->tu->globals;
   var->is_static = true;
   var->is_definition = true;
-  globals = var;
+  p->tu->globals = var;
   return var;
 }
 
-static char *new_unique_name(void) {
-  static int id = 0;
-  return format(".L..%d", id++);
+static char *new_unique_name(Parser *p) {
+  return format(".L..%d", p->unique_id++);
 }
 
-static Obj *new_anon_gvar(Type *ty) { return new_gvar(new_unique_name(), ty); }
+static Obj *new_anon_gvar(Parser *p, Type *ty) {
+  return new_gvar(p, new_unique_name(p), ty);
+}
 
-static Obj *new_string_literal(char *p, Type *ty, Token *tok) {
-  Obj *var = new_anon_gvar(ty);
-  var->init = new_string_literal_initializer(ty, p, tok);
+static Obj *new_string_literal(Parser *p, char *str, Type *ty, Token *tok) {
+  Obj *var = new_anon_gvar(p, ty);
+  var->init = new_string_literal_initializer(ty, str, tok);
   return var;
 }
 
@@ -367,17 +439,17 @@ static char *get_ident(Token *tok) {
   return strndup(tok->loc, tok->len);
 }
 
-static Type *find_typedef(Token *tok) {
+static Type *find_typedef(Parser *p, Token *tok) {
   if (tok->kind == TK_IDENT) {
-    VarScope *sc = find_var(tok);
+    VarScope *sc = find_var(p, tok);
     if (sc)
       return sc->type_def;
   }
   return NULL;
 }
 
-static void push_tag_scope(Token *tok, Type *ty) {
-  hashmap_put2(&scope->tags, tok->loc, tok->len, ty);
+static void push_tag_scope(Parser *p, Token *tok, Type *ty) {
+  hashmap_put2(&p->scope->tags, tok->loc, tok->len, ty);
 }
 
 // declspec = ("void" | "_Bool" | "char" | "short" | "int" | "long"
@@ -400,7 +472,7 @@ static void push_tag_scope(Token *tok, Type *ty) {
 // while keeping the "current" type object that the typenames up
 // until that point represent. When we reach a non-typename token,
 // we returns the current type object.
-static Type *declspec(Token **rest, Token *tok, VarAttr *attr) {
+static Type *declspec(Parser *p, VarAttr *attr) {
   // We use a single integer as counters for all typenames.
   // For example, bits 0 and 1 represents how many times we saw the
   // keyword "void" so far. With this, we can use a switch statement
@@ -423,10 +495,11 @@ static Type *declspec(Token **rest, Token *tok, VarAttr *attr) {
   int counter = 0;
   bool is_atomic = false;
 
-  while (is_typename(tok)) {
+  while (is_typename(p, peek(p))) {
+    Token *tok = peek(p);
 
     if (tok->kind == TK___ATTRIBUTE__) {
-      tok = attribute_list(tok, copy_type(ty));
+      attribute_list(p, copy_type(ty));
       continue;
     }
 
@@ -454,21 +527,22 @@ static Type *declspec(Token **rest, Token *tok, VarAttr *attr) {
               1)
         error_tok(tok, "typedef may not be used together with static,"
                        " extern, inline, __thread or _Thread_local");
-      tok++;
+      advance(p);
       continue;
     }
 
     // These keywords are recognized but ignored.
-    if (consume(&tok, tok, TK_CONST) || consume(&tok, tok, TK_VOLATILE) ||
-        consume(&tok, tok, TK_AUTO) || consume(&tok, tok, TK_REGISTER) ||
-        consume(&tok, tok, TK_RESTRICT) || consume(&tok, tok, TK__NORETURN))
+    if (consume(p, TK_CONST) || consume(p, TK_VOLATILE) ||
+        consume(p, TK_AUTO) || consume(p, TK_REGISTER) ||
+        consume(p, TK_RESTRICT) || consume(p, TK__NORETURN))
       continue;
 
     if (tok->kind == TK__ATOMIC) {
-      tok++;
-      if (tok->kind == TK_LPAREN) {
-        ty = typename(&tok, tok + 1);
-        tok = skip(tok, TK_RPAREN);
+      advance(p);
+      if (check(p, TK_LPAREN)) {
+        advance(p);
+        ty = typename(p);
+        expect(p, TK_RPAREN);
       }
       is_atomic = true;
       continue;
@@ -477,37 +551,42 @@ static Type *declspec(Token **rest, Token *tok, VarAttr *attr) {
     if (tok->kind == TK_ALIGNAS) {
       if (!attr)
         error_tok(tok, "_Alignas is not allowed in this context");
-      tok = skip(tok + 1, TK_LPAREN);
+      advance(p);
+      expect(p, TK_LPAREN);
 
-      if (is_typename(tok))
-        attr->align = typename(&tok, tok)->align;
+      if (is_typename(p, peek(p)))
+        attr->align = typename(p)->align;
       else
-        attr->align = const_expr(&tok, tok);
-      tok = skip(tok, TK_RPAREN);
+        attr->align = const_expr(p);
+      expect(p, TK_RPAREN);
       continue;
     }
 
     // Handle user-defined types.
-    Type *ty2 = find_typedef(tok);
+    Type *ty2 = find_typedef(p, tok);
     if (tok->kind == TK_STRUCT || tok->kind == TK_UNION ||
         tok->kind == TK_ENUM || tok->kind == TK_TYPEOF || ty2) {
       if (counter)
         break;
 
       if (tok->kind == TK_STRUCT) {
-        ty = struct_decl(&tok, tok + 1);
+        advance(p);
+        ty = struct_decl(p);
       } else if (tok->kind == TK_UNION) {
-        ty = union_decl(&tok, tok + 1);
+        advance(p);
+        ty = union_decl(p);
       } else if (tok->kind == TK_ENUM) {
-        ty = enum_specifier(&tok, tok + 1);
+        advance(p);
+        ty = enum_specifier(p);
       } else if (tok->kind == TK_TYPEOF) {
-        ty = typeof_specifier(&tok, tok + 1);
+        advance(p);
+        ty = typeof_specifier(p);
       } else {
         ty = ty2;
-        tok++;
+        advance(p);
       }
       if (is_agg_type(ty) && is_atomic) {
-        error_tok(tok, "Unsupported feature: atomic aggregate declaration");
+        error_tok(peek(p), "Unsupported feature: atomic aggregate declaration");
       }
       counter += OTHER;
       continue;
@@ -599,7 +678,7 @@ static Type *declspec(Token **rest, Token *tok, VarAttr *attr) {
       error_tok(tok, "invalid type");
     }
 
-    tok++;
+    advance(p);
   }
 
   if (is_atomic) {
@@ -607,15 +686,15 @@ static Type *declspec(Token **rest, Token *tok, VarAttr *attr) {
     ty->is_atomic = true;
   }
 
-  *rest = tok;
   return ty;
 }
 
 // func-params = ("void" | param ("," param)* ("," "...")?)? ")"
 // param       = declspec declarator attribute
-static Type *func_params(Token **rest, Token *tok, Type *ty) {
-  if (tok->kind == TK_VOID && tok[1].kind == TK_RPAREN) {
-    *rest = tok + 2;
+static Type *func_params(Parser *p, Type *ty) {
+  if (check(p, TK_VOID) && lookahead(p, 1)->kind == TK_RPAREN) {
+    advance(p);
+    advance(p);
     return func_type(ty);
   }
 
@@ -623,21 +702,20 @@ static Type *func_params(Token **rest, Token *tok, Type *ty) {
   Type *cur = &head;
   bool is_variadic = false;
 
-  while (tok->kind != TK_RPAREN) {
+  while (!check(p, TK_RPAREN)) {
     if (cur != &head)
-      tok = skip(tok, TK_COMMA);
+      expect(p, TK_COMMA);
 
-    if (tok->kind == TK_ELLIPSIS) {
+    if (check(p, TK_ELLIPSIS)) {
       is_variadic = true;
-      tok++;
-      skip(tok, TK_RPAREN);
+      advance(p);
       break;
     }
 
-    Type *ty2 = declspec(&tok, tok, NULL);
-    ty2 = declarator(&tok, tok, ty2);
-    if (tok->kind == TK___ATTRIBUTE__) {
-      tok = attribute_list(tok, ty2);
+    Type *ty2 = declspec(p, NULL);
+    ty2 = declarator(p, ty2);
+    if (check(p, TK___ATTRIBUTE__)) {
+      attribute_list(p, ty2);
       continue;
     }
     Token *name = ty2->name;
@@ -654,24 +732,25 @@ static Type *func_params(Token **rest, Token *tok, Type *ty) {
   ty = func_type(ty);
   ty->params = head.next;
   ty->is_variadic = is_variadic;
-  *rest = tok + 1;
+  expect(p, TK_RPAREN);
   return ty;
 }
 
 // array-dimensions = ("static" | "restrict")* [const-expr|expr]? "]"
 // type-suffix
-static Type *array_dimensions(Token **rest, Token *tok, Type *ty) {
-  while (tok->kind == TK_STATIC || tok->kind == TK_RESTRICT)
-    tok++;
+static Type *array_dimensions(Parser *p, Type *ty) {
+  while (check(p, TK_STATIC) || check(p, TK_RESTRICT))
+    advance(p);
 
-  if (tok->kind == TK_RBRACKET) {
-    ty = type_suffix(rest, tok + 1, ty);
+  if (check(p, TK_RBRACKET)) {
+    advance(p);
+    ty = type_suffix(p, ty);
     return array_of(ty, -1);
   }
 
-  Node *expr = conditional(&tok, tok);
-  tok = skip(tok, TK_RBRACKET);
-  ty = type_suffix(rest, tok, ty);
+  Node *expr = conditional(p);
+  expect(p, TK_RBRACKET);
+  ty = type_suffix(p, ty);
 
   if (ty->kind == TY_VLA || !is_const_expr(expr))
     return vla_of(ty, expr);
@@ -681,92 +760,106 @@ static Type *array_dimensions(Token **rest, Token *tok, Type *ty) {
 // type-suffix = "(" func-params
 //             | "[" array-dimensions
 //             | ε
-static Type *type_suffix(Token **rest, Token *tok, Type *ty) {
-  if (tok->kind == TK_LPAREN)
-    return func_params(rest, tok + 1, ty);
+static Type *type_suffix(Parser *p, Type *ty) {
+  if (check(p, TK_LPAREN)) {
+    advance(p);
+    return func_params(p, ty);
+  }
 
-  if (tok->kind == TK_LBRACKET)
-    return array_dimensions(rest, tok + 1, ty);
+  if (check(p, TK_LBRACKET)) {
+    advance(p);
+    return array_dimensions(p, ty);
+  }
 
-  *rest = tok;
   return ty;
 }
 
 // pointers = ("*" ("const" | "volatile" | "restrict")*)*
-static Type *pointers(Token **rest, Token *tok, Type *ty) {
-  while (consume(&tok, tok, TK_STAR)) {
+static Type *pointers(Parser *p, Type *ty) {
+  while (consume(p, TK_STAR)) {
     ty = pointer_to(ty);
-    while (tok->kind == TK_CONST || tok->kind == TK_VOLATILE ||
-           tok->kind == TK_RESTRICT)
-      tok++;
+    while (check(p, TK_CONST) || check(p, TK_VOLATILE) || check(p, TK_RESTRICT))
+      advance(p);
   }
-  *rest = tok;
   return ty;
 }
 
 // declarator = pointers ("(" ident ")" | "(" declarator ")" | ident)
 // type-suffix
-static Type *declarator(Token **rest, Token *tok, Type *ty) {
-  ty = pointers(&tok, tok, ty);
+static Type *declarator(Parser *p, Type *ty) {
+  ty = pointers(p, ty);
 
-  if (tok->kind == TK_LPAREN) {
-    Token *start = tok;
+  if (check(p, TK_LPAREN)) {
+    Token *start = peek(p);
     Type dummy = {};
-    declarator(&tok, start + 1, &dummy);
-    tok = skip(tok, TK_RPAREN);
-    ty = type_suffix(rest, tok, ty);
-    return declarator(&tok, start + 1, ty);
+    p->tok = start + 1;
+    declarator(p, &dummy);
+    expect(p, TK_RPAREN);
+    ty = type_suffix(p, ty);
+    // Reparse the inner declarator for its type; only the cursor rewinds.
+    Token *after = peek(p);
+    p->tok = start + 1;
+    Type *result = declarator(p, ty);
+    p->tok = after;
+    return result;
   }
 
   Token *name = NULL;
-  Token *name_pos = tok;
+  Token *name_pos = peek(p);
 
-  if (tok->kind == TK_IDENT) {
-    name = tok;
-    tok++;
+  if (check(p, TK_IDENT)) {
+    name = peek(p);
+    advance(p);
   }
 
-  ty = type_suffix(rest, tok, ty);
+  ty = type_suffix(p, ty);
   ty->name = name;
   ty->name_pos = name_pos;
   return ty;
 }
 
 // abstract-declarator = pointers ("(" abstract-declarator ")")? type-suffix
-static Type *abstract_declarator(Token **rest, Token *tok, Type *ty) {
-  ty = pointers(&tok, tok, ty);
+static Type *abstract_declarator(Parser *p, Type *ty) {
+  ty = pointers(p, ty);
 
-  if (tok->kind == TK_LPAREN) {
-    Token *start = tok;
+  if (check(p, TK_LPAREN)) {
+    Token *start = peek(p);
     Type dummy = {};
-    abstract_declarator(&tok, start + 1, &dummy);
-    tok = skip(tok, TK_RPAREN);
-    ty = type_suffix(rest, tok, ty);
-    return abstract_declarator(&tok, start + 1, ty);
+    p->tok = start + 1;
+    abstract_declarator(p, &dummy);
+    expect(p, TK_RPAREN);
+    ty = type_suffix(p, ty);
+    // Reparse the inner declarator for its type; only the cursor rewinds.
+    Token *after = peek(p);
+    p->tok = start + 1;
+    Type *result = abstract_declarator(p, ty);
+    p->tok = after;
+    return result;
   }
 
-  return type_suffix(rest, tok, ty);
+  return type_suffix(p, ty);
 }
 
 // type-name = declspec abstract-declarator
-static Type *typename(Token **rest, Token *tok) {
-  Type *ty = declspec(&tok, tok, NULL);
-  return abstract_declarator(rest, tok, ty);
+static Type *typename(Parser *p) {
+  Type *ty = declspec(p, NULL);
+  return abstract_declarator(p, ty);
 }
 
-static bool is_end(Token *tok) {
-  return tok->kind == TK_RBRACE ||
-         (tok->kind == TK_COMMA && tok[1].kind == TK_RBRACE);
+static bool is_end(Parser *p) {
+  return check(p, TK_RBRACE) ||
+         (check(p, TK_COMMA) && lookahead(p, 1)->kind == TK_RBRACE);
 }
 
-static bool consume_end(Token **rest, Token *tok) {
-  if (tok->kind == TK_RBRACE) {
-    *rest = tok + 1;
+static bool consume_end(Parser *p) {
+  if (check(p, TK_RBRACE)) {
+    advance(p);
     return true;
   }
 
-  if (tok->kind == TK_COMMA && tok[1].kind == TK_RBRACE) {
-    *rest = tok + 2;
+  if (check(p, TK_COMMA) && lookahead(p, 1)->kind == TK_RBRACE) {
+    advance(p);
+    advance(p);
     return true;
   }
 
@@ -777,71 +870,72 @@ static bool consume_end(Token **rest, Token *tok) {
 //                | ident ("{" enum-list? "}")?
 //
 // enum-list      = ident ("=" num)? ("," ident ("=" num)?)* ","?
-static Type *enum_specifier(Token **rest, Token *tok) {
+static Type *enum_specifier(Parser *p) {
   Type *ty = enum_type();
 
   // Read a struct tag.
   Token *tag = NULL;
-  if (tok->kind == TK_IDENT) {
-    tag = tok;
-    tok++;
+  if (check(p, TK_IDENT)) {
+    tag = peek(p);
+    advance(p);
   }
 
-  if (tag && tok->kind != TK_LBRACE) {
-    Type *ty = find_tag(tag);
+  if (tag && !check(p, TK_LBRACE)) {
+    Type *ty = find_tag(p, tag);
     if (!ty)
       error_tok(tag, "unknown enum type");
     if (ty->kind != TY_ENUM)
       error_tok(tag, "not an enum tag");
-    *rest = tok;
     return ty;
   }
 
-  tok = skip(tok, TK_LBRACE);
+  expect(p, TK_LBRACE);
 
   // Read an enum-list.
   int i = 0;
   int val = 0;
-  while (!consume_end(rest, tok)) {
+  while (!consume_end(p)) {
     if (i++ > 0)
-      tok = skip(tok, TK_COMMA);
+      expect(p, TK_COMMA);
 
-    char *name = get_ident(tok);
-    tok++;
+    char *name = get_ident(peek(p));
+    advance(p);
 
-    if (tok->kind == TK_ASSIGN)
-      val = const_expr(&tok, tok + 1);
+    if (check(p, TK_ASSIGN)) {
+      advance(p);
+      val = const_expr(p);
+    }
 
-    VarScope *sc = push_scope(name);
+    VarScope *sc = push_scope(p, name);
     sc->enum_ty = ty;
     sc->enum_val = val++;
   }
 
   if (tag)
-    push_tag_scope(tag, ty);
+    push_tag_scope(p, tag, ty);
   return ty;
 }
 
 // typeof-specifier = "(" (expr | typename) ")"
-static Type *typeof_specifier(Token **rest, Token *tok) {
-  tok = skip(tok, TK_LPAREN);
+static Type *typeof_specifier(Parser *p) {
+  expect(p, TK_LPAREN);
 
   Type *ty;
-  if (is_typename(tok)) {
-    ty = typename(&tok, tok);
+  if (is_typename(p, peek(p))) {
+    ty = typename(p);
   } else {
-    Node *node = expr(&tok, tok);
+    Node *node = expr(p);
     add_type(node, true);
     ty = node->ty;
   }
-  *rest = skip(tok, TK_RPAREN);
+  expect(p, TK_RPAREN);
   return ty;
 }
 
 // Generate code for computing a VLA size.
-static void compute_vla_size(Node *seq, Type *ty, Token *tok) {
+static void compute_vla_size(Parser *p, Node *seq, Type *ty, Token *tok) {
   if (ty->base)
-    compute_vla_size(seq, ty->base, tok);
+    compute_vla_size(p, seq, ty->base, tok);
   if (ty->kind != TY_VLA)
     return;
 
@@ -851,7 +945,7 @@ static void compute_vla_size(Node *seq, Type *ty, Token *tok) {
   else
     base_sz = new_num(ty->base->size, tok);
 
-  ty->vla_size = new_lvar("", ty_ulong);
+  ty->vla_size = new_lvar(p, "", ty_ulong);
   Node *expr = new_binary(ND_ASSIGN, new_var_node(ty->vla_size, tok),
                           new_binary(ND_MUL, ty->vla_len, base_sz, tok), tok);
   seq_add_node(seq, expr);
@@ -864,60 +958,59 @@ static Node *new_alloca(Node *sz) {
 }
 
 // (asm-labels | attribute)*
-static Token *after_declaration(Token *tok, Obj *var) {
+static void after_declaration(Parser *p, Obj *var) {
   while (true) {
-    if (consume(&tok, tok, TK_ASM)) {
-      tok = parse_asm_label(tok, var);
+    if (consume(p, TK_ASM)) {
+      parse_asm_label(p, var);
       continue;
-    } else if (tok->kind == TK___ATTRIBUTE__) {
-      tok = attribute_list(tok, var->ty);
+    } else if (check(p, TK___ATTRIBUTE__)) {
+      attribute_list(p, var->ty);
       continue;
     }
     break;
   }
-  return tok;
 }
 
 // declaration = declspec (declarator ("=" expr)? ("," declarator ("="
 // declaration = declspec declarator ("," declarator)* ";"
 // When is_global is true, object declarators produce global variables.
 // When false (inside a function body), they produce locals/VLAs/static-locals.
-static Node *declaration(Token **rest, Token *tok, Type *basety, VarAttr *attr,
+static Node *declaration(Parser *p, Type *basety, VarAttr *attr,
                          bool is_global) {
   Node head = {};
   Node *cur = &head;
   bool first = true;
 
-  while (tok->kind != TK_SEMICOLON) {
+  while (!check(p, TK_SEMICOLON)) {
     if (!first)
-      tok = skip(tok, TK_COMMA);
+      expect(p, TK_COMMA);
     first = false;
 
-    Type *ty = declarator(&tok, tok, basety);
+    Type *ty = declarator(p, basety);
     if (!ty->name)
       error_tok(ty->name_pos, "name omitted");
 
     if (ty->kind == TY_FUNC) {
-      if (!parse_func_decl(&tok, tok, basety, attr, ty)) {
+      if (!parse_func_decl(p, basety, attr, ty)) {
         // Function definition — body already consumed, no trailing ';'.
         if (!is_global)
-          error_tok(tok, "function definition is not allowed in this context");
-        Node *node = new_node(ND_BLOCK, tok);
+          error_tok(peek(p),
+                    "function definition is not allowed in this context");
+        Node *node = new_node(ND_BLOCK, peek(p));
         node->body = head.next;
-        *rest = tok;
         return node;
       }
       continue;
     }
     // variables
     if (ty->kind == TY_VOID)
-      error_tok(tok, "variable declared void");
+      error_tok(peek(p), "variable declared void");
 
     if (attr && attr->is_inline)
-      error_tok(tok, "'inline' can only appear on functions");
+      error_tok(peek(p), "'inline' can only appear on functions");
 
     if (is_global || (attr && attr->is_extern)) {
-      tok = parse_gvar_decl(tok, basety, attr, ty);
+      parse_gvar_decl(p, basety, attr, ty);
       continue;
     }
 
@@ -925,27 +1018,29 @@ static Node *declaration(Token **rest, Token *tok, Type *basety, VarAttr *attr,
       // static local variable
       // it will modify the name to anonymous name, that's differet from
       // parse_gvar_decl so we should not put this logic into parse_gvar_decl
-      Obj *var = new_anon_gvar(ty);
-      tok = after_declaration(tok, var);
-      push_scope(get_ident(ty->name))->var = var;
-      if (tok->kind == TK_ASSIGN)
-        gvar_initializer(&tok, tok + 1, var);
+      Obj *var = new_anon_gvar(p, ty);
+      after_declaration(p, var);
+      push_scope(p, get_ident(ty->name))->var = var;
+      if (check(p, TK_ASSIGN)) {
+        advance(p);
+        gvar_initializer(p, var);
+      }
       continue;
     }
 
     // Generate code for computing a VLA size. Needed even when ty
     // is not VLA because it may be a pointer to VLA
     // (e.g. int (*foo)[n][m] where n and m are variables.)
-    Node *seq = new_seq(tok);
-    compute_vla_size(seq, ty, tok);
-    cur = cur->next = new_unary(ND_EXPR_STMT, seq, tok);
+    Node *seq = new_seq(peek(p));
+    compute_vla_size(p, seq, ty, peek(p));
+    cur = cur->next = new_unary(ND_EXPR_STMT, seq, peek(p));
 
     if (ty->kind == TY_VLA) {
-      if (tok->kind == TK_ASSIGN)
-        error_tok(tok, "variable-sized object may not be initialized");
+      if (check(p, TK_ASSIGN))
+        error_tok(peek(p), "variable-sized object may not be initialized");
 
-      Obj *var = new_lvar(get_ident(ty->name), ty);
-      tok = after_declaration(tok, var);
+      Obj *var = new_lvar(p, get_ident(ty->name), ty);
+      after_declaration(p, var);
       Token *name_tok = ty->name;
       Node *expr = new_binary(ND_ASSIGN, new_vla_ptr(var, name_tok),
                               new_alloca(new_var_node(ty->vla_size, name_tok)),
@@ -954,14 +1049,15 @@ static Node *declaration(Token **rest, Token *tok, Type *basety, VarAttr *attr,
       continue;
     }
 
-    Obj *var = new_lvar(get_ident(ty->name), ty);
-    tok = after_declaration(tok, var);
+    Obj *var = new_lvar(p, get_ident(ty->name), ty);
+    after_declaration(p, var);
     if (attr && attr->align)
       var->align = attr->align;
 
-    if (tok->kind == TK_ASSIGN) {
-      Node *expr = lvar_initializer(&tok, tok + 1, var);
-      cur = cur->next = new_unary(ND_EXPR_STMT, expr, tok);
+    if (check(p, TK_ASSIGN)) {
+      advance(p);
+      Node *expr = lvar_initializer(p, var);
+      cur = cur->next = new_unary(ND_EXPR_STMT, expr, peek(p));
     }
 
     if (var->ty->size < 0)
@@ -970,24 +1066,26 @@ static Node *declaration(Token **rest, Token *tok, Type *basety, VarAttr *attr,
       error_tok(ty->name, "variable declared void");
   }
 
-  Node *node = new_node(ND_BLOCK, tok);
+  Node *node = new_node(ND_BLOCK, peek(p));
   node->body = head.next;
-  *rest = skip(tok, TK_SEMICOLON);
+  expect(p, TK_SEMICOLON);
   return node;
 }
 
-static Token *skip_excess_element(Token *tok) {
-  if (tok->kind == TK_LBRACE) {
-    tok = skip_excess_element(tok + 1);
-    return skip(tok, TK_RBRACE);
+static void skip_excess_element(Parser *p) {
+  if (check(p, TK_LBRACE)) {
+    advance(p);
+    skip_excess_element(p);
+    expect(p, TK_RBRACE);
+    return;
   }
 
-  assign(&tok, tok);
-  return tok;
+  assign(p);
 }
 
 // string-initializer = string-literal
-static void string_initializer(Token **rest, Token *tok, Initializer *init) {
+static void string_initializer(Parser *p, Initializer *init) {
+  Token *tok = peek(p);
   if (init->is_flexible)
     *init = *new_initializer(
         array_of(init->ty->base, tok->literal->ty->array_len), false);
@@ -1017,7 +1115,7 @@ static void string_initializer(Token **rest, Token *tok, Initializer *init) {
     unreachable();
   }
 
-  *rest = tok + 1;
+  advance(p);
 }
 
 // array-designator = "[" const-expr "]"
@@ -1045,37 +1143,40 @@ static void string_initializer(Token **rest, Token *tok, Initializer *init) {
 //   struct { int a, b, c; } x = { .c=5 };
 //
 // The above initializer sets x.c to 5.
-static void array_designator(Token **rest, Token *tok, Type *ty, int *begin,
-                             int *end) {
-  *begin = const_expr(&tok, tok + 1);
+static void array_designator(Parser *p, Type *ty, int *begin, int *end) {
+  advance(p);
+  *begin = const_expr(p);
   if (*begin >= ty->array_len)
-    error_tok(tok, "array designator index exceeds array bounds");
+    error_tok(peek(p), "array designator index exceeds array bounds");
 
-  if (tok->kind == TK_ELLIPSIS) {
-    *end = const_expr(&tok, tok + 1);
+  if (check(p, TK_ELLIPSIS)) {
+    advance(p);
+    *end = const_expr(p);
     if (*end >= ty->array_len)
-      error_tok(tok, "array designator index exceeds array bounds");
+      error_tok(peek(p), "array designator index exceeds array bounds");
     if (*end < *begin)
-      error_tok(tok, "array designator range [%d, %d] is empty", *begin, *end);
+      error_tok(peek(p), "array designator range [%d, %d] is empty", *begin,
+                *end);
   } else {
     *end = *begin;
   }
 
-  *rest = skip(tok, TK_RBRACKET);
+  expect(p, TK_RBRACKET);
 }
 
 // struct-designator = "." ident
-static Member *struct_designator(Token **rest, Token *tok, Type *ty) {
-  Token *start = tok;
-  tok = skip(tok, TK_DOT);
-  if (tok->kind != TK_IDENT)
-    error_tok(tok, "expected a field designator");
+static Member *struct_designator(Parser *p, Type *ty) {
+  Token *start = peek(p);
+  expect(p, TK_DOT);
+  if (!check(p, TK_IDENT))
+    error_tok(peek(p), "expected a field designator");
+  Token *tok = peek(p);
 
   for (Member *mem = ty->members; mem; mem = mem->next) {
     // Anonymous struct member
     if (mem->ty->kind == TY_STRUCT && !mem->name) {
       if (get_struct_member(mem->ty, tok)) {
-        *rest = start;
+        p->tok = start;
         return mem;
       }
       continue;
@@ -1084,7 +1185,7 @@ static Member *struct_designator(Token **rest, Token *tok, Type *ty) {
     // Regular struct member
     if (mem->name->len == tok->len &&
         !strncmp(mem->name->loc, tok->loc, tok->len)) {
-      *rest = tok + 1;
+      advance(p);
       return mem;
     }
   }
@@ -1093,277 +1194,286 @@ static Member *struct_designator(Token **rest, Token *tok, Type *ty) {
 }
 
 // designation = ("[" const-expr "]" | "." ident)* "="? initializer
-static void designation(Token **rest, Token *tok, Initializer *init) {
-  if (tok->kind == TK_LBRACKET) {
+static void designation(Parser *p, Initializer *init) {
+  if (check(p, TK_LBRACKET)) {
     if (init->ty->kind != TY_ARRAY)
-      error_tok(tok, "array index in non-array initializer");
+      error_tok(peek(p), "array index in non-array initializer");
 
     int begin, end;
-    array_designator(&tok, tok, init->ty, &begin, &end);
+    array_designator(p, init->ty, &begin, &end);
 
-    Token *tok2;
-    for (int i = begin; i <= end; i++)
-      designation(&tok2, tok, init->children[i]);
-    array_initializer2(rest, tok2, init, begin + 1);
+    Token *after = peek(p);
+    for (int i = begin; i <= end; i++) {
+      p->tok = after;
+      designation(p, init->children[i]);
+    }
+    array_initializer2(p, init, begin + 1);
     return;
   }
 
-  if (tok->kind == TK_DOT && init->ty->kind == TY_STRUCT) {
-    Member *mem = struct_designator(&tok, tok, init->ty);
-    designation(&tok, tok, init->children[mem->idx]);
+  if (check(p, TK_DOT) && init->ty->kind == TY_STRUCT) {
+    Member *mem = struct_designator(p, init->ty);
+    designation(p, init->children[mem->idx]);
     init->expr = NULL;
-    struct_initializer2(rest, tok, init, mem->next);
+    struct_initializer2(p, init, mem->next);
     return;
   }
 
-  if (tok->kind == TK_DOT && init->ty->kind == TY_UNION) {
-    Member *mem = struct_designator(&tok, tok, init->ty);
+  if (check(p, TK_DOT) && init->ty->kind == TY_UNION) {
+    Member *mem = struct_designator(p, init->ty);
     init->mem = mem;
-    designation(rest, tok, init->children[mem->idx]);
+    designation(p, init->children[mem->idx]);
     return;
   }
 
-  if (tok->kind == TK_DOT)
-    error_tok(tok, "field name not in struct or union initializer");
+  if (check(p, TK_DOT))
+    error_tok(peek(p), "field name not in struct or union initializer");
 
-  if (tok->kind == TK_ASSIGN)
-    tok++;
-  initializer2(rest, tok, init);
+  if (check(p, TK_ASSIGN))
+    advance(p);
+  initializer2(p, init);
 }
 
 // An array length can be omitted if an array has an initializer
 // (e.g. `int x[] = {1,2,3}`). If it's omitted, count the number
 // of initializer elements.
-static int count_array_init_elements(Token *tok, Type *ty) {
+static int count_array_init_elements(Parser *p, Type *ty) {
+  Token *start = peek(p);
   bool first = true;
   Initializer *dummy = new_initializer(ty->base, true);
 
   int i = 0, max = 0;
 
-  while (!consume_end(&tok, tok)) {
+  while (!consume_end(p)) {
     if (!first)
-      tok = skip(tok, TK_COMMA);
+      expect(p, TK_COMMA);
     first = false;
 
-    if (tok->kind == TK_LBRACKET) {
-      i = const_expr(&tok, tok + 1);
-      if (tok->kind == TK_ELLIPSIS)
-        i = const_expr(&tok, tok + 1);
-      tok = skip(tok, TK_RBRACKET);
-      designation(&tok, tok, dummy);
+    if (check(p, TK_LBRACKET)) {
+      advance(p);
+      i = const_expr(p);
+      if (check(p, TK_ELLIPSIS)) {
+        advance(p);
+        i = const_expr(p);
+      }
+      expect(p, TK_RBRACKET);
+      designation(p, dummy);
     } else {
-      initializer2(&tok, tok, dummy);
+      initializer2(p, dummy);
     }
 
     i++;
     max = MAX(max, i);
   }
+  // Counting is speculative; restore only the cursor position.
+  p->tok = start;
   return max;
 }
 
 // array-initializer1 = "{" initializer ("," initializer)* ","? "}"
-static void array_initializer1(Token **rest, Token *tok, Initializer *init) {
-  tok = skip(tok, TK_LBRACE);
+static void array_initializer1(Parser *p, Initializer *init) {
+  expect(p, TK_LBRACE);
 
   if (init->is_flexible) {
-    int len = count_array_init_elements(tok, init->ty);
+    int len = count_array_init_elements(p, init->ty);
     *init = *new_initializer(array_of(init->ty->base, len), false);
   }
 
   bool first = true;
 
   if (init->is_flexible) {
-    int len = count_array_init_elements(tok, init->ty);
+    int len = count_array_init_elements(p, init->ty);
     *init = *new_initializer(array_of(init->ty->base, len), false);
   }
 
-  for (int i = 0; !consume_end(rest, tok); i++) {
+  for (int i = 0; !consume_end(p); i++) {
     if (!first)
-      tok = skip(tok, TK_COMMA);
+      expect(p, TK_COMMA);
     first = false;
 
-    if (tok->kind == TK_LBRACKET) {
+    if (check(p, TK_LBRACKET)) {
       int begin, end;
-      array_designator(&tok, tok, init->ty, &begin, &end);
+      array_designator(p, init->ty, &begin, &end);
 
-      Token *tok2;
-      for (int j = begin; j <= end; j++)
-        designation(&tok2, tok, init->children[j]);
-      tok = tok2;
+      Token *after = peek(p);
+      for (int j = begin; j <= end; j++) {
+        p->tok = after;
+        designation(p, init->children[j]);
+      }
       i = end;
       continue;
     }
 
     if (i < init->ty->array_len)
-      initializer2(&tok, tok, init->children[i]);
+      initializer2(p, init->children[i]);
     else
-      tok = skip_excess_element(tok);
+      skip_excess_element(p);
   }
 }
 
 // array-initializer2 = initializer ("," initializer)*
-static void array_initializer2(Token **rest, Token *tok, Initializer *init,
-                               int i) {
+static void array_initializer2(Parser *p, Initializer *init, int i) {
   if (init->is_flexible) {
-    int len = count_array_init_elements(tok, init->ty);
+    int len = count_array_init_elements(p, init->ty);
     *init = *new_initializer(array_of(init->ty->base, len), false);
   }
 
-  for (; i < init->ty->array_len && !is_end(tok); i++) {
-    Token *start = tok;
+  for (; i < init->ty->array_len && !is_end(p); i++) {
+    Token *start = peek(p);
     if (i > 0)
-      tok = skip(tok, TK_COMMA);
+      expect(p, TK_COMMA);
 
-    // Rewind comma so the caller's skip(",") can consume it naturally.
-    if (tok->kind == TK_COMMA &&
-        (tok[1].kind == TK_LBRACKET || tok[1].kind == TK_DOT)) {
-      *rest = tok;
+    // Rewind comma so the caller's expect(",") can consume it naturally.
+    if (check(p, TK_COMMA) && (lookahead(p, 1)->kind == TK_LBRACKET ||
+                               lookahead(p, 1)->kind == TK_DOT)) {
       return;
     }
 
-    if (tok->kind == TK_LBRACKET || tok->kind == TK_DOT) {
-      *rest = start;
+    if (check(p, TK_LBRACKET) || check(p, TK_DOT)) {
+      p->tok = start;
       return;
     }
 
-    initializer2(&tok, tok, init->children[i]);
+    initializer2(p, init->children[i]);
   }
-  *rest = tok;
 }
 
 // struct-initializer1 = "{" initializer ("," initializer)* ","? "}"
-static void struct_initializer1(Token **rest, Token *tok, Initializer *init) {
-  tok = skip(tok, TK_LBRACE);
+static void struct_initializer1(Parser *p, Initializer *init) {
+  expect(p, TK_LBRACE);
 
   Member *mem = init->ty->members;
   bool first = true;
 
-  while (!consume_end(rest, tok)) {
+  while (!consume_end(p)) {
     if (!first)
-      tok = skip(tok, TK_COMMA);
+      expect(p, TK_COMMA);
     first = false;
 
-    if (tok->kind == TK_DOT) {
-      mem = struct_designator(&tok, tok, init->ty);
-      designation(&tok, tok, init->children[mem->idx]);
+    if (check(p, TK_DOT)) {
+      mem = struct_designator(p, init->ty);
+      designation(p, init->children[mem->idx]);
       mem = mem->next;
       continue;
     }
 
     if (mem) {
-      initializer2(&tok, tok, init->children[mem->idx]);
+      initializer2(p, init->children[mem->idx]);
       mem = mem->next;
     } else {
-      tok = skip_excess_element(tok);
+      skip_excess_element(p);
     }
   }
 }
 
 // struct-initializer2 = initializer ("," initializer)*
-static void struct_initializer2(Token **rest, Token *tok, Initializer *init,
-                                Member *mem) {
+static void struct_initializer2(Parser *p, Initializer *init, Member *mem) {
   bool first = true;
 
-  for (; mem && !is_end(tok); mem = mem->next) {
-    Token *start = tok;
+  for (; mem && !is_end(p); mem = mem->next) {
+    Token *start = peek(p);
 
     if (!first)
-      tok = skip(tok, TK_COMMA);
+      expect(p, TK_COMMA);
     first = false;
 
     // When called from designation after a nested designated initializer
     // (e.g. .s.i = 2, .s.u.v = 1), the comma may already be at `tok`.
-    // Rewind so the caller's skip(",") can consume it naturally.
-    if (tok->kind == TK_COMMA &&
-        (tok[1].kind == TK_LBRACKET || tok[1].kind == TK_DOT)) {
-      *rest = tok;
+    // Rewind so the caller's expect(",") can consume it naturally.
+    if (check(p, TK_COMMA) && (lookahead(p, 1)->kind == TK_LBRACKET ||
+                               lookahead(p, 1)->kind == TK_DOT)) {
       return;
     }
 
-    if (tok->kind == TK_LBRACKET || tok->kind == TK_DOT) {
-      *rest = start;
+    if (check(p, TK_LBRACKET) || check(p, TK_DOT)) {
+      p->tok = start;
       return;
     }
 
-    initializer2(&tok, tok, init->children[mem->idx]);
+    initializer2(p, init->children[mem->idx]);
   }
-  *rest = tok;
 }
 
-static void union_initializer(Token **rest, Token *tok, Initializer *init) {
+static void union_initializer(Parser *p, Initializer *init) {
   // Unlike structs, union initializers take only one initializer,
   // and that initializes the first union member by default.
   // You can initialize other member using a designated initializer.
-  if (tok->kind == TK_LBRACE && tok[1].kind == TK_DOT) {
-    Member *mem = struct_designator(&tok, tok + 1, init->ty);
+  if (check(p, TK_LBRACE) && lookahead(p, 1)->kind == TK_DOT) {
+    advance(p);
+    Member *mem = struct_designator(p, init->ty);
     init->mem = mem;
-    designation(&tok, tok, init->children[mem->idx]);
-    *rest = skip(tok, TK_RBRACE);
+    designation(p, init->children[mem->idx]);
+    expect(p, TK_RBRACE);
     return;
   }
 
   init->mem = init->ty->members;
 
-  if (tok->kind == TK_LBRACE) {
-    initializer2(&tok, tok + 1, init->children[0]);
-    consume(&tok, tok, TK_COMMA);
-    *rest = skip(tok, TK_RBRACE);
+  if (check(p, TK_LBRACE)) {
+    advance(p);
+    initializer2(p, init->children[0]);
+    consume(p, TK_COMMA);
+    expect(p, TK_RBRACE);
   } else {
-    initializer2(rest, tok, init->children[0]);
+    initializer2(p, init->children[0]);
   }
 }
 
 // initializer = string-initializer | array-initializer
 //             | struct-initializer | union-initializer
 //             | assign
-static void initializer2(Token **rest, Token *tok, Initializer *init) {
-  if (init->ty->kind == TY_ARRAY && tok->kind == TK_STR) {
-    string_initializer(rest, tok, init);
+static void initializer2(Parser *p, Initializer *init) {
+  if (init->ty->kind == TY_ARRAY && check(p, TK_STR)) {
+    string_initializer(p, init);
     return;
   }
 
   if (init->ty->kind == TY_ARRAY) {
-    if (tok->kind == TK_LBRACE)
-      array_initializer1(rest, tok, init);
+    if (check(p, TK_LBRACE))
+      array_initializer1(p, init);
     else
-      array_initializer2(rest, tok, init, 0);
+      array_initializer2(p, init, 0);
     return;
   }
 
   if (init->ty->kind == TY_STRUCT) {
-    if (tok->kind == TK_LBRACE) {
-      struct_initializer1(rest, tok, init);
+    if (check(p, TK_LBRACE)) {
+      struct_initializer1(p, init);
       return;
     }
 
     // A struct can be initialized with another struct. E.g.
     // `struct T x = y;` where y is a variable of type `struct T`.
     // Handle that case first.
-    Node *expr = assign(rest, tok);
+    Token *start = peek(p);
+    Node *expr = assign(p);
     add_type(expr, false);
     if (expr->ty->kind == TY_STRUCT) {
       init->expr = expr;
       return;
     }
 
-    struct_initializer2(rest, tok, init, init->ty->members);
+    // Fall back to member-wise initialization; only position is rewound.
+    p->tok = start;
+    struct_initializer2(p, init, init->ty->members);
     return;
   }
 
   if (init->ty->kind == TY_UNION) {
-    union_initializer(rest, tok, init);
+    union_initializer(p, init);
     return;
   }
 
-  if (tok->kind == TK_LBRACE) {
+  if (check(p, TK_LBRACE)) {
     // An initializer for a scalar variable can be surrounded by
     // braces. E.g. `int x = {3};`. Handle that case.
-    initializer2(&tok, tok + 1, init);
-    *rest = skip(tok, TK_RBRACE);
+    advance(p);
+    initializer2(p, init);
+    expect(p, TK_RBRACE);
     return;
   }
 
-  init->expr = assign(rest, tok);
+  init->expr = assign(p);
 }
 
 static Type *copy_struct_type(Type *ty) {
@@ -1381,20 +1491,20 @@ static Type *copy_struct_type(Type *ty) {
   return ty;
 }
 
-static Initializer *initializer(Token **rest, Token *tok, Type *ty,
-                                Type **new_ty) {
+static Initializer *initializer(Parser *p, Type *ty, Type **new_ty) {
   Initializer *init = new_initializer(ty, true);
 
   if (ty->kind == TY_ARRAY && ty->base->kind == TY_CHAR &&
-      tok->kind == TK_LBRACE && tok[1].kind == TK_STR) {
+      check(p, TK_LBRACE) && lookahead(p, 1)->kind == TK_STR) {
     // special string initializer: char v[] = { "str" }; -> char v[] = "str";
-    string_initializer(&tok, tok + 1, init);
-    consume_end(rest, tok);
+    advance(p);
+    string_initializer(p, init);
+    consume_end(p);
     *new_ty = init->ty;
     return init;
   }
 
-  initializer2(rest, tok, init);
+  initializer2(p, init);
 
   if (is_agg_type(ty) && ty->is_flexible) {
     ty = copy_struct_type(ty);
@@ -1473,8 +1583,9 @@ static void create_lvar_init(Node *seq, Initializer *init, Type *ty,
 //   x[0][1] = 7;
 //   x[1][0] = 8;
 //   x[1][1] = 9;
-static Node *lvar_initializer(Token **rest, Token *tok, Obj *var) {
-  Initializer *init = initializer(rest, tok, var->ty, &var->ty);
+static Node *lvar_initializer(Parser *p, Obj *var) {
+  Token *tok = peek(p);
+  Initializer *init = initializer(p, var->ty, &var->ty);
   InitDesg desg = {NULL, 0, NULL, var};
   Node *lhs = NULL;
   switch (var->ty->kind) {
@@ -1502,13 +1613,13 @@ static Node *lvar_initializer(Token **rest, Token *tok, Obj *var) {
 // embedded to .data section. This function serializes Initializer
 // objects to a flat byte array. It is a compile error if an
 // initializer list contains a non-constant expression.
-static void gvar_initializer(Token **rest, Token *tok, Obj *var) {
-  Initializer *init = initializer(rest, tok, var->ty, &var->ty);
+static void gvar_initializer(Parser *p, Obj *var) {
+  Initializer *init = initializer(p, var->ty, &var->ty);
   var->init = init;
 }
 
 // Returns true if a given token represents a type.
-static bool is_typename(Token *tok) {
+static bool is_typename(Parser *p, Token *tok) {
   switch (tok->kind) {
   case TK_VOID:
   case TK_BOOL:
@@ -1540,22 +1651,25 @@ static bool is_typename(Token *tok) {
   case TK___ATTRIBUTE__:
     return true;
   }
-  return find_typedef(tok);
+  return find_typedef(p, tok);
 }
 
 // asm-stmt = "asm" ("volatile" | "inline")* "(" string-literal ")"
-static Node *asm_stmt(Token **rest, Token *tok) {
+static Node *asm_stmt(Parser *p) {
+  Token *tok = peek(p);
   Node *node = new_node(ND_ASM, tok);
-  tok++;
+  advance(p);
 
-  while (tok->kind == TK_VOLATILE || tok->kind == TK_INLINE)
-    tok++;
+  while (check(p, TK_VOLATILE) || check(p, TK_INLINE))
+    advance(p);
 
-  tok = skip(tok, TK_LPAREN);
-  if (tok->kind != TK_STR || tok->literal->ty->base->kind != TY_CHAR)
-    error_tok(tok, "expected string literal");
-  node->asm_str = tok->literal->str;
-  *rest = skip(tok + 1, TK_RPAREN);
+  expect(p, TK_LPAREN);
+  Token *str = peek(p);
+  if (!check(p, TK_STR) || str->literal->ty->base->kind != TY_CHAR)
+    error_tok(str, "expected string literal");
+  node->asm_str = str->literal->str;
+  advance(p);
+  expect(p, TK_RPAREN);
   return node;
 }
 
@@ -1574,14 +1688,16 @@ static Node *asm_stmt(Token **rest, Token *tok) {
 //      | ident ":" stmt
 //      | "{" compound-stmt
 //      | expr-stmt
-static Node *stmt(Token **rest, Token *tok) {
+static Node *stmt(Parser *p) {
+  Token *tok = peek(p);
   if (tok->kind == TK_RETURN) {
     Node *node = new_node(ND_RETURN, tok);
-    if (consume(rest, tok + 1, TK_SEMICOLON))
+    advance(p);
+    if (consume(p, TK_SEMICOLON))
       return node;
 
-    Node *exp = expr(&tok, tok + 1);
-    *rest = skip(tok, TK_SEMICOLON);
+    Node *exp = expr(p);
+    expect(p, TK_SEMICOLON);
 
     add_type(exp, false);
     Type *ty = current_fn->ty->return_ty;
@@ -1594,29 +1710,32 @@ static Node *stmt(Token **rest, Token *tok) {
 
   if (tok->kind == TK_IF) {
     Node *node = new_node(ND_IF, tok);
-    tok = skip(tok + 1, TK_LPAREN);
-    node->cond = expr(&tok, tok);
-    tok = skip(tok, TK_RPAREN);
-    node->then = stmt(&tok, tok);
-    if (tok->kind == TK_ELSE)
-      node->_else = stmt(&tok, tok + 1);
-    *rest = tok;
+    advance(p);
+    expect(p, TK_LPAREN);
+    node->cond = expr(p);
+    expect(p, TK_RPAREN);
+    node->then = stmt(p);
+    if (check(p, TK_ELSE)) {
+      advance(p);
+      node->_else = stmt(p);
+    }
     return node;
   }
 
   if (tok->kind == TK_SWITCH) {
     Node *node = new_node(ND_SWITCH, tok);
-    tok = skip(tok + 1, TK_LPAREN);
-    node->cond = expr(&tok, tok);
-    tok = skip(tok, TK_RPAREN);
+    advance(p);
+    expect(p, TK_LPAREN);
+    node->cond = expr(p);
+    expect(p, TK_RPAREN);
 
     Node *sw = current_switch;
     current_switch = node;
 
     char *brk = brk_label;
-    brk_label = node->break_label = new_unique_name();
+    brk_label = node->break_label = new_unique_name(p);
 
-    node->then = stmt(rest, tok);
+    node->then = stmt(p);
 
     current_switch = sw;
     brk_label = brk;
@@ -1628,21 +1747,23 @@ static Node *stmt(Token **rest, Token *tok) {
       error_tok(tok, "stray case");
 
     Node *node = new_node(ND_CASE, tok);
-    int begin = const_expr(&tok, tok + 1);
+    advance(p);
+    int begin = const_expr(p);
     int end;
 
-    if (tok->kind == TK_ELLIPSIS) {
+    if (check(p, TK_ELLIPSIS)) {
       // [GNU] Case ranges, e.g. "case 1 ... 5:"
-      end = const_expr(&tok, tok + 1);
+      advance(p);
+      end = const_expr(p);
       if (end < begin)
-        error_tok(tok, "empty case range specified");
+        error_tok(peek(p), "empty case range specified");
     } else {
       end = begin;
     }
 
-    tok = skip(tok, TK_COLON);
-    node->label = new_unique_name();
-    node->lhs = stmt(rest, tok);
+    expect(p, TK_COLON);
+    node->label = new_unique_name(p);
+    node->lhs = stmt(p);
     node->begin = begin;
     node->end = end;
     node->case_next = current_switch->case_next;
@@ -1655,42 +1776,44 @@ static Node *stmt(Token **rest, Token *tok) {
       error_tok(tok, "stray default");
 
     Node *node = new_node(ND_CASE, tok);
-    tok = skip(tok + 1, TK_COLON);
-    node->label = new_unique_name();
-    node->lhs = stmt(rest, tok);
+    advance(p);
+    expect(p, TK_COLON);
+    node->label = new_unique_name(p);
+    node->lhs = stmt(p);
     current_switch->default_case = node;
     return node;
   }
 
   if (tok->kind == TK_FOR) {
     Node *node = new_node(ND_FOR, tok);
-    tok = skip(tok + 1, TK_LPAREN);
+    advance(p);
+    expect(p, TK_LPAREN);
 
-    enter_scope();
+    enter_scope(p);
 
     char *brk = brk_label;
     char *cont = cont_label;
-    brk_label = node->break_label = new_unique_name();
-    cont_label = node->cont_label = new_unique_name();
+    brk_label = node->break_label = new_unique_name(p);
+    cont_label = node->cont_label = new_unique_name(p);
 
-    if (is_typename(tok)) {
-      Type *basety = declspec(&tok, tok, NULL);
-      node->init = declaration(&tok, tok, basety, NULL, false);
+    if (is_typename(p, peek(p))) {
+      Type *basety = declspec(p, NULL);
+      node->init = declaration(p, basety, NULL, false);
     } else {
-      node->init = expr_stmt(&tok, tok);
+      node->init = expr_stmt(p);
     }
 
-    if (tok->kind != TK_SEMICOLON)
-      node->cond = expr(&tok, tok);
-    tok = skip(tok, TK_SEMICOLON);
+    if (!check(p, TK_SEMICOLON))
+      node->cond = expr(p);
+    expect(p, TK_SEMICOLON);
 
-    if (tok->kind != TK_RPAREN)
-      node->inc = expr(&tok, tok);
-    tok = skip(tok, TK_RPAREN);
+    if (!check(p, TK_RPAREN))
+      node->inc = expr(p);
+    expect(p, TK_RPAREN);
 
-    node->then = stmt(rest, tok);
+    node->then = stmt(p);
 
-    leave_scope();
+    leave_scope(p);
     brk_label = brk;
     cont_label = cont;
     return node;
@@ -1698,16 +1821,17 @@ static Node *stmt(Token **rest, Token *tok) {
 
   if (tok->kind == TK_WHILE) {
     Node *node = new_node(ND_FOR, tok);
-    tok = skip(tok + 1, TK_LPAREN);
-    node->cond = expr(&tok, tok);
-    tok = skip(tok, TK_RPAREN);
+    advance(p);
+    expect(p, TK_LPAREN);
+    node->cond = expr(p);
+    expect(p, TK_RPAREN);
 
     char *brk = brk_label;
     char *cont = cont_label;
-    brk_label = node->break_label = new_unique_name();
-    cont_label = node->cont_label = new_unique_name();
+    brk_label = node->break_label = new_unique_name(p);
+    cont_label = node->cont_label = new_unique_name(p);
 
-    node->then = stmt(rest, tok);
+    node->then = stmt(p);
 
     brk_label = brk;
     cont_label = cont;
@@ -1719,39 +1843,43 @@ static Node *stmt(Token **rest, Token *tok) {
 
     char *brk = brk_label;
     char *cont = cont_label;
-    brk_label = node->break_label = new_unique_name();
-    cont_label = node->cont_label = new_unique_name();
+    brk_label = node->break_label = new_unique_name(p);
+    cont_label = node->cont_label = new_unique_name(p);
 
-    node->then = stmt(&tok, tok + 1);
+    advance(p);
+    node->then = stmt(p);
 
     brk_label = brk;
     cont_label = cont;
 
-    tok = skip(tok, TK_WHILE);
-    tok = skip(tok, TK_LPAREN);
-    node->cond = expr(&tok, tok);
-    tok = skip(tok, TK_RPAREN);
-    *rest = skip(tok, TK_SEMICOLON);
+    expect(p, TK_WHILE);
+    expect(p, TK_LPAREN);
+    node->cond = expr(p);
+    expect(p, TK_RPAREN);
+    expect(p, TK_SEMICOLON);
     return node;
   }
 
   if (tok->kind == TK_ASM)
-    return asm_stmt(rest, tok);
+    return asm_stmt(p);
 
   if (tok->kind == TK_GOTO) {
-    if (tok[1].kind == TK_STAR) {
+    advance(p);
+    if (check(p, TK_STAR)) {
       // [GNU] `goto *ptr` jumps to the address specified by `ptr`.
       Node *node = new_node(ND_GOTO_EXPR, tok);
-      node->lhs = expr(&tok, tok + 2);
-      *rest = skip(tok, TK_SEMICOLON);
+      advance(p);
+      node->lhs = expr(p);
+      expect(p, TK_SEMICOLON);
       return node;
     }
 
     Node *node = new_node(ND_GOTO, tok);
-    node->label = get_ident(tok + 1);
+    node->label = get_ident(peek(p));
+    advance(p);
     node->goto_next = gotos;
     gotos = node;
-    *rest = skip(tok + 2, TK_SEMICOLON);
+    expect(p, TK_SEMICOLON);
     return node;
   }
 
@@ -1760,7 +1888,8 @@ static Node *stmt(Token **rest, Token *tok) {
       error_tok(tok, "stray break");
     Node *node = new_node(ND_GOTO, tok);
     node->unique_label = brk_label;
-    *rest = skip(tok + 1, TK_SEMICOLON);
+    advance(p);
+    expect(p, TK_SEMICOLON);
     return node;
   }
 
@@ -1769,79 +1898,88 @@ static Node *stmt(Token **rest, Token *tok) {
       error_tok(tok, "stray continue");
     Node *node = new_node(ND_GOTO, tok);
     node->unique_label = cont_label;
-    *rest = skip(tok + 1, TK_SEMICOLON);
+    advance(p);
+    expect(p, TK_SEMICOLON);
     return node;
   }
 
-  if (tok->kind == TK_IDENT && tok[1].kind == TK_COLON) {
+  if (tok->kind == TK_IDENT && lookahead(p, 1)->kind == TK_COLON) {
     Node *node = new_node(ND_LABEL, tok);
     node->label = strndup(tok->loc, tok->len);
-    node->unique_label = new_unique_name();
-    node->lhs = stmt(rest, tok + 2);
+    node->unique_label = new_unique_name(p);
+    advance(p);
+    advance(p);
+    node->lhs = stmt(p);
     node->goto_next = labels;
     labels = node;
     return node;
   }
 
-  if (tok->kind == TK_LBRACE)
-    return compound_stmt(rest, tok + 1);
+  if (tok->kind == TK_LBRACE) {
+    advance(p);
+    return compound_stmt(p);
+  }
 
-  return expr_stmt(rest, tok);
+  return expr_stmt(p);
 }
 
 // compound-stmt = (typedef | declaration | stmt)* "}"
-static Node *compound_stmt(Token **rest, Token *tok) {
-  Node *node = new_node(ND_BLOCK, tok);
+static Node *compound_stmt(Parser *p) {
+  Node *node = new_node(ND_BLOCK, peek(p));
   Node head = {};
   Node *cur = &head;
 
-  enter_scope();
+  enter_scope(p);
 
-  while (tok->kind != TK_RBRACE) {
-    if (is_typename(tok) && tok[1].kind != TK_COLON) {
+  while (!check(p, TK_RBRACE)) {
+    if (is_typename(p, peek(p)) && lookahead(p, 1)->kind != TK_COLON) {
       VarAttr attr = {};
-      Type *basety = declspec(&tok, tok, &attr);
+      Type *basety = declspec(p, &attr);
 
       if (attr.is_typedef) {
-        tok = parse_typedef(tok, basety);
+        parse_typedef(p, basety);
         continue;
       }
 
-      cur = cur->next = declaration(&tok, tok, basety, &attr, false);
+      cur = cur->next = declaration(p, basety, &attr, false);
     } else {
-      cur = cur->next = stmt(&tok, tok);
+      cur = cur->next = stmt(p);
     }
     add_type(cur, false);
   }
 
-  leave_scope();
+  leave_scope(p);
 
   node->body = head.next;
-  *rest = tok + 1;
+  expect(p, TK_RBRACE);
   return node;
 }
 
 // expr-stmt = expr? ";"
-static Node *expr_stmt(Token **rest, Token *tok) {
-  if (tok->kind == TK_SEMICOLON) {
-    *rest = tok + 1;
+static Node *expr_stmt(Parser *p) {
+  if (check(p, TK_SEMICOLON)) {
+    Token *tok = peek(p);
+    advance(p);
     return new_node(ND_BLOCK, tok);
   }
 
+  Token *tok = peek(p);
   Node *node = new_node(ND_EXPR_STMT, tok);
-  node->lhs = expr(&tok, tok);
-  *rest = skip(tok, TK_SEMICOLON);
+  node->lhs = expr(p);
+  expect(p, TK_SEMICOLON);
   return node;
 }
 
 // expr = assign ("," expr)?
-static Node *expr(Token **rest, Token *tok) {
-  Node *node = assign(&tok, tok);
+static Node *expr(Parser *p) {
+  Node *node = assign(p);
 
-  if (tok->kind == TK_COMMA)
-    return new_binary(ND_COMMA, node, expr(rest, tok + 1), tok);
+  if (check(p, TK_COMMA)) {
+    Token *tok = peek(p);
+    advance(p);
+    return new_binary(ND_COMMA, node, expr(p), tok);
+  }
 
-  *rest = tok;
   return node;
 }
 
@@ -2044,8 +2182,8 @@ static bool is_const_expr(Node *node) {
   return false;
 }
 
-int64_t const_expr(Token **rest, Token *tok) {
-  Node *node = conditional(rest, tok);
+static int64_t const_expr(Parser *p) {
+  Node *node = conditional(p);
   return eval(node);
 }
 
@@ -2090,64 +2228,88 @@ double eval_double(Node *node) {
 // assign    = conditional (assign-op assign)?
 // assign-op = "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^="
 //           | "<<=" | ">>="
-static Node *assign(Token **rest, Token *tok) {
-  Node *node = conditional(&tok, tok);
+static Node *assign(Parser *p) {
+  Node *node = conditional(p);
+  Token *tok = peek(p);
 
-  if (tok->kind == TK_ASSIGN)
-    return new_binary(ND_ASSIGN, node, assign(rest, tok + 1), tok);
+  if (tok->kind == TK_ASSIGN) {
+    advance(p);
+    return new_binary(ND_ASSIGN, node, assign(p), tok);
+  }
 
-  if (tok->kind == TK_PLUS_ASSIGN)
-    return new_add(node, assign(rest, tok + 1), tok, true);
+  if (tok->kind == TK_PLUS_ASSIGN) {
+    advance(p);
+    return new_add(node, assign(p), tok, true);
+  }
 
-  if (tok->kind == TK_MINUS_ASSIGN)
-    return new_sub(node, assign(rest, tok + 1), tok, true);
+  if (tok->kind == TK_MINUS_ASSIGN) {
+    advance(p);
+    return new_sub(node, assign(p), tok, true);
+  }
 
-  if (tok->kind == TK_MUL_ASSIGN)
-    return new_binary(ND_SA_MUL, node, assign(rest, tok + 1), tok);
+  if (tok->kind == TK_MUL_ASSIGN) {
+    advance(p);
+    return new_binary(ND_SA_MUL, node, assign(p), tok);
+  }
 
-  if (tok->kind == TK_SLASH_ASSIGN)
-    return new_binary(ND_SA_DIV, node, assign(rest, tok + 1), tok);
+  if (tok->kind == TK_SLASH_ASSIGN) {
+    advance(p);
+    return new_binary(ND_SA_DIV, node, assign(p), tok);
+  }
 
-  if (tok->kind == TK_PERCENT_ASSIGN)
-    return new_binary(ND_SA_MOD, node, assign(rest, tok + 1), tok);
+  if (tok->kind == TK_PERCENT_ASSIGN) {
+    advance(p);
+    return new_binary(ND_SA_MOD, node, assign(p), tok);
+  }
 
-  if (tok->kind == TK_AMP_ASSIGN)
-    return new_binary(ND_SA_BITAND, node, assign(rest, tok + 1), tok);
+  if (tok->kind == TK_AMP_ASSIGN) {
+    advance(p);
+    return new_binary(ND_SA_BITAND, node, assign(p), tok);
+  }
 
-  if (tok->kind == TK_PIPE_ASSIGN)
-    return new_binary(ND_SA_BITOR, node, assign(rest, tok + 1), tok);
+  if (tok->kind == TK_PIPE_ASSIGN) {
+    advance(p);
+    return new_binary(ND_SA_BITOR, node, assign(p), tok);
+  }
 
-  if (tok->kind == TK_CARET_ASSIGN)
-    return new_binary(ND_SA_BITXOR, node, assign(rest, tok + 1), tok);
+  if (tok->kind == TK_CARET_ASSIGN) {
+    advance(p);
+    return new_binary(ND_SA_BITXOR, node, assign(p), tok);
+  }
 
-  if (tok->kind == TK_SHL_ASSIGN)
-    return new_binary(ND_SA_SHL, node, assign(rest, tok + 1), tok);
+  if (tok->kind == TK_SHL_ASSIGN) {
+    advance(p);
+    return new_binary(ND_SA_SHL, node, assign(p), tok);
+  }
 
-  if (tok->kind == TK_SHR_ASSIGN)
-    return new_binary(ND_SA_SHR, node, assign(rest, tok + 1), tok);
+  if (tok->kind == TK_SHR_ASSIGN) {
+    advance(p);
+    return new_binary(ND_SA_SHR, node, assign(p), tok);
+  }
 
-  *rest = tok;
   return node;
 }
 
 // conditional = logor ("?" expr? ":" conditional)?
-static Node *conditional(Token **rest, Token *tok) {
-  Node *cond = logor(&tok, tok);
+static Node *conditional(Parser *p) {
+  Node *cond = logor(p);
+  Token *tok = peek(p);
 
-  if (tok->kind != TK_QUESTION) {
-    *rest = tok;
+  if (!check(p, TK_QUESTION)) {
     return cond;
   }
 
-  if (tok[1].kind == TK_COLON) {
+  if (lookahead(p, 1)->kind == TK_COLON) {
     // [GNU] Compile `a ?: b` as `tmp = a, (tmp ? tmp : b)`.
     add_type(cond, false);
-    Obj *var = new_lvar("", cond->ty);
+    Obj *var = new_lvar(p, "", cond->ty);
     Node *lhs = new_binary(ND_ASSIGN, new_var_node(var, tok), cond, tok);
     Node *rhs = new_node(ND_COND, tok);
     rhs->cond = new_var_node(var, tok);
     rhs->then = new_var_node(var, tok);
-    rhs->_else = conditional(rest, tok + 2);
+    advance(p);
+    advance(p);
+    rhs->_else = conditional(p);
     add_type(rhs->_else, false);
     // keep using ND_COMMA, because it's not sequnece and sometimes would be
     // used in compile-time eval
@@ -2156,139 +2318,145 @@ static Node *conditional(Token **rest, Token *tok) {
 
   Node *node = new_node(ND_COND, tok);
   node->cond = cond;
-  node->then = expr(&tok, tok + 1);
-  tok = skip(tok, TK_COLON);
-  node->_else = conditional(rest, tok);
+  advance(p);
+  node->then = expr(p);
+  expect(p, TK_COLON);
+  node->_else = conditional(p);
   return node;
 }
 
 // logor = logand ("||" logand)*
-static Node *logor(Token **rest, Token *tok) {
-  Node *node = logand(&tok, tok);
-  while (tok->kind == TK_LOGOR) {
-    Token *start = tok;
-    node = new_binary(ND_LOGOR, node, logand(&tok, tok + 1), start);
+static Node *logor(Parser *p) {
+  Node *node = logand(p);
+  while (check(p, TK_LOGOR)) {
+    Token *start = peek(p);
+    advance(p);
+    node = new_binary(ND_LOGOR, node, logand(p), start);
   }
-  *rest = tok;
   return node;
 }
 
 // logand = bitor ("&&" bitor)*
-static Node *logand(Token **rest, Token *tok) {
-  Node *node = bitor(&tok, tok);
-  while (tok->kind == TK_LOGAND) {
-    Token *start = tok;
-    node = new_binary(ND_LOGAND, node, bitor(&tok, tok + 1), start);
+static Node *logand(Parser *p) {
+  Node *node = bitor(p);
+  while (check(p, TK_LOGAND)) {
+    Token *start = peek(p);
+    advance(p);
+    node = new_binary(ND_LOGAND, node, bitor(p), start);
   }
-  *rest = tok;
   return node;
 }
 
 // bitor = bitxor ("|" bitxor)*
-static Node *bitor(Token **rest, Token *tok) {
-  Node *node = bitxor(&tok, tok);
-  while (tok->kind == TK_PIPE) {
-    Token *start = tok;
-    node = new_binary(ND_BITOR, node, bitxor(&tok, tok + 1), start);
+static Node *bitor(Parser *p) {
+  Node *node = bitxor(p);
+  while (check(p, TK_PIPE)) {
+    Token *start = peek(p);
+    advance(p);
+    node = new_binary(ND_BITOR, node, bitxor(p), start);
   }
-  *rest = tok;
   return node;
 }
 
 // bitxor = bitand ("^" bitand)*
-static Node *bitxor(Token **rest, Token *tok) {
-  Node *node = bitand(&tok, tok);
-  while (tok->kind == TK_CARET) {
-    Token *start = tok;
-    node = new_binary(ND_BITXOR, node, bitand(&tok, tok + 1), start);
+static Node *bitxor(Parser *p) {
+  Node *node = bitand(p);
+  while (check(p, TK_CARET)) {
+    Token *start = peek(p);
+    advance(p);
+    node = new_binary(ND_BITXOR, node, bitand(p), start);
   }
-  *rest = tok;
   return node;
 }
 
 // bitand = equality ("&" equality)*
-static Node *bitand(Token **rest, Token *tok) {
-  Node *node = equality(&tok, tok);
-  while (tok->kind == TK_AMP) {
-    Token *start = tok;
-    node = new_binary(ND_BITAND, node, equality(&tok, tok + 1), start);
+static Node *bitand(Parser *p) {
+  Node *node = equality(p);
+  while (check(p, TK_AMP)) {
+    Token *start = peek(p);
+    advance(p);
+    node = new_binary(ND_BITAND, node, equality(p), start);
   }
-  *rest = tok;
   return node;
 }
 
 // equality = relational ("==" relational | "!=" relational)*
-static Node *equality(Token **rest, Token *tok) {
-  Node *node = relational(&tok, tok);
+static Node *equality(Parser *p) {
+  Node *node = relational(p);
 
   for (;;) {
-    Token *start = tok;
+    Token *start = peek(p);
 
-    if (tok->kind == TK_EQ) {
-      node = new_binary(ND_EQ, node, relational(&tok, tok + 1), start);
+    if (check(p, TK_EQ)) {
+      advance(p);
+      node = new_binary(ND_EQ, node, relational(p), start);
       continue;
     }
 
-    if (tok->kind == TK_NE) {
-      node = new_binary(ND_NE, node, relational(&tok, tok + 1), start);
+    if (check(p, TK_NE)) {
+      advance(p);
+      node = new_binary(ND_NE, node, relational(p), start);
       continue;
     }
 
-    *rest = tok;
     return node;
   }
 }
 
 // relational = shift ("<" shift | "<=" shift | ">" shift | ">=" shift)*
-static Node *relational(Token **rest, Token *tok) {
-  Node *node = shift(&tok, tok);
+static Node *relational(Parser *p) {
+  Node *node = shift(p);
 
   for (;;) {
-    Token *start = tok;
+    Token *start = peek(p);
 
-    if (tok->kind == TK_LT) {
-      node = new_binary(ND_LT, node, shift(&tok, tok + 1), start);
+    if (check(p, TK_LT)) {
+      advance(p);
+      node = new_binary(ND_LT, node, shift(p), start);
       continue;
     }
 
-    if (tok->kind == TK_LE) {
-      node = new_binary(ND_LE, node, shift(&tok, tok + 1), start);
+    if (check(p, TK_LE)) {
+      advance(p);
+      node = new_binary(ND_LE, node, shift(p), start);
       continue;
     }
 
-    if (tok->kind == TK_GT) {
-      node = new_binary(ND_LT, shift(&tok, tok + 1), node, start);
+    if (check(p, TK_GT)) {
+      advance(p);
+      node = new_binary(ND_LT, shift(p), node, start);
       continue;
     }
 
-    if (tok->kind == TK_GE) {
-      node = new_binary(ND_LE, shift(&tok, tok + 1), node, start);
+    if (check(p, TK_GE)) {
+      advance(p);
+      node = new_binary(ND_LE, shift(p), node, start);
       continue;
     }
 
-    *rest = tok;
     return node;
   }
 }
 
 // shift = add ("<<" add | ">>" add)*
-static Node *shift(Token **rest, Token *tok) {
-  Node *node = add(&tok, tok);
+static Node *shift(Parser *p) {
+  Node *node = add(p);
 
   for (;;) {
-    Token *start = tok;
+    Token *start = peek(p);
 
-    if (tok->kind == TK_SHL) {
-      node = new_binary(ND_SHL, node, add(&tok, tok + 1), start);
+    if (check(p, TK_SHL)) {
+      advance(p);
+      node = new_binary(ND_SHL, node, add(p), start);
       continue;
     }
 
-    if (tok->kind == TK_SHR) {
-      node = new_binary(ND_SHR, node, add(&tok, tok + 1), start);
+    if (check(p, TK_SHR)) {
+      advance(p);
+      node = new_binary(ND_SHR, node, add(p), start);
       continue;
     }
 
-    *rest = tok;
     return node;
   }
 }
@@ -2370,87 +2538,100 @@ static Node *new_sub(Node *lhs, Node *rhs, Token *tok, bool self_assign) {
 }
 
 // add = mul ("+" mul | "-" mul)*
-static Node *add(Token **rest, Token *tok) {
-  Node *node = mul(&tok, tok);
+static Node *add(Parser *p) {
+  Node *node = mul(p);
 
   for (;;) {
-    Token *start = tok;
+    Token *start = peek(p);
 
-    if (tok->kind == TK_PLUS) {
-      node = new_add(node, mul(&tok, tok + 1), start, false);
+    if (check(p, TK_PLUS)) {
+      advance(p);
+      node = new_add(node, mul(p), start, false);
       continue;
     }
 
-    if (tok->kind == TK_MINUS) {
-      node = new_sub(node, mul(&tok, tok + 1), start, false);
+    if (check(p, TK_MINUS)) {
+      advance(p);
+      node = new_sub(node, mul(p), start, false);
       continue;
     }
 
-    *rest = tok;
     return node;
   }
 }
 
 // mul = cast ("*" cast | "/" cast | "%" cast)*
-static Node *mul(Token **rest, Token *tok) {
-  Node *node = cast(&tok, tok);
+static Node *mul(Parser *p) {
+  Node *node = cast(p);
 
   for (;;) {
-    Token *start = tok;
+    Token *start = peek(p);
 
-    if (tok->kind == TK_STAR) {
-      node = new_binary(ND_MUL, node, cast(&tok, tok + 1), start);
+    if (check(p, TK_STAR)) {
+      advance(p);
+      node = new_binary(ND_MUL, node, cast(p), start);
       continue;
     }
 
-    if (tok->kind == TK_SLASH) {
-      node = new_binary(ND_DIV, node, cast(&tok, tok + 1), start);
+    if (check(p, TK_SLASH)) {
+      advance(p);
+      node = new_binary(ND_DIV, node, cast(p), start);
       continue;
     }
 
-    if (tok->kind == TK_PERCENT) {
-      node = new_binary(ND_MOD, node, cast(&tok, tok + 1), start);
+    if (check(p, TK_PERCENT)) {
+      advance(p);
+      node = new_binary(ND_MOD, node, cast(p), start);
       continue;
     }
 
-    *rest = tok;
     return node;
   }
 }
 
 // cast = "(" type-name ")" cast | unary
-static Node *cast(Token **rest, Token *tok) {
-  if (tok->kind == TK_LPAREN && is_typename(tok + 1)) {
-    Token *start = tok;
-    Type *ty = typename(&tok, tok + 1);
-    tok = skip(tok, TK_RPAREN);
+static Node *cast(Parser *p) {
+  if (check(p, TK_LPAREN) && is_typename(p, lookahead(p, 1))) {
+    Token *start = peek(p);
+    advance(p);
+    Type *ty = typename(p);
+    expect(p, TK_RPAREN);
 
     // compound literal
-    if (tok->kind == TK_LBRACE)
-      return unary(rest, start);
+    if (check(p, TK_LBRACE)) {
+      // Reparse from '(' so postfix can handle the compound literal.
+      p->tok = start;
+      return unary(p);
+    }
 
     // type cast
-    Node *node = new_cast(cast(rest, tok), ty);
+    Node *node = new_cast(cast(p), ty);
     node->tok = start;
     return node;
   }
 
-  return unary(rest, tok);
+  return unary(p);
 }
 
 // unary = ("+" | "-" | "*" | "&" | "!" | "~") cast
 //       | ("++" | "--") unary
 //       | "&&" ident
 //       | postfix
-static Node *unary(Token **rest, Token *tok) {
-  if (tok->kind == TK_PLUS)
-    return cast(rest, tok + 1);
+static Node *unary(Parser *p) {
+  Token *tok = peek(p);
+  if (tok->kind == TK_PLUS) {
+    advance(p);
+    return cast(p);
+  }
 
-  if (tok->kind == TK_MINUS)
-    return new_unary(ND_NEG, cast(rest, tok + 1), tok);
+  if (tok->kind == TK_MINUS) {
+    advance(p);
+    return new_unary(ND_NEG, cast(p), tok);
+  }
 
   if (tok->kind == TK_AMP) {
-    Node *lhs = cast(rest, tok + 1);
+    advance(p);
+    Node *lhs = cast(p);
     // NO TYPE DECAY
     add_type(lhs, true);
     if (lhs->kind == ND_MEMBER && lhs->member->is_bitfield)
@@ -2459,54 +2640,64 @@ static Node *unary(Token **rest, Token *tok) {
   }
 
   if (tok->kind == TK_STAR) {
-    Node *node = cast(rest, tok + 1);
+    advance(p);
+    Node *node = cast(p);
 
     add_type(node, false);
 
     return new_unary(ND_DEREF, node, tok);
   }
 
-  if (tok->kind == TK_BANG)
-    return new_unary(ND_NOT, cast(rest, tok + 1), tok);
+  if (tok->kind == TK_BANG) {
+    advance(p);
+    return new_unary(ND_NOT, cast(p), tok);
+  }
 
-  if (tok->kind == TK_TILDE)
-    return new_unary(ND_BITNOT, cast(rest, tok + 1), tok);
+  if (tok->kind == TK_TILDE) {
+    advance(p);
+    return new_unary(ND_BITNOT, cast(p), tok);
+  }
 
   // Read ++i as i+=1
-  if (tok->kind == TK_INC)
-    return new_add(unary(rest, tok + 1), new_num(1, tok), tok, true);
+  if (tok->kind == TK_INC) {
+    advance(p);
+    return new_add(unary(p), new_num(1, tok), tok, true);
+  }
 
   // Read --i as i-=1
-  if (tok->kind == TK_DEC)
-    return new_sub(unary(rest, tok + 1), new_num(1, tok), tok, true);
+  if (tok->kind == TK_DEC) {
+    advance(p);
+    return new_sub(unary(p), new_num(1, tok), tok, true);
+  }
 
   // [GNU] labels-as-values
   if (tok->kind == TK_LOGAND) {
     Node *node = new_node(ND_LABEL_VAL, tok);
-    node->label = get_ident(tok + 1);
+    advance(p);
+    node->label = get_ident(peek(p));
+    advance(p);
     node->goto_next = gotos;
     node->parent_fn = current_fn;
     gotos = node;
-    *rest = tok + 2;
     return node;
   }
 
-  return postfix(rest, tok);
+  return postfix(p);
 }
 
 // struct-members = (declspec declarator (","  declarator)* ";")*
-static void struct_members(Token **rest, Token *tok, Type *ty) {
+static void struct_members(Parser *p, Type *ty) {
   Member head = {};
   Member *cur = &head;
   int idx = 0;
 
-  while (tok->kind != TK_RBRACE) {
+  while (!check(p, TK_RBRACE)) {
     VarAttr attr = {};
-    Type *basety = declspec(&tok, tok, &attr);
+    Type *basety = declspec(p, &attr);
     bool first = true;
 
     // Anonymous struct member
-    if (is_agg_type(basety) && consume(&tok, tok, TK_SEMICOLON)) {
+    if (is_agg_type(basety) && consume(p, TK_SEMICOLON)) {
       Member *mem = calloc(1, sizeof(Member));
       mem->ty = basety;
       mem->idx = idx++;
@@ -2516,23 +2707,23 @@ static void struct_members(Token **rest, Token *tok, Type *ty) {
     }
 
     // Regular struct members
-    while (!consume(&tok, tok, TK_SEMICOLON)) {
+    while (!consume(p, TK_SEMICOLON)) {
       if (!first)
-        tok = skip(tok, TK_COMMA);
+        expect(p, TK_COMMA);
       first = false;
 
       Member *mem = calloc(1, sizeof(Member));
-      mem->ty = declarator(&tok, tok, basety);
-      if (tok->kind == TK___ATTRIBUTE__) {
-        tok = attribute_list(tok, ty);
+      mem->ty = declarator(p, basety);
+      if (check(p, TK___ATTRIBUTE__)) {
+        attribute_list(p, ty);
       }
       mem->name = mem->ty->name;
       mem->idx = idx++;
       mem->align = attr.align ? attr.align : mem->ty->align;
 
-      if (consume(&tok, tok, TK_COLON)) {
+      if (consume(p, TK_COLON)) {
         mem->is_bitfield = true;
-        mem->bit_width = const_expr(&tok, tok);
+        mem->bit_width = const_expr(p);
       }
 
       cur = cur->next = mem;
@@ -2547,180 +2738,171 @@ static void struct_members(Token **rest, Token *tok, Type *ty) {
     ty->is_flexible = true;
   }
 
-  *rest = tok + 1;
+  expect(p, TK_RBRACE);
   ty->members = head.next;
 }
 
 // attribute = ("__attribute__" "(" "(" "packed" ")" ")")*
-static Token *attribute_list(Token *tok, Type *ty) {
-  while (consume(&tok, tok, TK___ATTRIBUTE__)) {
-    tok = skip(tok, TK_LPAREN);
-    tok = skip(tok, TK_LPAREN);
+static void attribute_list(Parser *p, Type *ty) {
+  while (consume(p, TK___ATTRIBUTE__)) {
+    expect(p, TK_LPAREN);
+    expect(p, TK_LPAREN);
 
     bool first = true;
 
-    while (!consume(&tok, tok, TK_RPAREN)) {
+    while (!consume(p, TK_RPAREN)) {
       if (!first)
-        tok = skip(tok, TK_COMMA);
+        expect(p, TK_COMMA);
       first = false;
 
-      if (consume_str(&tok, tok, "packed") ||
-          consume_str(&tok, tok, "__packed__")) {
+      if (consume_text(p, "packed") || consume_text(p, "__packed__")) {
         ty->is_packed = true;
         continue;
       }
 
-      if (consume_str(&tok, tok, "aligned") ||
-          consume_str(&tok, tok, "__aligned__")) {
-        if (consume(&tok, tok, TK_LPAREN)) {
-          ty->align = const_expr(&tok, tok);
-          tok = skip(tok, TK_RPAREN);
+      if (consume_text(p, "aligned") || consume_text(p, "__aligned__")) {
+        if (consume(p, TK_LPAREN)) {
+          ty->align = const_expr(p);
+          expect(p, TK_RPAREN);
         }
         continue;
       }
 
-      if (consume_str(&tok, tok, "__pure__")) {
+      if (consume_text(p, "__pure__")) {
         continue;
       }
 
-      if (consume_str(&tok, tok, "__nothrow__")) {
+      if (consume_text(p, "__nothrow__")) {
         continue;
       }
 
-      if (consume_str(&tok, tok, "__malloc__")) {
+      if (consume_text(p, "__malloc__")) {
         continue;
       }
 
-      if (consume_str(&tok, tok, "__warn_unused_result__")) {
+      if (consume_text(p, "__warn_unused_result__")) {
         continue;
       }
 
-      if (consume_str(&tok, tok, "__noreturn__")) {
+      if (consume_text(p, "__noreturn__")) {
         continue;
       }
 
-      if (consume_str(&tok, tok, "__const__")) {
+      if (consume_text(p, "__const__")) {
         continue;
       }
-      if (consume_str(&tok, tok, "__leaf__")) {
-        continue;
-      }
-
-      if (consume_str(&tok, tok, "__weak__")) {
+      if (consume_text(p, "__leaf__")) {
         continue;
       }
 
-      if (consume_str(&tok, tok, "noinline")) {
+      if (consume_text(p, "__weak__")) {
         continue;
       }
 
-      if (consume_str(&tok, tok, "noreturn")) {
+      if (consume_text(p, "noinline")) {
         continue;
       }
 
-      if (consume_str(&tok, tok, "deprecated") ||
-          consume_str(&tok, tok, "__deprecated__")) {
+      if (consume_text(p, "noreturn")) {
         continue;
       }
 
-      if (consume_str(&tok, tok, "__format__") ||
-          consume_str(&tok, tok, "format")) {
-        tok = skip(tok, TK_LPAREN);
-        tok++; // __printf__ or something
-        tok = skip(tok, TK_COMMA);
-        const_expr(&tok, tok);
-        tok = skip(tok, TK_COMMA);
-        const_expr(&tok, tok);
-        tok = skip(tok, TK_RPAREN);
+      if (consume_text(p, "deprecated") || consume_text(p, "__deprecated__")) {
         continue;
       }
 
-      if (consume_str(&tok, tok, "visibility")) {
-        tok = skip(tok, TK_LPAREN);
-        tok++;
-        tok = skip(tok, TK_RPAREN);
+      if (consume_text(p, "__format__") || consume_text(p, "format")) {
+        expect(p, TK_LPAREN);
+        advance(p); // __printf__ or something
+        expect(p, TK_COMMA);
+        const_expr(p);
+        expect(p, TK_COMMA);
+        const_expr(p);
+        expect(p, TK_RPAREN);
         continue;
       }
 
-      if (consume_str(&tok, tok, "__nonnull__")) {
-        tok = skip(tok, TK_LPAREN);
-        const_expr(&tok, tok);
-        while (consume(&tok, tok, TK_COMMA)) {
-          const_expr(&tok, tok);
+      if (consume_text(p, "visibility")) {
+        expect(p, TK_LPAREN);
+        advance(p);
+        expect(p, TK_RPAREN);
+        continue;
+      }
+
+      if (consume_text(p, "__nonnull__")) {
+        expect(p, TK_LPAREN);
+        const_expr(p);
+        while (consume(p, TK_COMMA)) {
+          const_expr(p);
         }
-        tok = skip(tok, TK_RPAREN);
+        expect(p, TK_RPAREN);
         continue;
       }
 
-      if (consume_str(&tok, tok, "__mode__")) {
-        tok = skip(tok, TK_LPAREN);
-        tok++;
-        tok = skip(tok, TK_RPAREN);
+      if (consume_text(p, "__mode__")) {
+        expect(p, TK_LPAREN);
+        advance(p);
+        expect(p, TK_RPAREN);
         continue;
       }
 
-      error_tok(tok, "unknown attribute");
+      error_tok(peek(p), "unknown attribute");
     }
 
-    tok = skip(tok, TK_RPAREN);
+    expect(p, TK_RPAREN);
   }
-  return tok;
 }
 
 // struct-union-decl = attribute? ident? ("{" struct-members)?
-static Type *struct_union_decl(Token **rest, Token *tok) {
+static Type *struct_union_decl(Parser *p) {
   Type *ty = struct_type();
-  if (tok->kind == TK___ATTRIBUTE__) {
-    tok = attribute_list(tok, ty);
+  if (check(p, TK___ATTRIBUTE__)) {
+    attribute_list(p, ty);
   }
 
   // Read a tag.
   Token *tag = NULL;
-  if (tok->kind == TK_IDENT) {
-    tag = tok;
-    tok++;
+  if (check(p, TK_IDENT)) {
+    tag = peek(p);
+    advance(p);
   }
 
-  if (tag && tok->kind != TK_LBRACE) {
-    *rest = tok;
-
-    Type *ty2 = find_tag(tag);
+  if (tag && !check(p, TK_LBRACE)) {
+    Type *ty2 = find_tag(p, tag);
     if (ty2)
       return ty2;
 
     ty->size = -1;
-    push_tag_scope(tag, ty);
+    push_tag_scope(p, tag, ty);
     return ty;
   }
 
-  tok = skip(tok, TK_LBRACE);
+  expect(p, TK_LBRACE);
 
   // Construct a struct object.
-  struct_members(&tok, tok, ty);
-  if (tok->kind == TK___ATTRIBUTE__) {
-    tok = attribute_list(tok, ty);
+  struct_members(p, ty);
+  if (check(p, TK___ATTRIBUTE__)) {
+    attribute_list(p, ty);
   }
-
-  *rest = tok;
 
   if (tag) {
     // If this is a redefinition, overwrite a previous type.
     // Otherwise, register the struct type.
-    Type *ty2 = hashmap_get2(&scope->tags, tag->loc, tag->len);
+    Type *ty2 = hashmap_get2(&p->scope->tags, tag->loc, tag->len);
     if (ty2) {
       *ty2 = *ty;
       return ty2;
     }
 
-    push_tag_scope(tag, ty);
+    push_tag_scope(p, tag, ty);
   }
 
   return ty;
 }
 
 // struct-decl = struct-union-decl
-static Type *struct_decl(Token **rest, Token *tok) {
-  Type *ty = struct_union_decl(rest, tok);
+static Type *struct_decl(Parser *p) {
+  Type *ty = struct_union_decl(p);
   ty->kind = TY_STRUCT;
 
   if (ty->size < 0)
@@ -2758,8 +2940,8 @@ static Type *struct_decl(Token **rest, Token *tok) {
 }
 
 // union-decl = struct-union-decl
-static Type *union_decl(Token **rest, Token *tok) {
-  Type *ty = struct_union_decl(rest, tok);
+static Type *union_decl(Parser *p) {
+  Type *ty = struct_union_decl(p);
   ty->kind = TY_UNION;
 
   if (ty->size < 0)
@@ -2845,79 +3027,87 @@ static Node *new_post_inc_dec(Node *node, Token *tok, bool is_inc) {
 //              | "->" ident
 //              | "++"
 //              | "--"
-static Node *postfix(Token **rest, Token *tok) {
-  if (tok->kind == TK_LPAREN && is_typename(tok + 1)) {
+static Node *postfix(Parser *p) {
+  if (check(p, TK_LPAREN) && is_typename(p, lookahead(p, 1))) {
     // Compound literal
-    Token *start = tok;
-    Type *ty = typename(&tok, tok + 1);
-    tok = skip(tok, TK_RPAREN);
+    Token *start = peek(p);
+    advance(p);
+    Type *ty = typename(p);
+    expect(p, TK_RPAREN);
 
-    if (scope->next == NULL) {
+    if (p->scope->next == NULL) {
       // global scope
-      Obj *var = new_anon_gvar(ty);
+      Obj *var = new_anon_gvar(p, ty);
       // global compound literal reference this anonymous var
       var->is_live = true;
-      gvar_initializer(rest, tok, var);
+      gvar_initializer(p, var);
       return new_var_node(var, start);
     }
 
-    Obj *var = new_lvar("", ty);
-    Node *lhs = lvar_initializer(rest, tok, var);
+    Token *tok = peek(p);
+    Obj *var = new_lvar(p, "", ty);
+    Node *lhs = lvar_initializer(p, var);
     Node *rhs = new_var_node(var, tok);
     // Keep using comma, it's not seq format
     return new_binary(ND_COMMA, lhs, rhs, start);
   }
 
-  Node *node = primary(&tok, tok);
+  Node *node = primary(p);
 
   for (;;) {
+    Token *tok = peek(p);
     if (tok->kind == TK_LPAREN) {
-      node = funcall(&tok, tok + 1, node);
+      advance(p);
+      node = funcall(p, node);
       continue;
     }
 
     if (tok->kind == TK_LBRACKET) {
       // x[y] is short for *(x+y)
       Token *start = tok;
-      Node *idx = expr(&tok, tok + 1);
-      tok = skip(tok, TK_RBRACKET);
+      advance(p);
+      Node *idx = expr(p);
+      expect(p, TK_RBRACKET);
       node = new_unary(ND_DEREF, new_add(node, idx, start, false), start);
       continue;
     }
 
     if (tok->kind == TK_DOT) {
-      node = struct_ref(node, tok + 1);
-      tok += 2;
+      advance(p);
+      Token *member = peek(p);
+      advance(p);
+      node = struct_ref(node, member);
       continue;
     }
 
     if (tok->kind == TK_ARROW) {
       // x->y is short for (*x).y
+      advance(p);
+      Token *member = peek(p);
+      advance(p);
       node = new_unary(ND_DEREF, node, tok);
-      node = struct_ref(node, tok + 1);
-      tok += 2;
+      node = struct_ref(node, member);
       continue;
     }
 
     if (tok->kind == TK_INC) {
       node = new_post_inc_dec(node, tok, true);
-      tok++;
+      advance(p);
       continue;
     }
 
     if (tok->kind == TK_DEC) {
       node = new_post_inc_dec(node, tok, false);
-      tok++;
+      advance(p);
       continue;
     }
 
-    *rest = tok;
     return node;
   }
 }
 
 // funcall = (assign ("," assign)*)? ")"
-static Node *funcall(Token **rest, Token *tok, Node *fn) {
+static Node *funcall(Parser *p, Node *fn) {
   add_type(fn, false);
 
   assert(fn->ty->kind != TY_FUNC);
@@ -2930,15 +3120,15 @@ static Node *funcall(Token **rest, Token *tok, Node *fn) {
   Node head = {};
   Node *cur = &head;
 
-  while (tok->kind != TK_RPAREN) {
+  while (!check(p, TK_RPAREN)) {
     if (cur != &head)
-      tok = skip(tok, TK_COMMA);
+      expect(p, TK_COMMA);
 
-    Node *arg = assign(&tok, tok);
+    Node *arg = assign(p);
     add_type(arg, false);
 
     if (!param_ty && !ty->is_variadic)
-      error_tok(tok, "too many arguments");
+      error_tok(peek(p), "too many arguments");
 
     if (param_ty) {
       if (param_ty->kind != TY_STRUCT && param_ty->kind != TY_UNION)
@@ -2957,11 +3147,12 @@ static Node *funcall(Token **rest, Token *tok, Node *fn) {
   }
 
   if (param_ty)
-    error_tok(tok, "too few arguments");
+    error_tok(peek(p), "too few arguments");
 
-  *rest = skip(tok, TK_RPAREN);
+  Token *rparen = peek(p);
+  expect(p, TK_RPAREN);
 
-  Node *node = new_unary(ND_FUNCALL, fn, tok);
+  Node *node = new_unary(ND_FUNCALL, fn, rparen);
   node->func_ty = ty;
   node->ty = ty->return_ty;
   node->args = head.next;
@@ -2975,35 +3166,37 @@ static Node *funcall(Token **rest, Token *tok, Node *fn) {
 //               | "default" ":" assign
 // e.g. _Generic(({char a[2];a;}), char [2]:"char [2]",char *: "char
 // *",default:"default" );
-static Node *generic_selection(Token **rest, Token *tok) {
-  Token *start = tok;
-  tok = skip(tok, TK_LPAREN);
+static Node *generic_selection(Parser *p) {
+  Token *start = peek(p);
+  expect(p, TK_LPAREN);
 
-  Node *ctrl = assign(&tok, tok);
+  Node *ctrl = assign(p);
   add_type(ctrl, false);
   assert(ctrl->ty->kind != TY_ARRAY || ctrl->ty->kind != TY_FUNC);
 
   Type *t1 = ctrl->ty;
   Node *ret = NULL;
 
-  while (!consume(rest, tok, TK_RPAREN)) {
-    tok = skip(tok, TK_COMMA);
+  while (!check(p, TK_RPAREN)) {
+    expect(p, TK_COMMA);
 
-    if (tok->kind == TK_DEFAULT) {
-      tok = skip(tok + 1, TK_COLON);
-      Node *node = assign(&tok, tok);
+    if (check(p, TK_DEFAULT)) {
+      advance(p);
+      expect(p, TK_COLON);
+      Node *node = assign(p);
       if (!ret)
         ret = node;
       continue;
     }
 
-    Type *t2 = typename(&tok, tok);
-    tok = skip(tok, TK_COLON);
-    Node *node = assign(&tok, tok);
+    Type *t2 = typename(p);
+    expect(p, TK_COLON);
+    Node *node = assign(p);
     if (is_compatible(t1, t2))
       ret = node;
   }
 
+  expect(p, TK_RPAREN);
   if (!ret)
     error_tok(start, "controlling expression type not compatible with"
                      " any generic association type");
@@ -3025,35 +3218,42 @@ static Node *generic_selection(Token **rest, Token *tok) {
 //         | ident
 //         | str
 //         | num
-static Node *primary(Token **rest, Token *tok) {
+static Node *primary(Parser *p) {
+  Token *tok = peek(p);
   Token *start = tok;
   // "(" "{" stmt+ "}" ")"
-  if (tok->kind == TK_LPAREN && tok[1].kind == TK_LBRACE) {
+  if (tok->kind == TK_LPAREN && lookahead(p, 1)->kind == TK_LBRACE) {
     // [GNU] statement expression
     Node *node = new_node(ND_STMT_EXPR, tok);
-    node->body = compound_stmt(&tok, tok + 2)->body;
-    *rest = skip(tok, TK_RPAREN);
+    advance(p);
+    advance(p);
+    node->body = compound_stmt(p)->body;
+    expect(p, TK_RPAREN);
     return node;
   }
   // "(" expr ")"
   if (tok->kind == TK_LPAREN) {
-    Node *node = expr(&tok, tok + 1);
-    *rest = skip(tok, TK_RPAREN);
+    advance(p);
+    Node *node = expr(p);
+    expect(p, TK_RPAREN);
     return node;
   }
   // "sizeof" "(" type-name ")"
-  if (tok->kind == TK_SIZEOF && tok[1].kind == TK_LPAREN &&
-      is_typename(tok + 2)) {
-    Type *ty = typename(&tok, tok + 2);
-    *rest = skip(tok, TK_RPAREN);
+  if (tok->kind == TK_SIZEOF && lookahead(p, 1)->kind == TK_LPAREN &&
+      is_typename(p, lookahead(p, 2))) {
+    advance(p);
+    advance(p);
+    Type *ty = typename(p);
+    Token *rparen = peek(p);
+    expect(p, TK_RPAREN);
 
     if (ty->kind == TY_VLA) {
       if (ty->vla_size)
-        return new_var_node(ty->vla_size, tok);
+        return new_var_node(ty->vla_size, rparen);
 
-      Node *seq = new_seq(tok);
-      compute_vla_size(seq, ty, tok);
-      Node *rhs = new_var_node(ty->vla_size, tok);
+      Node *seq = new_seq(rparen);
+      compute_vla_size(p, seq, ty, rparen);
+      Node *rhs = new_var_node(ty->vla_size, rparen);
       seq_add_node(seq, rhs);
       return seq;
     }
@@ -3061,7 +3261,8 @@ static Node *primary(Token **rest, Token *tok) {
   }
   // "sizeof" unary
   if (tok->kind == TK_SIZEOF) {
-    Node *node = unary(rest, tok + 1);
+    advance(p);
+    Node *node = unary(p);
     add_type(node, true);
     if (node->ty->kind == TY_VLA) {
       return new_var_node(node->ty->vla_size, tok);
@@ -3069,38 +3270,44 @@ static Node *primary(Token **rest, Token *tok) {
     return new_ulong(node->ty->size, tok);
   }
   // "_Alignof" "(" type-name ")"
-  if (tok->kind == TK__ALIGNOF && tok[1].kind == TK_LPAREN &&
-      is_typename(tok + 2)) {
+  if (tok->kind == TK__ALIGNOF && lookahead(p, 1)->kind == TK_LPAREN &&
+      is_typename(p, lookahead(p, 2))) {
+    advance(p);
+    advance(p);
+    Type *ty = typename(p);
+    Token *rparen = peek(p);
+    expect(p, TK_RPAREN);
 
-    Type *ty = typename(&tok, tok + 2);
-    *rest = skip(tok, TK_RPAREN);
-
-    return new_ulong(ty->align, tok);
+    return new_ulong(ty->align, rparen);
   }
   //  "_Alignof" unary
   if (tok->kind == TK__ALIGNOF) {
-    Node *node = unary(rest, tok + 1);
+    advance(p);
+    Node *node = unary(p);
     add_type(node, true);
     return new_ulong(node->ty->align, tok);
   }
   // "_Generic" generic-selection
   if (tok->kind == TK_GENERIC) {
-    return generic_selection(rest, tok + 1);
+    advance(p);
+    return generic_selection(p);
   }
 
-  if (equal(tok, "__builtin_types_compatible_p")) {
-    tok = skip(tok + 1, TK_LPAREN);
-    Type *t1 = typename(&tok, tok);
-    tok = skip(tok, TK_COMMA);
-    Type *t2 = typename(&tok, tok);
-    *rest = skip(tok, TK_RPAREN);
+  if (token_equal(tok, "__builtin_types_compatible_p")) {
+    advance(p);
+    expect(p, TK_LPAREN);
+    Type *t1 = typename(p);
+    expect(p, TK_COMMA);
+    Type *t2 = typename(p);
+    expect(p, TK_RPAREN);
     return new_num(is_compatible(t1, t2), start);
   }
 
-  if (equal(tok, "__builtin_reg_class")) {
-    tok = skip(tok + 1, TK_LPAREN);
-    Type *ty = typename(&tok, tok);
-    *rest = skip(tok, TK_RPAREN);
+  if (token_equal(tok, "__builtin_reg_class")) {
+    advance(p);
+    expect(p, TK_LPAREN);
+    Type *ty = typename(p);
+    expect(p, TK_RPAREN);
 
     if (is_integer(ty) || ty->kind == TY_PTR)
       return new_num(0, start);
@@ -3109,68 +3316,74 @@ static Node *primary(Token **rest, Token *tok) {
     return new_num(2, start);
   }
 
-  if (equal(tok, "__builtin_alloca")) {
+  if (token_equal(tok, "__builtin_alloca")) {
     Node *node = new_node(ND_ALLOCA, tok);
-    tok = skip(tok + 1, TK_LPAREN);
-    node->lhs = assign(&tok, tok);
-    *rest = skip(tok, TK_RPAREN);
+    advance(p);
+    expect(p, TK_LPAREN);
+    node->lhs = assign(p);
+    expect(p, TK_RPAREN);
     return node;
   }
 
-  if (equal(tok, "__builtin_va_start")) {
+  if (token_equal(tok, "__builtin_va_start")) {
     Node *node = new_node(ND_VA_START, tok);
-    tok = skip(tok + 1, TK_LPAREN);
-    node->lhs = assign(&tok, tok);
-    tok = skip(tok, TK_COMMA);
-    node->rhs = assign(&tok, tok); // unused in LLVM backend
-    *rest = skip(tok, TK_RPAREN);
+    advance(p);
+    expect(p, TK_LPAREN);
+    node->lhs = assign(p);
+    expect(p, TK_COMMA);
+    node->rhs = assign(p); // unused in LLVM backend
+    expect(p, TK_RPAREN);
     return node;
   }
 
-  if (equal(tok, "__builtin_va_end")) {
+  if (token_equal(tok, "__builtin_va_end")) {
     Node *node = new_node(ND_VA_END, tok);
-    tok = skip(tok + 1, TK_LPAREN);
-    node->lhs = assign(&tok, tok);
-    *rest = skip(tok, TK_RPAREN);
+    advance(p);
+    expect(p, TK_LPAREN);
+    node->lhs = assign(p);
+    expect(p, TK_RPAREN);
     return node;
   }
 
-  if (equal(tok, "__builtin_va_copy")) {
+  if (token_equal(tok, "__builtin_va_copy")) {
     Node *node = new_node(ND_VA_COPY, tok);
-    tok = skip(tok + 1, TK_LPAREN);
-    node->lhs = assign(&tok, tok);
-    tok = skip(tok, TK_COMMA);
-    node->rhs = assign(&tok, tok);
-    *rest = skip(tok, TK_RPAREN);
+    advance(p);
+    expect(p, TK_LPAREN);
+    node->lhs = assign(p);
+    expect(p, TK_COMMA);
+    node->rhs = assign(p);
+    expect(p, TK_RPAREN);
     return node;
   }
 
-  if (equal(tok, "__builtin_compare_and_swap")) {
+  if (token_equal(tok, "__builtin_compare_and_swap")) {
     Node *node = new_node(ND_CAS, tok);
-    tok = skip(tok + 1, TK_LPAREN);
-    node->cas_addr = assign(&tok, tok);
-    tok = skip(tok, TK_COMMA);
-    node->cas_old = assign(&tok, tok);
-    tok = skip(tok, TK_COMMA);
-    node->cas_new = assign(&tok, tok);
-    *rest = skip(tok, TK_RPAREN);
+    advance(p);
+    expect(p, TK_LPAREN);
+    node->cas_addr = assign(p);
+    expect(p, TK_COMMA);
+    node->cas_old = assign(p);
+    expect(p, TK_COMMA);
+    node->cas_new = assign(p);
+    expect(p, TK_RPAREN);
     return node;
   }
 
-  if (equal(tok, "__builtin_atomic_exchange")) {
+  if (token_equal(tok, "__builtin_atomic_exchange")) {
     Node *node = new_node(ND_EXCH, tok);
-    tok = skip(tok + 1, TK_LPAREN);
-    node->lhs = assign(&tok, tok);
-    tok = skip(tok, TK_COMMA);
-    node->rhs = assign(&tok, tok);
-    *rest = skip(tok, TK_RPAREN);
+    advance(p);
+    expect(p, TK_LPAREN);
+    node->lhs = assign(p);
+    expect(p, TK_COMMA);
+    node->rhs = assign(p);
+    expect(p, TK_RPAREN);
     return node;
   }
 
   if (tok->kind == TK_IDENT) {
     // Variable or enum constant
-    VarScope *sc = find_var(tok);
-    *rest = tok + 1;
+    VarScope *sc = find_var(p, tok);
+    advance(p);
 
     if (sc) {
       if (sc->var) {
@@ -3182,17 +3395,17 @@ static Node *primary(Token **rest, Token *tok) {
         return new_num(sc->enum_val, tok);
     }
 
-    if (tok[1].kind == TK_LPAREN)
+    if (check(p, TK_LPAREN))
       error_tok(tok, "implicit declaration of a function");
     error_tok(tok, "undefined variable");
   }
 
   if (tok->kind == TK_STR) {
-    Obj *var = new_string_literal(tok->literal->str, tok->literal->ty, tok);
+    Obj *var = new_string_literal(p, tok->literal->str, tok->literal->ty, tok);
     // referenced string literal is a anonymous variable and  must be created in
     // global scope
     var->is_live = true;
-    *rest = tok + 1;
+    advance(p);
     return new_var_node(var, tok);
   }
 
@@ -3204,38 +3417,37 @@ static Node *primary(Token **rest, Token *tok) {
     } else {
       node->val = tok->literal->val;
     }
-    *rest = tok + 1;
+    advance(p);
     return node;
   }
 
   error_tok(tok, "expected a primary expression");
 }
 
-static Token *parse_typedef(Token *tok, Type *basety) {
+static void parse_typedef(Parser *p, Type *basety) {
   bool first = true;
 
-  while (!consume(&tok, tok, TK_SEMICOLON)) {
+  while (!consume(p, TK_SEMICOLON)) {
     if (!first)
-      tok = skip(tok, TK_COMMA);
+      expect(p, TK_COMMA);
     first = false;
 
-    Type *ty = declarator(&tok, tok, basety);
+    Type *ty = declarator(p, basety);
     if (!ty->name)
       error_tok(ty->name_pos, "typedef name omitted");
-    if (tok->kind == TK___ATTRIBUTE__) {
-      tok = attribute_list(tok, ty);
+    if (check(p, TK___ATTRIBUTE__)) {
+      attribute_list(p, ty);
     }
-    push_scope(get_ident(ty->name))->type_def = ty;
+    push_scope(p, get_ident(ty->name))->type_def = ty;
   }
-  return tok;
 }
 
-static void create_param_lvars(Type *param) {
+static void create_param_lvars(Parser *p, Type *param) {
   if (param) {
-    create_param_lvars(param->next);
+    create_param_lvars(p, param->next);
     if (!param->name)
       error_tok(param->name_pos, "parameter name omitted");
-    new_lvar(get_ident(param->name), param);
+    new_lvar(p, get_ident(param->name), param);
   }
 }
 
@@ -3262,13 +3474,13 @@ static void resolve_goto_labels(void) {
 
 // Handle a single variable declarator. Called once per declarator in a
 // comma-separated top-level declaration list.
-static Token *parse_gvar_decl(Token *tok, Type *basety, VarAttr *attr,
-                              Type *ty) {
+static void parse_gvar_decl(Parser *p, Type *basety, VarAttr *attr, Type *ty) {
+  Token *tok = peek(p);
   if (attr->is_inline)
     error_tok(tok, "'inline' can only appear on functions");
   char *name_str = get_ident(ty->name);
   Obj *var = NULL;
-  VarScope *sc = find_var(ty->name);
+  VarScope *sc = find_var(p, ty->name);
   if (sc) {
     var = sc->var;
     if (!var || var->is_function)
@@ -3284,7 +3496,7 @@ static Token *parse_gvar_decl(Token *tok, Type *basety, VarAttr *attr,
       error_tok(tok, "redefinition of %s", var->name);
     var->is_definition = var->is_definition || !attr->is_extern;
   } else {
-    var = new_gvar(name_str, ty);
+    var = new_gvar(p, name_str, ty);
     var->is_definition = !attr->is_extern;
     var->is_static = attr->is_static;
     var->is_tls = attr->is_tls;
@@ -3292,12 +3504,13 @@ static Token *parse_gvar_decl(Token *tok, Type *basety, VarAttr *attr,
       var->align = attr->align;
   }
 
-  tok = after_declaration(tok, var);
+  after_declaration(p, var);
 
-  if (tok->kind == TK_ASSIGN) {
+  if (check(p, TK_ASSIGN)) {
     if (attr->is_extern)
-      error_tok(tok, "%s initialized and declared 'extern'", name_str);
-    gvar_initializer(&tok, tok + 1, var);
+      error_tok(peek(p), "%s initialized and declared 'extern'", name_str);
+    advance(p);
+    gvar_initializer(p, var);
   }
 
   if (var->is_definition && !var->is_tls && !var->init)
@@ -3306,30 +3519,28 @@ static Token *parse_gvar_decl(Token *tok, Type *basety, VarAttr *attr,
     var->is_tentative = false;
 
   var->is_live = true;
-  return tok;
 }
 
 // asm-label = "asm" "(" <string> ")"
-static Token *parse_asm_label(Token *tok, Obj *fn) {
-  tok = skip(tok, TK_LPAREN);
-  if (tok->kind != TK_STR) {
+static void parse_asm_label(Parser *p, Obj *fn) {
+  expect(p, TK_LPAREN);
+  Token *tok = peek(p);
+  if (!check(p, TK_STR)) {
     error_tok(tok, "expect string as the asm-label");
   }
   fn->asm_label = tok->literal->str;
-  tok++;
-  tok = skip(tok, TK_RPAREN);
-  return tok;
+  advance(p);
+  expect(p, TK_RPAREN);
 }
 
 // Handle a single function declarator. If the declarator is followed by
-// '{' (a definition), parses the function body and returns via *rest.
-// Otherwise returns tok as-is (pointing at ',' or ';').
+// '{' (a definition), parses the function body.
 // Returns false if a function definition was parsed.
-static bool parse_func_decl(Token **rest, Token *tok, Type *basety,
-                            VarAttr *attr, Type *ty) {
+static bool parse_func_decl(Parser *p, Type *basety, VarAttr *attr, Type *ty) {
+  Token *tok = peek(p);
   char *name_str = get_ident(ty->name);
   Obj *fn = NULL;
-  VarScope *sym = find_var(ty->name);
+  VarScope *sym = find_var(p, ty->name);
   if (sym) {
     fn = sym->var;
     if (!fn || !fn->is_function)
@@ -3346,16 +3557,15 @@ static bool parse_func_decl(Token **rest, Token *tok, Type *basety,
       fn->ty = ty;
     }
   } else {
-    fn = new_gvar(name_str, ty);
+    fn = new_gvar(p, name_str, ty);
     fn->is_function = true;
     fn->is_definition = tok->kind == TK_LBRACE;
     fn->is_static = attr->is_static || (attr->is_inline && !attr->is_extern);
     fn->is_inline = attr->is_inline;
   }
-  tok = after_declaration(tok, fn);
+  after_declaration(p, fn);
 
-  if (tok->kind != TK_LBRACE) {
-    *rest = tok;
+  if (!check(p, TK_LBRACE)) {
     return true;
   }
 
@@ -3365,23 +3575,23 @@ static bool parse_func_decl(Token **rest, Token *tok, Type *basety,
   fn->is_live = true;
   current_fn = fn;
   locals = NULL;
-  enter_scope();
-  create_param_lvars(fty->params);
+  enter_scope(p);
+  create_param_lvars(p, fty->params);
   if (is_large_agg_type(fty->return_ty))
-    new_lvar("", pointer_to(fty->return_ty));
+    new_lvar(p, "", pointer_to(fty->return_ty));
 
   fn->params = locals;
-  tok = skip(tok, TK_LBRACE);
+  expect(p, TK_LBRACE);
 
+  Token *body_tok = peek(p);
   Obj *func_name_str = new_string_literal(
-      fn->name, array_of(ty_char, strlen(fn->name) + 1), tok);
-  push_scope("__func__")->var = func_name_str;
-  push_scope("__FUNCTION__")->var = func_name_str;
-  fn->body = compound_stmt(&tok, tok);
+      p, fn->name, array_of(ty_char, strlen(fn->name) + 1), body_tok);
+  push_scope(p, "__func__")->var = func_name_str;
+  push_scope(p, "__FUNCTION__")->var = func_name_str;
+  fn->body = compound_stmt(p);
   fn->locals = locals;
-  leave_scope();
+  leave_scope(p);
   resolve_goto_labels();
-  *rest = tok;
   return false;
 }
 
@@ -3391,21 +3601,31 @@ static void declare_builtin_symbols(void) {
 }
 
 void parse(TranslationUnit *tu) {
-  Token *tok = tu->tokens.data;
-  globals = NULL;
+  Scope global_scope = {};
+  Parser parser = {
+      .tu = tu,
+      .tok = tu->tokens.data,
+      .scope = &global_scope,
+      .unique_id = 0,
+  };
+  Parser *p = &parser;
+  tu->globals = NULL;
+  locals = NULL;
+  current_fn = NULL;
+  gotos = labels = NULL;
+  brk_label = cont_label = NULL;
+  current_switch = NULL;
   declare_builtin_symbols();
 
-  while (tok->kind != TK_EOF) {
+  while (!check(p, TK_EOF)) {
     VarAttr attr = {};
-    Type *basety = declspec(&tok, tok, &attr);
+    Type *basety = declspec(p, &attr);
 
     if (attr.is_typedef) {
-      tok = parse_typedef(tok, basety);
+      parse_typedef(p, basety);
       continue;
     }
 
-    declaration(&tok, tok, basety, &attr, true);
+    declaration(p, basety, &attr, true);
   }
-
-  tu->globals = globals;
 }

@@ -204,10 +204,6 @@ void warn_tok(Token *tok, char *fmt, ...) {
   va_end(ap);
 }
 
-bool equal(Token *tok, char *op) {
-  return strlen(op) == tok->len && memcmp(tok->loc, op, tok->len) == 0;
-}
-
 static bool is_ident1_ascii(unsigned char c) {
   return ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') || c == '_' ||
          c == '$';
@@ -643,14 +639,6 @@ void error(char *fmt, ...) {
   exit(1);
 }
 
-static char *token_to_str(TokenKind t) {
-  for (int i = 0; i < sizeof(token_map) / sizeof(token_map[0]); i++) {
-    if (t == token_map[i].kind)
-      return token_map[i].spelling;
-  }
-  return NULL;
-}
-
 static TokenKind str_to_kw(char *s, size_t len) {
   for (int i = 0; i < sizeof(token_map) / sizeof(token_map[0]); i++) {
     if (strlen(token_map[i].spelling) == len &&
@@ -659,32 +647,6 @@ static TokenKind str_to_kw(char *s, size_t len) {
     }
   }
   return TK_EOF;
-}
-
-// Ensure that the current token has kind `tk`.
-Token *skip(Token *tok, TokenKind tk) {
-  if (tok->kind != tk) {
-    error_tok(tok, "expected '%s'", token_to_str(tk));
-  }
-  return tok + 1;
-}
-
-bool consume(Token **rest, Token *tok, TokenKind tk) {
-  if (tok->kind == tk) {
-    *rest = tok + 1;
-    return true;
-  }
-  *rest = tok;
-  return false;
-}
-
-bool consume_str(Token **rest, Token *tok, char *str) {
-  if (equal(tok, str)) {
-    *rest = tok + 1;
-    return true;
-  }
-  *rest = tok;
-  return false;
 }
 
 static void convert_ident_to_keyword(Token *tok) {

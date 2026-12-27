@@ -69,11 +69,6 @@ struct Token {
   Literal *literal;
 };
 
-bool equal(Token *tok, char *op);
-bool consume(Token **rest, Token *tok, TokenKind tk);
-bool consume_str(Token **rest, Token *tok, char *str);
-Token *skip(Token *tok, TokenKind tk);
-
 noreturn void error(char *fmt, ...);
 noreturn void error_tok(Token *tok, char *fmt, ...);
 noreturn void error_at(char *loc, char *fmt, ...);
@@ -428,7 +423,6 @@ typedef struct {
 } TranslationUnit;
 
 Node *new_cast(Node *expr, Type *ty);
-int64_t const_expr(Token **rest, Token *tok);
 void parse(TranslationUnit *tu);
 int64_t eval(Node *node);
 int64_t eval2(Node *node, Node **label_node);
