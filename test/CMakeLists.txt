@@ -106,3 +106,13 @@ set_tests_properties(stage1/astrepr PROPERTIES
         "\"name\":\"ND__SEQ\",\"children\":..*\"name\":\"ND_MEMZERO"
 )
 add_dependencies(test_stage1 astrepr)
+
+add_test(
+    NAME stage1/astrepr-block-extern-leak
+    COMMAND "$<TARGET_FILE:astrepr>"
+        "${CMAKE_CURRENT_SOURCE_DIR}/block-extern-leak.c"
+)
+set_tests_properties(stage1/astrepr-block-extern-leak PROPERTIES
+    LABELS stage1
+    PASS_REGULAR_EXPRESSION "undefined variable"
+)

@@ -202,34 +202,23 @@ static void enter_scope(Parser *p) {
 
 static void leave_scope(Parser *p) { p->scope = p->scope->next; }
 
-// Find a variable by name.
-static VarScope *find_var(Parser *p, Token *tok) {
+// Find a variable in the scope chain.
+static VarScope *lookup_var(Parser *p, Token *tok) {
   for (Scope *sc = p->scope; sc; sc = sc->next) {
     VarScope *sc2 = hashmap_get2(&sc->vars, tok->loc, tok->len);
     if (sc2)
       return sc2;
   }
-
-  // seek extern declarations in sub scope, e.g.
-  //
-  // int main() {
-  //  extern int V;
-  // }
-  // int V;
-  //
-  // `extern int V` in main has been added to the globals but we can't
-  // find it in scope
-  // TODO: maybe the better way is make globals be the first scope and the
-  // locals be current scope.
-  for (Obj *o = p->tu->globals; o; o = o->next) {
-    if (token_equal(tok, o->name)) {
-      VarScope *fake_sc = calloc(1, sizeof(VarScope));
-      fake_sc->var = o;
-      return fake_sc;
-    }
-  }
-
   return NULL;
+}
+
+// Find a linkage symbol by name.
+static Obj *lookup_symbol(Parser *p, Token *tok) {
+  return hashmap_get2(&p->tu->symbols, tok->loc, tok->len);
+}
+
+static void put_symbol(Parser *p, Obj *var) {
+  hashmap_put(&p->tu->symbols, var->name, var);
 }
 
 static Type *find_tag(Parser *p, Token *tok) {
@@ -318,6 +307,21 @@ static VarScope *push_scope(Parser *p, char *name) {
   return sc;
 }
 
+static VarScope *lookup_current_scope(Parser *p, char *name) {
+  return hashmap_get(&p->scope->vars, name);
+}
+
+// Bind a name in the current scope without overwriting conflicts.
+static void bind_var(Parser *p, Token *tok, char *name, Obj *var) {
+  VarScope *sc = lookup_current_scope(p, name);
+  if (sc) {
+    if (sc->var != var)
+      error_tok(tok, "redeclared as a different kind of symbol");
+    return;
+  }
+  push_scope(p, name)->var = var;
+}
+
 static Initializer *new_initializer(Type *ty, bool is_flexible) {
   Initializer *init = calloc(1, sizeof(Initializer));
   init->ty = ty;
@@ -389,27 +393,28 @@ static Initializer *new_string_literal_initializer(Type *ty, char *lit,
   return init;
 }
 
-static Obj *new_var(Parser *p, char *name, Type *ty, ObjKind kind) {
+static Obj *new_var(char *name, Type *ty, ObjKind kind) {
   Obj *var = calloc(1, sizeof(Obj));
   var->name = name;
   var->ty = ty;
   var->align = ty->align;
   var->kind = kind;
-  push_scope(p, name)->var = var;
   return var;
 }
 
 static Obj *new_lvar(Parser *p, char *name, Type *ty) {
-  Obj *var = new_var(p, name, ty, OBJ_LOCAL);
+  Obj *var = new_var(name, ty, OBJ_LOCAL);
   // Temporaries parsed outside functions are not owned by any function.
   if (p->fn)
     obj_array_push(&p->fn->obj->fn->locals, var);
+  if (name && *name)
+    push_scope(p, name)->var = var;
   return var;
 }
 
 // create a static gloabl definition variable
 static Obj *new_gvar(Parser *p, char *name, Type *ty) {
-  Obj *var = new_var(p, name, ty, OBJ_GLOBAL);
+  Obj *var = new_var(name, ty, OBJ_GLOBAL);
   var->next = p->tu->globals;
   var->is_static = true;
   var->is_definition = true;
@@ -440,7 +445,7 @@ static char *get_ident(Token *tok) {
 
 static Type *find_typedef(Parser *p, Token *tok) {
   if (tok->kind == TK_IDENT) {
-    VarScope *sc = find_var(p, tok);
+    VarScope *sc = lookup_var(p, tok);
     if (sc)
       return sc->type_def;
   }
@@ -1003,9 +1008,10 @@ static Node *declaration(Parser *p, Type *basety, VarAttr *attr,
       // static local variable
       // it will modify the name to anonymous name, that's differet from
       // parse_gvar_decl so we should not put this logic into parse_gvar_decl
+      char *name = get_ident(ty->name);
       Obj *var = new_anon_gvar(p, ty);
       after_declaration(p, var);
-      push_scope(p, get_ident(ty->name))->var = var;
+      bind_var(p, ty->name, name, var);
       if (consume(p, TK_ASSIGN))
         gvar_initializer(p, var);
       continue;
@@ -3352,7 +3358,7 @@ static Node *primary(Parser *p) {
 
   if (tok->kind == TK_IDENT) {
     // Variable or enum constant
-    VarScope *sc = find_var(p, tok);
+    VarScope *sc = lookup_var(p, tok);
     advance(p);
 
     if (sc) {
@@ -3448,11 +3454,9 @@ static void parse_gvar_decl(Parser *p, Type *basety, VarAttr *attr, Type *ty) {
   if (attr->is_inline)
     error_tok(tok, "'inline' can only appear on functions");
   char *name_str = get_ident(ty->name);
-  Obj *var = NULL;
-  VarScope *sc = find_var(p, ty->name);
-  if (sc) {
-    var = sc->var;
-    if (!var || var->kind != OBJ_GLOBAL)
+  Obj *var = lookup_symbol(p, ty->name);
+  if (var) {
+    if (var->kind != OBJ_GLOBAL)
       error_tok(tok, "redeclared as a different kind of symbol");
     if (var->is_static != attr->is_static)
       error_tok(tok, "static declaration conflicts with a same name non-static "
@@ -3471,8 +3475,10 @@ static void parse_gvar_decl(Parser *p, Type *basety, VarAttr *attr, Type *ty) {
     var->is_tls = attr->is_tls;
     if (attr->align)
       var->align = attr->align;
+    put_symbol(p, var);
   }
 
+  bind_var(p, ty->name, name_str, var);
   after_declaration(p, var);
 
   if (check(p, TK_ASSIGN)) {
@@ -3508,11 +3514,9 @@ static void parse_asm_label(Parser *p, Obj *fn) {
 static bool parse_func_decl(Parser *p, Type *basety, VarAttr *attr, Type *ty) {
   Token *tok = peek(p);
   char *name_str = get_ident(ty->name);
-  Obj *fn = NULL;
-  VarScope *sym = find_var(p, ty->name);
-  if (sym) {
-    fn = sym->var;
-    if (!fn || fn->kind != OBJ_FUNCTION)
+  Obj *fn = lookup_symbol(p, ty->name);
+  if (fn) {
+    if (fn->kind != OBJ_FUNCTION)
       error_tok(tok, "redeclared %s as a different kind of symbol", name_str);
     if (fn->is_definition && tok->kind == TK_LBRACE)
       error_tok(tok, "redefinition of %s", name_str);
@@ -3532,7 +3536,9 @@ static bool parse_func_decl(Parser *p, Type *basety, VarAttr *attr, Type *ty) {
     fn->is_definition = tok->kind == TK_LBRACE;
     fn->is_static = attr->is_static || (attr->is_inline && !attr->is_extern);
     fn->is_inline = attr->is_inline;
+    put_symbol(p, fn);
   }
+  bind_var(p, ty->name, name_str, fn);
   after_declaration(p, fn);
 
   if (!check(p, TK_LBRACE)) {
@@ -3577,6 +3583,7 @@ static void declare_builtin_symbols(void) {
 }
 
 void parse(TranslationUnit *tu) {
+  hashmap_clear(&tu->symbols);
   Scope global_scope = {};
   Parser parser = {
       .tu = tu,

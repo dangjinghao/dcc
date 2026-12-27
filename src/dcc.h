@@ -17,6 +17,7 @@ typedef struct Obj Obj;
 typedef struct Member Member;
 typedef struct Initializer Initializer;
 typedef struct Function Function;
+typedef struct TranslationUnit TranslationUnit;
 
 // Round up `n` to the nearest multiple of `align`. For instance,
 // align_to(5, 8) returns 8 and align_to(11, 8) returns 16.
@@ -426,11 +427,6 @@ struct Initializer {
   Member *mem;
 };
 
-typedef struct {
-  TokenArray tokens;
-  Obj *globals;
-} TranslationUnit;
-
 Node *new_cast(Node *expr, Type *ty);
 void parse(TranslationUnit *tu);
 int64_t eval(Node *node);
@@ -471,6 +467,12 @@ typedef struct {
   int capacity;
   int used;
 } HashMap;
+
+struct TranslationUnit {
+  TokenArray tokens;
+  Obj *globals;
+  HashMap symbols;
+};
 
 void *hashmap_get(HashMap *map, char *key);
 void *hashmap_get2(HashMap *map, char *key, int keylen);
