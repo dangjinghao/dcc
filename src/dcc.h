@@ -365,6 +365,12 @@ typedef enum {
   OBJ_FUNCTION,
 } ObjKind;
 
+typedef enum {
+  LINK_NONE = 0,
+  LINK_INTERNAL,
+  LINK_EXTERNAL,
+} Linkage;
+
 struct Function {
   Node *body;
   ObjArray locals;
@@ -382,13 +388,15 @@ struct Obj {
   intptr_t codegen_data;
 
   ObjKind kind;
+  Linkage linkage;
   uint32_t is_definition : 1;
-  uint32_t is_static : 1;
   uint32_t is_live : 1;
   // common linkage attribute
   uint32_t is_tentative : 1;
   uint32_t is_tls : 1; // thread local
   uint32_t is_inline : 1;
+  // Preserve legacy internal codegen for bare inline functions.
+  uint32_t is_inline_internal : 1;
 
   uint32_t __unused__ : 24;
 

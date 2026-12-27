@@ -669,7 +669,9 @@ static void llvm_set_value_attr(Obj *o, LLVMValueRef v) {
     }
   }
 
-  if (o->is_static) {
+  if (o->linkage == LINK_INTERNAL ||
+      (o->kind == OBJ_GLOBAL && o->linkage == LINK_NONE) ||
+      (o->kind == OBJ_FUNCTION && o->is_inline_internal)) {
     LLVMSetLinkage(v, LLVMInternalLinkage);
   }
   if (!o->is_definition) {

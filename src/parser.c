@@ -322,6 +322,38 @@ static void bind_var(Parser *p, Token *tok, char *name, Obj *var) {
   push_scope(p, name)->var = var;
 }
 
+// Resolve C linkage for a file-scope variable or function declaration,
+// including block-scope extern declarations that refer to file-scope linkage.
+static Linkage linkage_for_decl(Parser *p, Token *name, VarAttr *attr,
+                                Obj *prev, bool is_function) {
+  if (attr->is_static && attr->is_extern)
+    error_tok(name, "static and extern may not be used together");
+
+  Linkage linkage;
+  if (attr->is_static) {
+    linkage = LINK_INTERNAL;
+  } else if (is_function || attr->is_extern) {
+    // Inherit only from a currently visible linkage declaration.
+    VarScope *sc = lookup_var(p, name);
+    if (sc && sc->var && sc->var->linkage != LINK_NONE)
+      linkage = sc->var->linkage;
+    else
+      linkage = LINK_EXTERNAL;
+  } else {
+    linkage = LINK_EXTERNAL;
+  }
+
+  if (prev && prev->linkage != LINK_NONE && prev->linkage != linkage) {
+    if (is_function && attr->is_static)
+      error_tok(name, "static declaration of non-static function");
+    if (is_function)
+      error_tok(name, "conflicting linkage for function");
+    error_tok(name, "static declaration conflicts with a same name non-static "
+                    "declaration");
+  }
+  return linkage;
+}
+
 static Initializer *new_initializer(Type *ty, bool is_flexible) {
   Initializer *init = calloc(1, sizeof(Initializer));
   init->ty = ty;
@@ -416,7 +448,8 @@ static Obj *new_lvar(Parser *p, char *name, Type *ty) {
 static Obj *new_gvar(Parser *p, char *name, Type *ty) {
   Obj *var = new_var(name, ty, OBJ_GLOBAL);
   var->next = p->tu->globals;
-  var->is_static = true;
+  // Anonymous and block-scope objects have no C linkage.
+  var->linkage = LINK_NONE;
   var->is_definition = true;
   var->init = NULL;
   p->tu->globals = var;
@@ -981,6 +1014,9 @@ static Node *declaration(Parser *p, Type *basety, VarAttr *attr,
       error_tok(ty->name_pos, "name omitted");
 
     if (ty->kind == TY_FUNC) {
+      if (!is_global && attr && attr->is_static)
+        error_tok(ty->name,
+                  "static function declaration is not allowed in block scope");
       if (!parse_func_decl(p, basety, attr, ty)) {
         // Function definition — body already consumed, no trailing ';'.
         if (!is_global)
@@ -3455,12 +3491,10 @@ static void parse_gvar_decl(Parser *p, Type *basety, VarAttr *attr, Type *ty) {
     error_tok(tok, "'inline' can only appear on functions");
   char *name_str = get_ident(ty->name);
   Obj *var = lookup_symbol(p, ty->name);
+  if (var && var->kind != OBJ_GLOBAL)
+    error_tok(tok, "redeclared as a different kind of symbol");
+  Linkage linkage = linkage_for_decl(p, ty->name, attr, var, false);
   if (var) {
-    if (var->kind != OBJ_GLOBAL)
-      error_tok(tok, "redeclared as a different kind of symbol");
-    if (var->is_static != attr->is_static)
-      error_tok(tok, "static declaration conflicts with a same name non-static "
-                     "declaration");
     if (var->is_tls != attr->is_tls)
       error_tok(tok, "thread-local declaration conflicts with a same name "
                      "non-thread-local "
@@ -3471,7 +3505,7 @@ static void parse_gvar_decl(Parser *p, Type *basety, VarAttr *attr, Type *ty) {
   } else {
     var = new_gvar(p, name_str, ty);
     var->is_definition = !attr->is_extern;
-    var->is_static = attr->is_static;
+    var->linkage = linkage;
     var->is_tls = attr->is_tls;
     if (attr->align)
       var->align = attr->align;
@@ -3520,8 +3554,9 @@ static bool parse_func_decl(Parser *p, Type *basety, VarAttr *attr, Type *ty) {
       error_tok(tok, "redeclared %s as a different kind of symbol", name_str);
     if (fn->is_definition && tok->kind == TK_LBRACE)
       error_tok(tok, "redefinition of %s", name_str);
-    if (!fn->is_static && attr->is_static)
-      error_tok(tok, "static declaration of non-static function");
+  }
+  Linkage linkage = linkage_for_decl(p, ty->name, attr, fn, true);
+  if (fn) {
     fn->is_definition = fn->is_definition || tok->kind == TK_LBRACE;
     fn->is_inline = fn->is_inline || attr->is_inline;
     if (tok->kind == TK_LBRACE) {
@@ -3534,8 +3569,10 @@ static bool parse_func_decl(Parser *p, Type *basety, VarAttr *attr, Type *ty) {
     fn->kind = OBJ_FUNCTION;
     fn->fn = NULL;
     fn->is_definition = tok->kind == TK_LBRACE;
-    fn->is_static = attr->is_static || (attr->is_inline && !attr->is_extern);
+    fn->linkage = linkage;
     fn->is_inline = attr->is_inline;
+    fn->is_inline_internal =
+        attr->is_inline && !attr->is_extern && !attr->is_static;
     put_symbol(p, fn);
   }
   bind_var(p, ty->name, name_str, fn);
