@@ -2,8 +2,10 @@
 #include <stdint.h>
 
 int utf8_encode(char *buf, uint32_t code_point) {
+  if (code_point > 0x10FFFF || (code_point >= 0xD800 && code_point <= 0xDFFF))
+    error("invalid Unicode code point");
+
   if (code_point <= 0x7F) {
-    // ascii comaptible
     buf[0] = code_point;
     return 1;
   }
@@ -28,44 +30,60 @@ int utf8_encode(char *buf, uint32_t code_point) {
   return 4;
 }
 
-// chibicc:
-// Read a UTF-8-encoded Unicode code point from a source file.
-// We assume that source files are always in UTF-8.
-//
-// UTF-8 is a variable-width encoding in which one code point is
-// encoded in one to four bytes. One byte UTF-8 code points are
-// identical to ASCII. Non-ASCII characters are encoded using more
-// than one byte.
-uint32_t utf8_decode(char **new_pos, char *p) {
-  if ((unsigned char)*p < 128) {
+// Decode one UTF-8 code point from at most `avail` bytes without reporting
+// errors, so diagnostics can safely measure malformed lines.
+static bool utf8_try_decode(char **new_pos, char *p, size_t avail,
+                            uint32_t *out) {
+  unsigned char b = (unsigned char)*p;
+  if (b < 0x80) {
     *new_pos = p + 1;
-    return *p;
+    *out = b;
+    return true;
   }
 
-  char *start = p;
-  int len = 0;
-  uint32_t c = 0;
-
-  if ((unsigned char)*p >= 0b11110000) {
-    len = 4;
-    c = *p & 0b111;
-  } else if ((unsigned char)*p >= 0b11100000) {
-    len = 3;
-    c = *p & 0b1111;
-  } else if ((unsigned char)*p >= 0b11000000) {
+  int len;
+  uint32_t c;
+  uint32_t min;
+  if (b >= 0xC2 && b <= 0xDF) {
     len = 2;
-    c = *p & 0b11111;
+    c = b & 0x1F;
+    min = 0x80;
+  } else if (b >= 0xE0 && b <= 0xEF) {
+    len = 3;
+    c = b & 0x0F;
+    min = 0x800;
+  } else if (b >= 0xF0 && b <= 0xF4) {
+    len = 4;
+    c = b & 0x07;
+    min = 0x10000;
   } else {
-    error_at(start, "invalid UTF-8 sequence");
+    return false;
   }
 
   for (int i = 1; i < len; i++) {
-    if ((unsigned char)p[i] >> 6 != 0b10)
-      error_at(start, "invalid UTF-8 sequence");
-    c = (c << 6) | (p[i] & 0b111111);
+    if ((size_t)i >= avail)
+      return false;
+    unsigned char next = (unsigned char)p[i];
+    if (next == '\0' || (next & 0xC0) != 0x80)
+      return false;
+    c = (c << 6) | (next & 0x3F);
   }
 
+  if (c < min || c > 0x10FFFF || (c >= 0xD800 && c <= 0xDFFF))
+    return false;
   *new_pos = p + len;
+  *out = c;
+  return true;
+}
+
+// The lexer reports invalid sequences; diagnostics use utf8_try_decode to
+// measure malformed lines without recursion.
+uint32_t utf8_decode(char **new_pos, char *p) {
+  char *start = p;
+  uint32_t c;
+  if (!utf8_try_decode(&p, p, 4, &c))
+    error_at(start, "invalid UTF-8 sequence");
+  *new_pos = p;
   return c;
 }
 
@@ -180,12 +198,18 @@ static int char_width(uint32_t c) {
 
 // Returns the number of columns needed to display a given
 // string in a fixed-width font.
-int display_width(char *p, int len) {
+int utf8_display_width(char *p, int len) {
   char *start = p;
   int w = 0;
   while (p - start < len) {
-    uint32_t c = utf8_decode(&p, p);
+    char *next;
+    uint32_t c;
+    if (!utf8_try_decode(&next, p, len - (p - start), &c)) {
+      p++;
+      continue;
+    }
     w += char_width(c);
+    p = next;
   }
   return w;
 }

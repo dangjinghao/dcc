@@ -163,7 +163,7 @@ static void verror_at(LineInfo *info, char *loc, char *fmt, va_list ap) {
                        info->filename, info->line_no);
   fprintf(stderr, "%.*s\n", (int)(end - line), line);
 
-  int pos = display_width(line, loc - line) + indent;
+  int pos = utf8_display_width(line, loc - line) + indent;
 
   fprintf(stderr, "%*s^ ", pos, "");
   vfprintf(stderr, fmt, ap);
@@ -210,20 +210,39 @@ bool equal(Token *tok, char *op) {
   return strlen(op) == tok->len && memcmp(tok->loc, op, tok->len) == 0;
 }
 
+static bool is_ident1_ascii(unsigned char c) {
+  return ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') || c == '_' ||
+         c == '$';
+}
+
+static bool is_ident2_ascii(unsigned char c) {
+  return is_ident1_ascii(c) || ('0' <= c && c <= '9');
+}
+
 static int read_ident(char *start) {
   char *p = start;
-  uint32_t c = utf8_decode(&p, p);
-
-  if (!is_ident1(c)) {
-    return 0;
+  if ((unsigned char)*p < 0x80) {
+    if (!is_ident1_ascii((unsigned char)*p))
+      return 0;
+    p++;
+  } else {
+    uint32_t c = utf8_decode(&p, p);
+    if (!is_ident1(c))
+      return 0;
   }
 
   while (true) {
-    char *q = NULL;
-    c = utf8_decode(&q, p);
-    if (!is_ident2(c))
-      return p - start;
-    p = q;
+    if ((unsigned char)*p < 0x80) {
+      if (!is_ident2_ascii((unsigned char)*p))
+        return p - start;
+      p++;
+    } else {
+      char *q = NULL;
+      uint32_t c = utf8_decode(&q, p);
+      if (!is_ident2(c))
+        return p - start;
+      p = q;
+    }
   }
 }
 

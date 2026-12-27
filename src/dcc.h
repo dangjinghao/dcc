@@ -485,7 +485,7 @@ bool is_ident2(uint32_t c);
 bool is_ident1(uint32_t c);
 int utf8_encode(char *buf, uint32_t code_point);
 uint32_t utf8_decode(char **new_pos, char *p);
-int display_width(char *p, int len);
+int utf8_display_width(char *p, int len);
 
 //
 /// args.c

@@ -60,8 +60,17 @@ int main(int argc, char **argv) {
   check_location(&tok[11], "marker.c", 79, "blank line location");
   check(tok[12].kind == TK_IDENT && !tok[12].literal, "after comment");
   check_location(&tok[12], "marker.c", 83, "after comment location");
-  check(tok[13].kind == TK_EOF && !tok[13].literal, "EOF");
-  check_location(&tok[13], "marker.c", 84, "EOF location");
+  const char *idents[] = {"$foo_变量1", "变量_$2", "_x1$y"};
+  for (int i = 0; i < 3; i++) {
+    int len = (int)strlen(idents[i]);
+    check(tok[13 + i].kind == TK_IDENT && tok[13 + i].len == len &&
+              memcmp(tok[13 + i].loc, idents[i], len) == 0,
+          "mixed ASCII/non-ASCII identifier");
+    check_location(&tok[13 + i], "marker.c", 84, "mixed identifier location");
+  }
+  check(tok[16].kind == TK_NUM && tok[16].len == 3, "digit not identifier");
+  check(tok[17].kind == TK_EOF && !tok[17].literal, "EOF");
+  check_location(&tok[17], "marker.c", 85, "EOF location");
 
   // Tokens keep their source mapping after the same path is tokenized again.
   Token *tok2 = tokenize_file(argv[1]);
@@ -73,5 +82,16 @@ int main(int argc, char **argv) {
   check_location(&tok[10], "marker.c", 77, "old marker after retokenize");
   check_location(&tok2[10], "marker.c", 77, "new marker after retokenize");
   check_location(&tok2[12], "marker.c", 83, "new comment after retokenize");
+
+  // Combining mark (U+0301) adds no width.
+  check(utf8_display_width("e\xcc\x81", 3) == 1, "combining mark width");
+  // Wide character (U+4E00) occupies two columns.
+  check(utf8_display_width("\xe4\xb8\x80", 3) == 2, "wide character width");
+  // Four-byte UTF-8 round trip (U+1F600).
+  char utf8[5] = {};
+  int n = utf8_encode(utf8, 0x1F600);
+  char *end = NULL;
+  check(n == 4 && utf8_decode(&end, utf8) == 0x1F600 && end == utf8 + 4,
+        "4-byte UTF-8 round trip");
   return 0;
 }
