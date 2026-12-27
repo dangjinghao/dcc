@@ -1,0 +1,14 @@
+int f(int x) { return x + 1; }
+
+struct S {
+  int a;
+  long b;
+};
+
+int g(int n) {
+  int arr[2] = {1, 2};
+  struct S s = {3, 4};
+  int vla[n];
+  vla[0] = n;
+  return arr[1] + s.a + vla[0];
+}

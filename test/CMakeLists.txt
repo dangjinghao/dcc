@@ -83,3 +83,15 @@ add_test(
 )
 set_tests_properties(stage1/lexer PROPERTIES LABELS stage1)
 add_dependencies(test_stage1 lexer_test)
+
+add_test(
+    NAME stage1/astrepr
+    COMMAND "$<TARGET_FILE:astrepr>"
+        "${CMAKE_CURRENT_SOURCE_DIR}/astrepr.c"
+)
+set_tests_properties(stage1/astrepr PROPERTIES
+    LABELS stage1
+    PASS_REGULAR_EXPRESSION
+        "\"name\":\"ND__SEQ\",\"children\":..*\"name\":\"ND_MEMZERO"
+)
+add_dependencies(test_stage1 astrepr)

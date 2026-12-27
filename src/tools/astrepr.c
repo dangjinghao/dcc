@@ -38,6 +38,7 @@ static char *NodeKind_string[] = {
     array_string_item(ND_ALLOCA),    array_string_item(ND_VA_START),
     array_string_item(ND_VA_END),    array_string_item(ND_VA_COPY),
     array_string_item(ND_POST_DEC),  array_string_item(ND_POST_INC),
+    array_string_item(ND__SEQ),
 };
 
 static char *TypeKind_string[] = {
@@ -319,6 +320,12 @@ static void write_node(ReprCtx *ctx, Node *n) {
   if (n->args) {
     write_node_list(ctx, &cl, n->args);
   }
+  if (n->kind == ND__SEQ && n->_seq) {
+    for (int idx = 0; idx < n->_seq->len; idx++) {
+      childlist_add_start(&cl);
+      write_node(ctx, n->_seq->data[idx]);
+    }
+  }
   if (n->case_next) {
     write_node_list(ctx, &cl, n->case_next);
   }
@@ -411,24 +418,28 @@ static void write_type(ReprCtx *ctx, Type *ty) {
   ChildList cl;
   childlist_init(&cl, ctx->out);
 
-  if (ty->base) {
+  // The declaration fields are overlaid in a union; read only by kind.
+  if ((ty->kind == TY_PTR || ty->kind == TY_ARRAY || ty->kind == TY_VLA) &&
+      ty->base) {
     childlist_add_start(&cl);
     write_type(ctx, ty->base);
   }
-  if (ty->return_ty) {
-    childlist_add_start(&cl);
-    write_type(ctx, ty->return_ty);
+  if (ty->kind == TY_FUNC) {
+    if (ty->return_ty) {
+      childlist_add_start(&cl);
+      write_type(ctx, ty->return_ty);
+    }
+    if (ty->params) {
+      childlist_add_start(&cl);
+      fprintf(ctx->out, "{\"name\":\"params\"");
+      ChildList pl;
+      childlist_init(&pl, ctx->out);
+      write_type_list(ctx, &pl, ty->params);
+      childlist_close(&pl);
+      fprintf(ctx->out, "}");
+    }
   }
-  if (ty->params) {
-    childlist_add_start(&cl);
-    fprintf(ctx->out, "{\"name\":\"params\"");
-    ChildList pl;
-    childlist_init(&pl, ctx->out);
-    write_type_list(ctx, &pl, ty->params);
-    childlist_close(&pl);
-    fprintf(ctx->out, "}");
-  }
-  if (ty->members) {
+  if ((ty->kind == TY_STRUCT || ty->kind == TY_UNION) && ty->members) {
     childlist_add_start(&cl);
     fprintf(ctx->out, "{\"name\":\"members\"");
     ChildList ml;
@@ -437,13 +448,15 @@ static void write_type(ReprCtx *ctx, Type *ty) {
     childlist_close(&ml);
     fprintf(ctx->out, "}");
   }
-  if (ty->vla_len) {
-    childlist_add_start(&cl);
-    write_node(ctx, ty->vla_len);
-  }
-  if (ty->vla_size) {
-    childlist_add_start(&cl);
-    write_obj(ctx, ty->vla_size);
+  if (ty->kind == TY_VLA) {
+    if (ty->vla_len) {
+      childlist_add_start(&cl);
+      write_node(ctx, ty->vla_len);
+    }
+    if (ty->vla_size) {
+      childlist_add_start(&cl);
+      write_obj(ctx, ty->vla_size);
+    }
   }
 
   childlist_close(&cl);
