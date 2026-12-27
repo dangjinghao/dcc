@@ -539,8 +539,7 @@ static Type *declspec(Parser *p, VarAttr *attr) {
 
     if (tok->kind == TK__ATOMIC) {
       advance(p);
-      if (check(p, TK_LPAREN)) {
-        advance(p);
+      if (consume(p, TK_LPAREN)) {
         ty = typename(p);
         expect(p, TK_RPAREN);
       }
@@ -742,8 +741,7 @@ static Type *array_dimensions(Parser *p, Type *ty) {
   while (check(p, TK_STATIC) || check(p, TK_RESTRICT))
     advance(p);
 
-  if (check(p, TK_RBRACKET)) {
-    advance(p);
+  if (consume(p, TK_RBRACKET)) {
     ty = type_suffix(p, ty);
     return array_of(ty, -1);
   }
@@ -761,15 +759,11 @@ static Type *array_dimensions(Parser *p, Type *ty) {
 //             | "[" array-dimensions
 //             | ε
 static Type *type_suffix(Parser *p, Type *ty) {
-  if (check(p, TK_LPAREN)) {
-    advance(p);
+  if (consume(p, TK_LPAREN))
     return func_params(p, ty);
-  }
 
-  if (check(p, TK_LBRACKET)) {
-    advance(p);
+  if (consume(p, TK_LBRACKET))
     return array_dimensions(p, ty);
-  }
 
   return ty;
 }
@@ -807,10 +801,8 @@ static Type *declarator(Parser *p, Type *ty) {
   Token *name = NULL;
   Token *name_pos = peek(p);
 
-  if (check(p, TK_IDENT)) {
-    name = peek(p);
-    advance(p);
-  }
+  if (check(p, TK_IDENT))
+    name = advance(p);
 
   ty = type_suffix(p, ty);
   ty->name = name;
@@ -852,10 +844,8 @@ static bool is_end(Parser *p) {
 }
 
 static bool consume_end(Parser *p) {
-  if (check(p, TK_RBRACE)) {
-    advance(p);
+  if (consume(p, TK_RBRACE))
     return true;
-  }
 
   if (check(p, TK_COMMA) && lookahead(p, 1)->kind == TK_RBRACE) {
     advance(p);
@@ -875,10 +865,8 @@ static Type *enum_specifier(Parser *p) {
 
   // Read a struct tag.
   Token *tag = NULL;
-  if (check(p, TK_IDENT)) {
-    tag = peek(p);
-    advance(p);
-  }
+  if (check(p, TK_IDENT))
+    tag = advance(p);
 
   if (tag && !check(p, TK_LBRACE)) {
     Type *ty = find_tag(p, tag);
@@ -901,10 +889,8 @@ static Type *enum_specifier(Parser *p) {
     char *name = get_ident(peek(p));
     advance(p);
 
-    if (check(p, TK_ASSIGN)) {
-      advance(p);
+    if (consume(p, TK_ASSIGN))
       val = const_expr(p);
-    }
 
     VarScope *sc = push_scope(p, name);
     sc->enum_ty = ty;
@@ -1021,10 +1007,8 @@ static Node *declaration(Parser *p, Type *basety, VarAttr *attr,
       Obj *var = new_anon_gvar(p, ty);
       after_declaration(p, var);
       push_scope(p, get_ident(ty->name))->var = var;
-      if (check(p, TK_ASSIGN)) {
-        advance(p);
+      if (consume(p, TK_ASSIGN))
         gvar_initializer(p, var);
-      }
       continue;
     }
 
@@ -1054,8 +1038,7 @@ static Node *declaration(Parser *p, Type *basety, VarAttr *attr,
     if (attr && attr->align)
       var->align = attr->align;
 
-    if (check(p, TK_ASSIGN)) {
-      advance(p);
+    if (consume(p, TK_ASSIGN)) {
       Node *expr = lvar_initializer(p, var);
       cur = cur->next = new_unary(ND_EXPR_STMT, expr, peek(p));
     }
@@ -1073,8 +1056,7 @@ static Node *declaration(Parser *p, Type *basety, VarAttr *attr,
 }
 
 static void skip_excess_element(Parser *p) {
-  if (check(p, TK_LBRACE)) {
-    advance(p);
+  if (consume(p, TK_LBRACE)) {
     skip_excess_element(p);
     expect(p, TK_RBRACE);
     return;
@@ -1149,8 +1131,7 @@ static void array_designator(Parser *p, Type *ty, int *begin, int *end) {
   if (*begin >= ty->array_len)
     error_tok(peek(p), "array designator index exceeds array bounds");
 
-  if (check(p, TK_ELLIPSIS)) {
-    advance(p);
+  if (consume(p, TK_ELLIPSIS)) {
     *end = const_expr(p);
     if (*end >= ty->array_len)
       error_tok(peek(p), "array designator index exceeds array bounds");
@@ -1166,8 +1147,7 @@ static void array_designator(Parser *p, Type *ty, int *begin, int *end) {
 
 // struct-designator = "." ident
 static Member *struct_designator(Parser *p, Type *ty) {
-  Token *start = peek(p);
-  expect(p, TK_DOT);
+  Token *start = expect(p, TK_DOT);
   if (!check(p, TK_IDENT))
     error_tok(peek(p), "expected a field designator");
   Token *tok = peek(p);
@@ -1229,8 +1209,7 @@ static void designation(Parser *p, Initializer *init) {
   if (check(p, TK_DOT))
     error_tok(peek(p), "field name not in struct or union initializer");
 
-  if (check(p, TK_ASSIGN))
-    advance(p);
+  consume(p, TK_ASSIGN);
   initializer2(p, init);
 }
 
@@ -1249,13 +1228,10 @@ static int count_array_init_elements(Parser *p, Type *ty) {
       expect(p, TK_COMMA);
     first = false;
 
-    if (check(p, TK_LBRACKET)) {
-      advance(p);
+    if (consume(p, TK_LBRACKET)) {
       i = const_expr(p);
-      if (check(p, TK_ELLIPSIS)) {
-        advance(p);
+      if (consume(p, TK_ELLIPSIS))
         i = const_expr(p);
-      }
       expect(p, TK_RBRACKET);
       designation(p, dummy);
     } else {
@@ -1409,8 +1385,7 @@ static void union_initializer(Parser *p, Initializer *init) {
 
   init->mem = init->ty->members;
 
-  if (check(p, TK_LBRACE)) {
-    advance(p);
+  if (consume(p, TK_LBRACE)) {
     initializer2(p, init->children[0]);
     consume(p, TK_COMMA);
     expect(p, TK_RBRACE);
@@ -1464,10 +1439,9 @@ static void initializer2(Parser *p, Initializer *init) {
     return;
   }
 
-  if (check(p, TK_LBRACE)) {
+  if (consume(p, TK_LBRACE)) {
     // An initializer for a scalar variable can be surrounded by
     // braces. E.g. `int x = {3};`. Handle that case.
-    advance(p);
     initializer2(p, init);
     expect(p, TK_RBRACE);
     return;
@@ -1715,10 +1689,8 @@ static Node *stmt(Parser *p) {
     node->cond = expr(p);
     expect(p, TK_RPAREN);
     node->then = stmt(p);
-    if (check(p, TK_ELSE)) {
-      advance(p);
+    if (consume(p, TK_ELSE))
       node->_else = stmt(p);
-    }
     return node;
   }
 
@@ -1751,9 +1723,8 @@ static Node *stmt(Parser *p) {
     int begin = const_expr(p);
     int end;
 
-    if (check(p, TK_ELLIPSIS)) {
+    if (consume(p, TK_ELLIPSIS)) {
       // [GNU] Case ranges, e.g. "case 1 ... 5:"
-      advance(p);
       end = const_expr(p);
       if (end < begin)
         error_tok(peek(p), "empty case range specified");
@@ -1958,8 +1929,7 @@ static Node *compound_stmt(Parser *p) {
 // expr-stmt = expr? ";"
 static Node *expr_stmt(Parser *p) {
   if (check(p, TK_SEMICOLON)) {
-    Token *tok = peek(p);
-    advance(p);
+    Token *tok = advance(p);
     return new_node(ND_BLOCK, tok);
   }
 
@@ -1975,8 +1945,7 @@ static Node *expr(Parser *p) {
   Node *node = assign(p);
 
   if (check(p, TK_COMMA)) {
-    Token *tok = peek(p);
-    advance(p);
+    Token *tok = advance(p);
     return new_binary(ND_COMMA, node, expr(p), tok);
   }
 
@@ -2329,8 +2298,7 @@ static Node *conditional(Parser *p) {
 static Node *logor(Parser *p) {
   Node *node = logand(p);
   while (check(p, TK_LOGOR)) {
-    Token *start = peek(p);
-    advance(p);
+    Token *start = advance(p);
     node = new_binary(ND_LOGOR, node, logand(p), start);
   }
   return node;
@@ -2340,8 +2308,7 @@ static Node *logor(Parser *p) {
 static Node *logand(Parser *p) {
   Node *node = bitor(p);
   while (check(p, TK_LOGAND)) {
-    Token *start = peek(p);
-    advance(p);
+    Token *start = advance(p);
     node = new_binary(ND_LOGAND, node, bitor(p), start);
   }
   return node;
@@ -2351,8 +2318,7 @@ static Node *logand(Parser *p) {
 static Node *bitor(Parser *p) {
   Node *node = bitxor(p);
   while (check(p, TK_PIPE)) {
-    Token *start = peek(p);
-    advance(p);
+    Token *start = advance(p);
     node = new_binary(ND_BITOR, node, bitxor(p), start);
   }
   return node;
@@ -2362,8 +2328,7 @@ static Node *bitor(Parser *p) {
 static Node *bitxor(Parser *p) {
   Node *node = bitand(p);
   while (check(p, TK_CARET)) {
-    Token *start = peek(p);
-    advance(p);
+    Token *start = advance(p);
     node = new_binary(ND_BITXOR, node, bitand(p), start);
   }
   return node;
@@ -2373,8 +2338,7 @@ static Node *bitxor(Parser *p) {
 static Node *bitand(Parser *p) {
   Node *node = equality(p);
   while (check(p, TK_AMP)) {
-    Token *start = peek(p);
-    advance(p);
+    Token *start = advance(p);
     node = new_binary(ND_BITAND, node, equality(p), start);
   }
   return node;
@@ -2387,14 +2351,12 @@ static Node *equality(Parser *p) {
   for (;;) {
     Token *start = peek(p);
 
-    if (check(p, TK_EQ)) {
-      advance(p);
+    if (consume(p, TK_EQ)) {
       node = new_binary(ND_EQ, node, relational(p), start);
       continue;
     }
 
-    if (check(p, TK_NE)) {
-      advance(p);
+    if (consume(p, TK_NE)) {
       node = new_binary(ND_NE, node, relational(p), start);
       continue;
     }
@@ -2410,26 +2372,22 @@ static Node *relational(Parser *p) {
   for (;;) {
     Token *start = peek(p);
 
-    if (check(p, TK_LT)) {
-      advance(p);
+    if (consume(p, TK_LT)) {
       node = new_binary(ND_LT, node, shift(p), start);
       continue;
     }
 
-    if (check(p, TK_LE)) {
-      advance(p);
+    if (consume(p, TK_LE)) {
       node = new_binary(ND_LE, node, shift(p), start);
       continue;
     }
 
-    if (check(p, TK_GT)) {
-      advance(p);
+    if (consume(p, TK_GT)) {
       node = new_binary(ND_LT, shift(p), node, start);
       continue;
     }
 
-    if (check(p, TK_GE)) {
-      advance(p);
+    if (consume(p, TK_GE)) {
       node = new_binary(ND_LE, shift(p), node, start);
       continue;
     }
@@ -2445,14 +2403,12 @@ static Node *shift(Parser *p) {
   for (;;) {
     Token *start = peek(p);
 
-    if (check(p, TK_SHL)) {
-      advance(p);
+    if (consume(p, TK_SHL)) {
       node = new_binary(ND_SHL, node, add(p), start);
       continue;
     }
 
-    if (check(p, TK_SHR)) {
-      advance(p);
+    if (consume(p, TK_SHR)) {
       node = new_binary(ND_SHR, node, add(p), start);
       continue;
     }
@@ -2544,14 +2500,12 @@ static Node *add(Parser *p) {
   for (;;) {
     Token *start = peek(p);
 
-    if (check(p, TK_PLUS)) {
-      advance(p);
+    if (consume(p, TK_PLUS)) {
       node = new_add(node, mul(p), start, false);
       continue;
     }
 
-    if (check(p, TK_MINUS)) {
-      advance(p);
+    if (consume(p, TK_MINUS)) {
       node = new_sub(node, mul(p), start, false);
       continue;
     }
@@ -2567,20 +2521,17 @@ static Node *mul(Parser *p) {
   for (;;) {
     Token *start = peek(p);
 
-    if (check(p, TK_STAR)) {
-      advance(p);
+    if (consume(p, TK_STAR)) {
       node = new_binary(ND_MUL, node, cast(p), start);
       continue;
     }
 
-    if (check(p, TK_SLASH)) {
-      advance(p);
+    if (consume(p, TK_SLASH)) {
       node = new_binary(ND_DIV, node, cast(p), start);
       continue;
     }
 
-    if (check(p, TK_PERCENT)) {
-      advance(p);
+    if (consume(p, TK_PERCENT)) {
       node = new_binary(ND_MOD, node, cast(p), start);
       continue;
     }
@@ -2592,8 +2543,7 @@ static Node *mul(Parser *p) {
 // cast = "(" type-name ")" cast | unary
 static Node *cast(Parser *p) {
   if (check(p, TK_LPAREN) && is_typename(p, lookahead(p, 1))) {
-    Token *start = peek(p);
-    advance(p);
+    Token *start = advance(p);
     Type *ty = typename(p);
     expect(p, TK_RPAREN);
 
@@ -2862,10 +2812,8 @@ static Type *struct_union_decl(Parser *p) {
 
   // Read a tag.
   Token *tag = NULL;
-  if (check(p, TK_IDENT)) {
-    tag = peek(p);
-    advance(p);
-  }
+  if (check(p, TK_IDENT))
+    tag = advance(p);
 
   if (tag && !check(p, TK_LBRACE)) {
     Type *ty2 = find_tag(p, tag);
@@ -3030,8 +2978,7 @@ static Node *new_post_inc_dec(Node *node, Token *tok, bool is_inc) {
 static Node *postfix(Parser *p) {
   if (check(p, TK_LPAREN) && is_typename(p, lookahead(p, 1))) {
     // Compound literal
-    Token *start = peek(p);
-    advance(p);
+    Token *start = advance(p);
     Type *ty = typename(p);
     expect(p, TK_RPAREN);
 
@@ -3074,8 +3021,7 @@ static Node *postfix(Parser *p) {
 
     if (tok->kind == TK_DOT) {
       advance(p);
-      Token *member = peek(p);
-      advance(p);
+      Token *member = advance(p);
       node = struct_ref(node, member);
       continue;
     }
@@ -3083,8 +3029,7 @@ static Node *postfix(Parser *p) {
     if (tok->kind == TK_ARROW) {
       // x->y is short for (*x).y
       advance(p);
-      Token *member = peek(p);
-      advance(p);
+      Token *member = advance(p);
       node = new_unary(ND_DEREF, node, tok);
       node = struct_ref(node, member);
       continue;
@@ -3149,8 +3094,7 @@ static Node *funcall(Parser *p, Node *fn) {
   if (param_ty)
     error_tok(peek(p), "too few arguments");
 
-  Token *rparen = peek(p);
-  expect(p, TK_RPAREN);
+  Token *rparen = expect(p, TK_RPAREN);
 
   Node *node = new_unary(ND_FUNCALL, fn, rparen);
   node->func_ty = ty;
@@ -3167,8 +3111,7 @@ static Node *funcall(Parser *p, Node *fn) {
 // e.g. _Generic(({char a[2];a;}), char [2]:"char [2]",char *: "char
 // *",default:"default" );
 static Node *generic_selection(Parser *p) {
-  Token *start = peek(p);
-  expect(p, TK_LPAREN);
+  Token *start = expect(p, TK_LPAREN);
 
   Node *ctrl = assign(p);
   add_type(ctrl, false);
@@ -3180,8 +3123,7 @@ static Node *generic_selection(Parser *p) {
   while (!check(p, TK_RPAREN)) {
     expect(p, TK_COMMA);
 
-    if (check(p, TK_DEFAULT)) {
-      advance(p);
+    if (consume(p, TK_DEFAULT)) {
       expect(p, TK_COLON);
       Node *node = assign(p);
       if (!ret)
@@ -3244,8 +3186,7 @@ static Node *primary(Parser *p) {
     advance(p);
     advance(p);
     Type *ty = typename(p);
-    Token *rparen = peek(p);
-    expect(p, TK_RPAREN);
+    Token *rparen = expect(p, TK_RPAREN);
 
     if (ty->kind == TY_VLA) {
       if (ty->vla_size)
@@ -3275,8 +3216,7 @@ static Node *primary(Parser *p) {
     advance(p);
     advance(p);
     Type *ty = typename(p);
-    Token *rparen = peek(p);
-    expect(p, TK_RPAREN);
+    Token *rparen = expect(p, TK_RPAREN);
 
     return new_ulong(ty->align, rparen);
   }
