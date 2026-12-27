@@ -25,7 +25,6 @@ set(DCC_CORE_SOURCES src/tokenizer.c
                      src/type.c
                      src/hashmap.c
                      src/unicode.c
-                     src/ptrarray.c
                      )
 
 set(DCC_MAIN_SOURCES src/main.c

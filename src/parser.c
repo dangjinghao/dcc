@@ -195,18 +195,14 @@ static Node *new_unary(NodeKind kind, Node *expr, Token *tok) {
 
 static Node *new_seq(Token *tok) {
   Node *node = new_node(ND__SEQ, tok);
-  node->_seq = calloc(1, sizeof(PtrArray));
+  node->_seq = calloc(1, sizeof(NodeSeq));
+  if (!node->_seq)
+    error("out of memory");
   return node;
 }
 
-#define PTRARRAY_PTR_TYPE Node *
-#define PTRARRAY_PREFIX node_seq
-#include "ptrarray_expand.h"
-#undef PTRARRAY_PREFIX
-#undef PTRARRAY_PTR_TYPE
-
 static void seq_add_node(Node *seq_node, Node *new_node) {
-  node_seq_push(seq_node->_seq, new_node);
+  seq_push(seq_node->_seq, new_node);
 }
 
 // used to represent some basic int type constant value

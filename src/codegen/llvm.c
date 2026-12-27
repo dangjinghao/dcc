@@ -475,12 +475,15 @@ typedef struct {
   LLVMValueRef val;
 } RelocEntry;
 
+// Growable array of relocation entries in emission order.
+ARRAY_DEFINE(RelocArray, RelocEntry, reloc_array_push, 8)
+
 // Recursively collect relocation entries from a type tree, including
 // nested aggregate members (structs/unions embedded within the outer
 // bitfield struct). base_offset tracks the cumulative offset from the
 // outermost struct.
 static void collect_relocs_rec(Type *ty, Initializer *init, int base_offset,
-                               PtrArray *relocs) {
+                               RelocArray *relocs) {
   if (!ty->members)
     return;
   for (Member *m = ty->members; m; m = m->next) {
@@ -493,9 +496,9 @@ static void collect_relocs_rec(Type *ty, Initializer *init, int base_offset,
     }
     LLVMValueRef val = gen_scalar_reloc_init(m->ty, child);
     if (val) {
-      RelocEntry *e = calloc(1, sizeof(RelocEntry));
-      *e = (RelocEntry){base_offset + m->offset, m->ty->size, val};
-      ptrarray_push(relocs, e);
+      reloc_array_push(
+          relocs,
+          (RelocEntry){base_offset + m->offset, m->ty->size, val});
     }
   }
 }
@@ -505,7 +508,7 @@ static LLVMValueRef init_bitfield_struct_global(Type *ty, Initializer *init) {
   uint8_t *buf = calloc(sz, 1);
   fill_bitfield_buf(ty, init, buf);
 
-  PtrArray reloc_list = {};
+  RelocArray reloc_list = {};
   collect_relocs_rec(ty, init, 0, &reloc_list);
   int n_reloc = reloc_list.len;
 
@@ -516,7 +519,7 @@ static LLVMValueRef init_bitfield_struct_global(Type *ty, Initializer *init) {
   int pos = 0;
 
   for (int i = 0; i < n_reloc; i++) {
-    RelocEntry *re = (RelocEntry *)reloc_list.data[i];
+    RelocEntry *re = &reloc_list.data[i];
     if (re->offset > pos) {
       int gap = re->offset - pos;
       LLVMValueRef *gap_bytes = calloc(gap, sizeof(LLVMValueRef));
@@ -546,9 +549,7 @@ static LLVMValueRef init_bitfield_struct_global(Type *ty, Initializer *init) {
   bool packed = ty->is_packed || n_reloc > 0;
   LLVMValueRef r = LLVMConstStructInContext(C, elems, n_elems, packed);
   free(elems);
-  for (int i = 0; i < n_reloc; i++)
-    free(reloc_list.data[i]);
-  ptrarray_free(&reloc_list);
+  free(reloc_list.data);
   free(buf);
   return r;
 }

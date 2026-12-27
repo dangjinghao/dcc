@@ -43,7 +43,7 @@ static void run_subprocess(char **argv) {
   }
 }
 
-static void run_cc1(char *input, char *output, PtrArray *args,
+static void run_cc1(char *input, char *output, StringArray *args,
                     char *real_filename) {
   strarray_push(args, "-cc1");
   strarray_push(args, "-cc1-input");
@@ -54,7 +54,7 @@ static void run_cc1(char *input, char *output, PtrArray *args,
   strarray_push(args, real_filename);
   strarray_push(args, NULL);
 
-  run_subprocess((char **)args->data);
+  run_subprocess(args->data);
 }
 
 noreturn void cc1() {
@@ -68,7 +68,7 @@ noreturn void cc1() {
   exit(0);
 }
 
-static void pack_args(int argc, char *argv[], PtrArray *arr) {
+static void pack_args(int argc, char *argv[], StringArray *arr) {
   for (int i = 0; i < argc; i++) {
     strarray_push(arr, argv[i]);
   }
@@ -93,10 +93,12 @@ static void expand_macro(char *input, char *output) {
                   "/usr/include",
                   NULL};
 
-  PtrArray args_full = {};
+  StringArray args_full = {};
 
-  strarray_push_batch(&args_full, argv);
-  strarray_push_batch2(&args_full, &opt_cpp_extra_args);
+  for (int i = 0; argv[i]; i++)
+    strarray_push(&args_full, argv[i]);
+  for (int i = 0; i < opt_cpp_extra_args.len; i++)
+    strarray_push(&args_full, opt_cpp_extra_args.data[i]);
 
   if (opt_M)
     strarray_push(&args_full, "-M");
@@ -137,7 +139,7 @@ static void expand_macro(char *input, char *output) {
   strarray_push(&args_full, input);
   strarray_push(&args_full, NULL);
 
-  run_subprocess((char **)args_full.data);
+  run_subprocess(args_full.data);
 }
 
 static void assemble(char *input, char *output) {
@@ -169,8 +171,8 @@ static char *find_gcc_libpath(void) {
   error("gcc library path is not found");
 }
 
-static void run_linker(PtrArray *inputs, char *output) {
-  PtrArray arr = {};
+static void run_linker(StringArray *inputs, char *output) {
+  StringArray arr = {};
 
   strarray_push(&arr, "ld");
   strarray_push(&arr, "-o");
@@ -232,7 +234,7 @@ static void run_linker(PtrArray *inputs, char *output) {
   strarray_push(&arr, format("%s/crtn.o", libpath));
   strarray_push(&arr, NULL);
 
-  run_subprocess((char **)arr.data);
+  run_subprocess(arr.data);
 }
 
 int main(int argc, char *argv[]) {
@@ -246,9 +248,9 @@ int main(int argc, char *argv[]) {
   if (opt_inputfiles.len > 1 && opt_o && (opt_c || opt_S | opt_E))
     error("cannot specify '-o' with '-c,' '-S' or '-E' with multiple files");
 
-  PtrArray ld_objs = {};
+  StringArray ld_objs = {};
   for (int i = 0; i < opt_inputfiles.len; i++) {
-    InputFile *input_file = opt_inputfiles.data[i];
+    InputFile *input_file = &opt_inputfiles.data[i];
     if (input_file->type == FILETYPE_C) {
       char *expanded_file = path_new_tmpfile();
       char *asm_file = path_new_tmpfile();
@@ -259,7 +261,7 @@ int main(int argc, char *argv[]) {
         path_cp(opt_o ?: "-", expanded_file);
         continue;
       }
-      PtrArray args = {};
+      StringArray args = {};
       pack_args(argc, argv, &args);
 
       // generate *.s

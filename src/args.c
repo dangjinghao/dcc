@@ -22,9 +22,9 @@ bool opt_MG;
 char *opt_MF;
 char *opt_MT;
 
-PtrArray opt_inputfiles;
-PtrArray opt_ld_extra_args;
-PtrArray opt_cpp_extra_args;
+InputFileArray opt_inputfiles;
+StringArray opt_ld_extra_args;
+StringArray opt_cpp_extra_args;
 
 // cc1 mode
 bool opt_cc1;
@@ -96,13 +96,6 @@ static void usage(int status) {
   exit(status);
 }
 
-static InputFile *new_inputfile(char *filepath, InputFileType t) {
-  InputFile *r = calloc(1, sizeof(InputFile));
-  r->path = filepath;
-  r->type = t;
-  return r;
-}
-
 static InputFileType parse_opt_x(char *s) {
   if (!strcmp(s, "c"))
     return FILETYPE_C;
@@ -114,6 +107,10 @@ static InputFileType parse_opt_x(char *s) {
 }
 
 void parse_args(int argc, char **argv) {
+  // Input file count is bounded by argc, so one allocation suffices.
+  opt_inputfiles.data = calloc(argc, sizeof(InputFile));
+  if (!opt_inputfiles.data)
+    error("out of memory");
 
   for (int i = 1; i < argc; i++) {
     if (!strcmp(argv[i], "-cc1")) {
@@ -360,8 +357,8 @@ void parse_args(int argc, char **argv) {
     if (argv[i][0] == '-' && argv[i][1] != '\0')
       error("unknown argument: %s", argv[i]);
 
-    inputfiles_push(&opt_inputfiles,
-                    new_inputfile(argv[i], get_file_type(argv[i])));
+    opt_inputfiles.data[opt_inputfiles.len++] =
+        (InputFile){argv[i], get_file_type(argv[i])};
   }
 
   if (!opt_cc1) {

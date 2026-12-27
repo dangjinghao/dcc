@@ -18,45 +18,33 @@ typedef struct {
   int line_no;
 } LineInfo;
 
+ARRAY_DEFINE(LineInfoArray, LineInfo, line_info_push, 64)
+
 typedef struct DFile {
   char *name;
   char *contents;
   char *end;
-  LineInfo *lines;
-  int line_count;
-  int line_cap;
+  LineInfoArray lines;
   struct DFile *next;
 } DFile;
 
 static DFile *files;
 
-typedef struct {
-  Token *data;
-  int len;
-  int cap;
-} TokenArray;
+ARRAY_DEFINE(TokenArray, Token, token_array_push, 256)
 
 // Append a zero-initialized token to the contiguous token array.
 static Token *push_token(TokenArray *tokens, TokenKind kind, char *start,
                          char *end) {
-  if (tokens->len == tokens->cap) {
-    tokens->cap = tokens->cap ? tokens->cap * 2 : 256;
-    tokens->data = realloc(tokens->data, tokens->cap * sizeof(Token));
-    if (!tokens->data)
-      error("out of memory");
-  }
-
-  Token *tok = &tokens->data[tokens->len++];
-  memset(tok, 0, sizeof(*tok));
-  tok->kind = kind;
-  tok->loc = start;
-  tok->len = end - start;
+  Token tok = {};
+  tok.kind = kind;
+  tok.loc = start;
+  tok.len = end - start;
   if (kind == TK_NUM || kind == TK_STR) {
-    tok->literal = calloc(1, sizeof(Literal));
-    if (!tok->literal)
+    tok.literal = calloc(1, sizeof(Literal));
+    if (!tok.literal)
       error("out of memory");
   }
-  return tok;
+  return token_array_push(tokens, tok);
 }
 
 static struct {
@@ -130,31 +118,24 @@ static DFile *find_file(char *loc) {
 
 // Append the current line metadata and advance the local line number.
 static void record_line(DFile *file, LineInfo *line, char *start) {
-  if (file->line_count == file->line_cap) {
-    file->line_cap = file->line_cap ? file->line_cap * 2 : 64;
-    file->lines = realloc(file->lines, file->line_cap * sizeof(LineInfo));
-    if (!file->lines)
-      error("out of memory");
-  }
-
-  LineInfo *recorded = &file->lines[file->line_count++];
-  *recorded = *line;
-  recorded->start = start;
+  LineInfo recorded = *line;
+  recorded.start = start;
+  line_info_push(&file->lines, recorded);
   line->line_no++;
 }
 
 static LineInfo *find_line(DFile *file, char *loc) {
   // Binary search for the last line whose start is <= loc.
   int lo = 0;
-  int hi = file->line_count;
+  int hi = file->lines.len;
   while (lo < hi) {
     int mid = lo + (hi - lo) / 2;
-    if (file->lines[mid].start <= loc)
+    if (file->lines.data[mid].start <= loc)
       lo = mid + 1;
     else
       hi = mid;
   }
-  return &file->lines[lo ? lo - 1 : 0];
+  return &file->lines.data[lo ? lo - 1 : 0];
 }
 
 bool get_source_loc(char *loc, char **filename, int *filename_len,

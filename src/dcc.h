@@ -34,22 +34,6 @@ static inline int align_to(int n, int align) {
   })
 
 //
-/// ptrarray.c
-//
-
-typedef struct {
-  void **data;
-  int capacity;
-  int len;
-} PtrArray;
-
-void ptrarray_insert(PtrArray *arr, size_t idx, void *s);
-void ptrarray_push(PtrArray *arr, void *s);
-void ptrarray_push_batch(PtrArray *arr, void **append_array);
-void ptrarray_push_batch2(PtrArray *arr, PtrArray *append_array);
-void ptrarray_free(PtrArray *arr);
-
-//
 /// tokenizer.c
 //
 
@@ -94,6 +78,8 @@ noreturn void error(char *fmt, ...);
 noreturn void error_tok(Token *tok, char *fmt, ...);
 noreturn void error_at(char *loc, char *fmt, ...);
 void warn_tok(Token *tok, char *fmt, ...);
+
+#include "array.h"
 
 // Look up the cpp-mapped filename and line for a source location.
 bool get_source_loc(char *loc, char **filename, int *filename_len,
@@ -303,6 +289,9 @@ typedef enum {
   ND__SEQ,
 } NodeKind;
 
+// Ordered sequence of expression nodes for ND__SEQ.
+ARRAY_DEFINE(NodeSeq, Node *, seq_push, 8)
+
 // AST node type
 struct Node {
   NodeKind kind; // Node kind
@@ -365,7 +354,7 @@ struct Node {
   uint64_t val;
   long double fval;
 
-  PtrArray *_seq;
+  NodeSeq *_seq;
 };
 
 struct Obj {
@@ -454,11 +443,7 @@ bool str_startswith(const char *str, const char *substr);
 bool str_endswith(const char *p, const char *q);
 bool str_endswithcase(const char *p, const char *q);
 
-#define PTRARRAY_PTR_TYPE char *
-#define PTRARRAY_PREFIX strarray
-#include "ptrarray_expand.h"
-#undef PTRARRAY_PTR_TYPE
-#undef PTRARRAY_PREFIX
+ARRAY_DEFINE(StringArray, char *, strarray_push, 8)
 
 //
 /// hashmap.c
@@ -520,11 +505,10 @@ typedef struct {
   InputFileType type;
 } InputFile;
 
-#define PTRARRAY_PTR_TYPE InputFile *
-#define PTRARRAY_PREFIX inputfiles
-#include "ptrarray_expand.h"
-#undef PTRARRAY_PREFIX
-#undef PTRARRAY_PTR_TYPE
+typedef struct {
+  InputFile *data;
+  int len;
+} InputFileArray;
 
 void parse_args(int argc, char **argv);
 extern bool opt_cc1;
@@ -544,9 +528,9 @@ extern char *opt_cc1_filename;
 extern char *opt_cc1_input;
 extern char *opt_o;
 
-extern PtrArray opt_inputfiles;
-extern PtrArray opt_ld_extra_args;
-extern PtrArray opt_cpp_extra_args;
+extern InputFileArray opt_inputfiles;
+extern StringArray opt_ld_extra_args;
+extern StringArray opt_cpp_extra_args;
 
 extern bool opt_M;
 extern bool opt_MD;
