@@ -183,17 +183,18 @@ static bool is_const_expr(Node *node);
 static int64_t const_expr(Parser *p);
 static Node *assign(Parser *p);
 static Node *parse_expr(Parser *p, int min_bp);
+static Node *parse_tail(Parser *p, Node *lhs, int min_bp);
 static Node *parse_infix(Parser *p, Node *lhs, Token *tok, int min_bp);
+static Node *parse_prefix(Parser *p, bool allow_cast);
+static Node *parse_postfix(Parser *p, Node *lhs, Token *tok);
+static Node *parse_unary(Parser *p);
 static Node *conditional(Parser *p);
 static Node *new_add(Node *lhs, Node *rhs, Token *tok, bool self_assign);
 static Node *new_sub(Node *lhs, Node *rhs, Token *tok, bool self_assign);
-static Node *cast(Parser *p);
 static Member *get_struct_member(Type *ty, Token *tok);
 static Type *struct_decl(Parser *p);
 static Type *union_decl(Parser *p);
-static Node *postfix(Parser *p);
 static Node *funcall(Parser *p, Node *node);
-static Node *unary(Parser *p);
 static Node *primary(Parser *p);
 static void parse_typedef(Parser *p, Type *basety);
 static void parse_gvar_decl(Parser *p, VarAttr *attr, Type *ty, bool is_global);
@@ -2429,7 +2430,8 @@ static Node *new_sub(Node *lhs, Node *rhs, Token *tok, bool self_assign) {
 }
 
 // Left-associative operators use bp+1 on the right; right-associative
-// assignment and conditional reuse bp on the right.
+// assignment and conditional reuse bp on the right. Postfix operators
+// share the same table and are parsed one step at a time in the loop.
 static const uint8_t precedence[TK_COUNT] = {
     [TK_COMMA] = BP_COMMA,
     [TK_ASSIGN] = BP_ASSIGN,
@@ -2462,11 +2464,15 @@ static const uint8_t precedence[TK_COUNT] = {
     [TK_STAR] = BP_MUL,
     [TK_SLASH] = BP_MUL,
     [TK_PERCENT] = BP_MUL,
+    [TK_LPAREN] = BP_POSTFIX,
+    [TK_LBRACKET] = BP_POSTFIX,
+    [TK_DOT] = BP_POSTFIX,
+    [TK_ARROW] = BP_POSTFIX,
+    [TK_INC] = BP_POSTFIX,
+    [TK_DEC] = BP_POSTFIX,
 };
 
-static Node *parse_expr(Parser *p, int min_bp) {
-  Node *lhs = cast(p);
-
+static Node *parse_tail(Parser *p, Node *lhs, int min_bp) {
   for (;;) {
     Token *tok = peek(p);
     int bp = precedence[tok->kind];
@@ -2474,9 +2480,25 @@ static Node *parse_expr(Parser *p, int min_bp) {
       return lhs;
 
     advance(p);
+    if (bp == BP_POSTFIX) {
+      lhs = parse_postfix(p, lhs, tok);
+      continue;
+    }
+
     int rhs_bp = (bp == BP_ASSIGN || bp == BP_CONDITIONAL) ? bp : bp + 1;
     lhs = parse_infix(p, lhs, tok, rhs_bp);
   }
+}
+
+static Node *parse_expr(Parser *p, int min_bp) {
+  return parse_tail(p, parse_prefix(p, true), min_bp);
+}
+
+// A unary-expression cannot start with a cast. sizeof, _Alignof, ++ and --
+// take unary-expression operands, while casts and other unary operators
+// take cast-expression operands.
+static Node *parse_unary(Parser *p) {
+  return parse_tail(p, parse_prefix(p, false), BP_PREFIX);
 }
 
 static Node *parse_infix(Parser *p, Node *lhs, Token *tok, int min_bp) {
@@ -2551,48 +2573,82 @@ static Node *parse_infix(Parser *p, Node *lhs, Token *tok, int min_bp) {
   }
 }
 
-// cast = "(" type-name ")" cast | unary
-static Node *cast(Parser *p) {
+// The type-name has already been parsed and the cursor is at "{".
+static Node *parse_compound_literal(Parser *p, Type *ty, Token *start) {
+  Token *init_tok = peek(p);
+  if (p->scope->next == NULL) {
+    // global scope
+    Obj *var = new_anon_gvar(p, ty);
+    // global compound literal reference this anonymous var
+    var->is_live = true;
+    gvar_initializer(p, var);
+    return new_var_node(var, start);
+  }
+
+  Obj *var = new_lvar(p, "", ty);
+  Node *lhs = lvar_initializer(p, var);
+  add_type(lhs, false);
+  Node *rhs = new_var_node(var, init_tok);
+  // Keep the original type so outer contexts such as sizeof/_Alignof
+  // can decide whether to decay it.
+  add_type(rhs, true);
+  // Keep using comma, it's not seq format
+  Node *node = new_binary(ND_COMMA, lhs, rhs, start);
+  node->ty = rhs->ty;
+  return node;
+}
+
+static Node *size_or_align_of_node(Node *node, bool is_sizeof, Token *tok) {
+  add_type(node, true);
+  if (is_sizeof) {
+    if (node->ty->kind == TY_VLA)
+      return new_var_node(node->ty->vla_size, tok);
+    return new_ulong(node->ty->size, tok);
+  }
+  return new_ulong(node->ty->align, tok);
+}
+
+// parse-prefix = "(" type-name ")" ("{" initializer-list "}" | parse-expr)
+//              | ("+" | "-" | "*" | "&" | "!" | "~") cast
+//              | ("++" | "--") unary
+//              | "&&" ident
+//              | primary
+//
+// `allow_cast` is false when parsing a unary-expression operand.
+static Node *parse_prefix(Parser *p, bool allow_cast) {
+  Token *tok = peek(p);
   if (check(p, TK_LPAREN) && is_typename(p, lookahead(p, 1))) {
     Token *start = advance(p);
     Type *ty = typename(p);
     expect(p, TK_RPAREN);
 
-    // compound literal
-    if (check(p, TK_LBRACE)) {
-      // Reparse from '(' so postfix can handle the compound literal.
-      p->tok = start;
-      return unary(p);
-    }
+    // Parse a compound literal here so the type is parsed only once and
+    // postfix operators bind to it in the Pratt loop.
+    if (check(p, TK_LBRACE))
+      return parse_compound_literal(p, ty, start);
+
+    if (!allow_cast)
+      error_tok(start, "expected expression");
 
     // type cast
-    Node *node = new_cast(cast(p), ty);
+    Node *node = new_cast(parse_expr(p, BP_PREFIX), ty);
     node->tok = start;
     return node;
   }
 
-  return unary(p);
-}
-
-// unary = ("+" | "-" | "*" | "&" | "!" | "~") cast
-//       | ("++" | "--") unary
-//       | "&&" ident
-//       | postfix
-static Node *unary(Parser *p) {
-  Token *tok = peek(p);
   if (tok->kind == TK_PLUS) {
     advance(p);
-    return cast(p);
+    return parse_expr(p, BP_PREFIX);
   }
 
   if (tok->kind == TK_MINUS) {
     advance(p);
-    return new_unary(ND_NEG, cast(p), tok);
+    return new_unary(ND_NEG, parse_expr(p, BP_PREFIX), tok);
   }
 
   if (tok->kind == TK_AMP) {
     advance(p);
-    Node *lhs = cast(p);
+    Node *lhs = parse_expr(p, BP_PREFIX);
     // NO TYPE DECAY
     add_type(lhs, true);
     if (lhs->kind == ND_MEMBER && lhs->member->is_bitfield)
@@ -2602,7 +2658,7 @@ static Node *unary(Parser *p) {
 
   if (tok->kind == TK_STAR) {
     advance(p);
-    Node *node = cast(p);
+    Node *node = parse_expr(p, BP_PREFIX);
 
     add_type(node, false);
 
@@ -2611,24 +2667,24 @@ static Node *unary(Parser *p) {
 
   if (tok->kind == TK_BANG) {
     advance(p);
-    return new_unary(ND_NOT, cast(p), tok);
+    return new_unary(ND_NOT, parse_expr(p, BP_PREFIX), tok);
   }
 
   if (tok->kind == TK_TILDE) {
     advance(p);
-    return new_unary(ND_BITNOT, cast(p), tok);
+    return new_unary(ND_BITNOT, parse_expr(p, BP_PREFIX), tok);
   }
 
   // Read ++i as i+=1
   if (tok->kind == TK_INC) {
     advance(p);
-    return new_add(unary(p), new_num(1, tok), tok, true);
+    return new_add(parse_unary(p), new_num(1, tok), tok, true);
   }
 
   // Read --i as i-=1
   if (tok->kind == TK_DEC) {
     advance(p);
-    return new_sub(unary(p), new_num(1, tok), tok, true);
+    return new_sub(parse_unary(p), new_num(1, tok), tok, true);
   }
 
   // [GNU] labels-as-values
@@ -2645,7 +2701,7 @@ static Node *unary(Parser *p) {
     return node;
   }
 
-  return postfix(p);
+  return primary(p);
 }
 
 // struct-members = (declspec declarator (","  declarator)* ";")*
@@ -2978,89 +3034,40 @@ static Node *new_post_inc_dec(Node *node, Token *tok, bool is_inc) {
   return r;
 }
 
-// postfix = "(" type-name ")" "{" initializer-list "}"
-//         = ident "(" func-args ")" postfix-tail*
-//         | primary postfix-tail*
-//
 // postfix-tail = "[" expr "]"
 //              | "(" func-args ")"
 //              | "." ident
 //              | "->" ident
 //              | "++"
 //              | "--"
-static Node *postfix(Parser *p) {
-  if (check(p, TK_LPAREN) && is_typename(p, lookahead(p, 1))) {
-    // Compound literal
-    Token *start = advance(p);
-    Type *ty = typename(p);
-    expect(p, TK_RPAREN);
-
-    if (p->scope->next == NULL) {
-      // global scope
-      Obj *var = new_anon_gvar(p, ty);
-      // global compound literal reference this anonymous var
-      var->is_live = true;
-      gvar_initializer(p, var);
-      return new_var_node(var, start);
-    }
-
-    Token *tok = peek(p);
-    Obj *var = new_lvar(p, "", ty);
-    Node *lhs = lvar_initializer(p, var);
-    Node *rhs = new_var_node(var, tok);
-    // Keep using comma, it's not seq format
-    return new_binary(ND_COMMA, lhs, rhs, start);
+//
+// The Pratt loop has already consumed the postfix operator.
+static Node *parse_postfix(Parser *p, Node *node, Token *tok) {
+  switch (tok->kind) {
+  case TK_LPAREN:
+    return funcall(p, node);
+  case TK_LBRACKET: {
+    // x[y] is short for *(x+y)
+    Node *idx = expr(p);
+    expect(p, TK_RBRACKET);
+    return new_unary(ND_DEREF, new_add(node, idx, tok, false), tok);
   }
-
-  Node *node = primary(p);
-
-  for (;;) {
-    Token *tok = peek(p);
-    if (tok->kind == TK_LPAREN) {
-      advance(p);
-      node = funcall(p, node);
-      continue;
-    }
-
-    if (tok->kind == TK_LBRACKET) {
-      // x[y] is short for *(x+y)
-      Token *start = tok;
-      advance(p);
-      Node *idx = expr(p);
-      expect(p, TK_RBRACKET);
-      node = new_unary(ND_DEREF, new_add(node, idx, start, false), start);
-      continue;
-    }
-
-    if (tok->kind == TK_DOT) {
-      advance(p);
-      Token *member = advance(p);
-      node = struct_ref(node, member);
-      continue;
-    }
-
-    if (tok->kind == TK_ARROW) {
-      // x->y is short for (*x).y
-      advance(p);
-      Token *member = advance(p);
-      node = new_unary(ND_DEREF, node, tok);
-      node = struct_ref(node, member);
-      continue;
-    }
-
-    if (tok->kind == TK_INC) {
-      node = new_post_inc_dec(node, tok, true);
-      advance(p);
-      continue;
-    }
-
-    if (tok->kind == TK_DEC) {
-      node = new_post_inc_dec(node, tok, false);
-      advance(p);
-      continue;
-    }
-
-    return node;
+  case TK_DOT: {
+    Token *member = advance(p);
+    return struct_ref(node, member);
+  }
+  case TK_ARROW: {
+    // x->y is short for (*x).y
+    Token *member = advance(p);
+    node = new_unary(ND_DEREF, node, tok);
+    return struct_ref(node, member);
+  }
+  case TK_INC:
+    return new_post_inc_dec(node, tok, true);
+  case TK_DEC:
+    return new_post_inc_dec(node, tok, false);
+  default:
+    error_tok(tok, "invalid postfix operator");
   }
 }
 
@@ -3195,52 +3202,40 @@ static Node *primary(Parser *p) {
     expect(p, TK_RPAREN);
     return node;
   }
-  // "sizeof" "(" type-name ")"
-  if (tok->kind == TK_SIZEOF && lookahead(p, 1)->kind == TK_LPAREN &&
-      is_typename(p, lookahead(p, 2))) {
+  // "sizeof" / "_Alignof" "(" type-name ")" or compound literal, or unary
+  if (tok->kind == TK_SIZEOF || tok->kind == TK__ALIGNOF) {
+    bool is_sizeof = tok->kind == TK_SIZEOF;
     advance(p);
-    advance(p);
-    Type *ty = typename(p);
-    Token *rparen = expect(p, TK_RPAREN);
 
-    if (ty->kind == TY_VLA) {
-      if (ty->vla_size)
-        return new_var_node(ty->vla_size, rparen);
+    if (check(p, TK_LPAREN) && is_typename(p, lookahead(p, 1))) {
+      Token *lparen = advance(p);
+      Type *ty = typename(p);
+      Token *rparen = expect(p, TK_RPAREN);
 
-      Node *seq = new_seq(rparen);
-      compute_vla_size(p, seq, ty, rparen);
-      Node *rhs = new_var_node(ty->vla_size, rparen);
-      seq_add_node(seq, rhs);
-      return seq;
+      if (check(p, TK_LBRACE)) {
+        Node *node = parse_compound_literal(p, ty, lparen);
+        node = parse_tail(p, node, BP_PREFIX);
+        return size_or_align_of_node(node, is_sizeof, tok);
+      }
+
+      if (!is_sizeof)
+        return new_ulong(ty->align, rparen);
+
+      if (ty->kind == TY_VLA) {
+        if (ty->vla_size)
+          return new_var_node(ty->vla_size, rparen);
+
+        Node *seq = new_seq(rparen);
+        compute_vla_size(p, seq, ty, rparen);
+        Node *rhs = new_var_node(ty->vla_size, rparen);
+        seq_add_node(seq, rhs);
+        return seq;
+      }
+      return new_ulong(ty->size, start);
     }
-    return new_ulong(ty->size, start);
-  }
-  // "sizeof" unary
-  if (tok->kind == TK_SIZEOF) {
-    advance(p);
-    Node *node = unary(p);
-    add_type(node, true);
-    if (node->ty->kind == TY_VLA) {
-      return new_var_node(node->ty->vla_size, tok);
-    }
-    return new_ulong(node->ty->size, tok);
-  }
-  // "_Alignof" "(" type-name ")"
-  if (tok->kind == TK__ALIGNOF && lookahead(p, 1)->kind == TK_LPAREN &&
-      is_typename(p, lookahead(p, 2))) {
-    advance(p);
-    advance(p);
-    Type *ty = typename(p);
-    Token *rparen = expect(p, TK_RPAREN);
 
-    return new_ulong(ty->align, rparen);
-  }
-  //  "_Alignof" unary
-  if (tok->kind == TK__ALIGNOF) {
-    advance(p);
-    Node *node = unary(p);
-    add_type(node, true);
-    return new_ulong(node->ty->align, tok);
+    Node *node = parse_unary(p);
+    return size_or_align_of_node(node, is_sizeof, tok);
   }
   // "_Generic" generic-selection
   if (tok->kind == TK_GENERIC) {
