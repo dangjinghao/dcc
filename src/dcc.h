@@ -139,9 +139,6 @@ struct Type {
   // the C spec.
   Type *base;
 
-  // declaration
-  Token *name;
-  Token *name_pos;
   union {
     struct {
       // array/VLA
@@ -399,7 +396,7 @@ struct Obj {
   // Preserve legacy internal codegen for bare inline functions.
   uint32_t is_inline_internal : 1;
 
-  uint32_t __unused__ : 24;
+  uint32_t __unused__ : 26;
 
   int align; // alignment
 

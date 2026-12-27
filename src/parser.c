@@ -35,6 +35,24 @@ typedef struct {
   int align;
 } VarAttr;
 
+// Parameter declaration names belong to the declarator being parsed, not to
+// the shared Type graph. Definition bodies use this list to bind local names.
+typedef struct ParamDecl ParamDecl;
+struct ParamDecl {
+  ParamDecl *next;
+  Type *ty;
+  Token *name;
+  Token *name_pos;
+};
+
+// Declarator separates the declared name and parameter names from Type.
+typedef struct {
+  Type *ty;
+  Token *name;
+  Token *name_pos;
+  ParamDecl *params;
+} Declarator;
+
 // For local variable initializer.
 typedef struct InitDesg InitDesg;
 struct InitDesg {
@@ -164,8 +182,9 @@ static Type *declspec(Parser *p, VarAttr *attr);
 static Type *typename(Parser *p);
 static Type *enum_specifier(Parser *p);
 static Type *typeof_specifier(Parser *p);
-static Type *type_suffix(Parser *p, Type *ty);
-static Type *declarator(Parser *p, Type *ty);
+static Declarator type_suffix(Parser *p, Declarator decl);
+static Declarator declarator(Parser *p, Type *ty);
+static Declarator declarator_inner(Parser *p, Declarator decl);
 static Node *declaration(Parser *p, Type *basety, VarAttr *attr,
                          bool is_global);
 static void array_initializer2(Parser *p, Initializer *init, int i);
@@ -197,8 +216,9 @@ static Type *union_decl(Parser *p);
 static Node *funcall(Parser *p, Node *node);
 static Node *primary(Parser *p);
 static void parse_typedef(Parser *p, Type *basety);
-static void parse_gvar_decl(Parser *p, VarAttr *attr, Type *ty, bool is_global);
-static bool parse_func_decl(Parser *p, Type *basety, VarAttr *attr, Type *ty);
+static void parse_gvar_decl(Parser *p, VarAttr *attr, Declarator *decl,
+                            bool is_global);
+static bool parse_func_decl(Parser *p, VarAttr *attr, Declarator *decl);
 static void attribute_list(Parser *p, Type *ty);
 static void parse_asm_label(Parser *p, Obj *fn);
 
@@ -796,19 +816,21 @@ static Type *declspec(Parser *p, VarAttr *attr) {
 
 // func-params = ("void" | param ("," param)* ("," "...")?)? ")"
 // param       = declspec declarator attribute
-static Type *func_params(Parser *p, Type *ty) {
+static Declarator func_params(Parser *p, Type *ty) {
   if (check(p, TK_VOID) && lookahead(p, 1)->kind == TK_RPAREN) {
     advance(p);
     advance(p);
-    return func_type(ty);
+    return (Declarator){.ty = func_type(ty)};
   }
 
-  Type head = {};
-  Type *cur = &head;
+  Type thead = {};
+  Type *tcur = &thead;
+  ParamDecl phead = {};
+  ParamDecl *pcur = &phead;
   bool is_variadic = false;
 
   while (!check(p, TK_RPAREN)) {
-    if (cur != &head)
+    if (tcur != &thead)
       expect(p, TK_COMMA);
 
     if (check(p, TK_ELLIPSIS)) {
@@ -818,60 +840,65 @@ static Type *func_params(Parser *p, Type *ty) {
     }
 
     Type *ty2 = declspec(p, NULL);
-    ty2 = declarator(p, ty2);
+    Declarator param = declarator(p, ty2);
     if (check(p, TK___ATTRIBUTE__)) {
-      attribute_list(p, ty2);
+      attribute_list(p, param.ty);
       continue;
     }
-    Token *name = ty2->name;
-    ty2 = type_decay(ty2);
-    ty2->name = name;
 
     // to avoid modify the basic type's next pointer, copy this type
-    cur = cur->next = copy_type(ty2);
+    Type *pty = copy_type(type_decay(param.ty));
+    tcur = tcur->next = pty;
+
+    ParamDecl *pd = calloc(1, sizeof(ParamDecl));
+    pd->ty = pty;
+    pd->name = param.name;
+    pd->name_pos = param.name_pos;
+    pcur = pcur->next = pd;
   }
 
-  if (cur == &head)
+  if (tcur == &thead)
     is_variadic = true;
 
   ty = func_type(ty);
-  ty->params = head.next;
+  ty->params = thead.next;
   ty->is_variadic = is_variadic;
   expect(p, TK_RPAREN);
-  return ty;
+  return (Declarator){.ty = ty, .params = phead.next};
 }
 
 // array-dimensions = ("static" | "restrict")* [const-expr|expr]? "]"
 // type-suffix
-static Type *array_dimensions(Parser *p, Type *ty) {
+static Declarator array_dimensions(Parser *p, Declarator decl) {
   while (check(p, TK_STATIC) || check(p, TK_RESTRICT))
     advance(p);
 
   if (consume(p, TK_RBRACKET)) {
-    ty = type_suffix(p, ty);
-    return array_of(ty, -1);
+    Declarator base = type_suffix(p, decl);
+    return (Declarator){.ty = array_of(base.ty, -1)};
   }
 
   Node *expr = conditional(p);
   expect(p, TK_RBRACKET);
-  ty = type_suffix(p, ty);
+  Declarator base = type_suffix(p, decl);
+  Type *ty = base.ty;
 
   if (ty->kind == TY_VLA || !is_const_expr(expr))
-    return vla_of(ty, expr);
-  return array_of(ty, eval(expr));
+    return (Declarator){.ty = vla_of(ty, expr)};
+  return (Declarator){.ty = array_of(ty, eval(expr))};
 }
 
 // type-suffix = "(" func-params
 //             | "[" array-dimensions
 //             | ε
-static Type *type_suffix(Parser *p, Type *ty) {
+static Declarator type_suffix(Parser *p, Declarator decl) {
   if (consume(p, TK_LPAREN))
-    return func_params(p, ty);
+    return func_params(p, decl.ty);
 
   if (consume(p, TK_LBRACKET))
-    return array_dimensions(p, ty);
+    return array_dimensions(p, decl);
 
-  return ty;
+  return decl;
 }
 
 // pointers = ("*" ("const" | "volatile" | "restrict")*)*
@@ -886,20 +913,24 @@ static Type *pointers(Parser *p, Type *ty) {
 
 // declarator = pointers ("(" ident ")" | "(" declarator ")" | ident)
 // type-suffix
-static Type *declarator(Parser *p, Type *ty) {
-  ty = pointers(p, ty);
+static Declarator declarator_inner(Parser *p, Declarator decl) {
+  Type *base_ty = decl.ty;
+  Type *ty = pointers(p, base_ty);
+  if (ty != base_ty)
+    decl.params = NULL;
+  decl.ty = ty;
 
   if (check(p, TK_LPAREN)) {
     Token *start = peek(p);
     Type dummy = {};
     p->tok = start + 1;
-    declarator(p, &dummy);
+    declarator_inner(p, (Declarator){.ty = &dummy});
     expect(p, TK_RPAREN);
-    ty = type_suffix(p, ty);
+    Declarator outer = type_suffix(p, decl);
     // Reparse the inner declarator for its type; only the cursor rewinds.
     Token *after = peek(p);
     p->tok = start + 1;
-    Type *result = declarator(p, ty);
+    Declarator result = declarator_inner(p, outer);
     p->tok = after;
     return result;
   }
@@ -910,10 +941,14 @@ static Type *declarator(Parser *p, Type *ty) {
   if (check(p, TK_IDENT))
     name = advance(p);
 
-  ty = type_suffix(p, ty);
-  ty->name = name;
-  ty->name_pos = name_pos;
-  return ty;
+  Declarator result = type_suffix(p, decl);
+  result.name = name;
+  result.name_pos = name_pos;
+  return result;
+}
+
+static Declarator declarator(Parser *p, Type *ty) {
+  return declarator_inner(p, (Declarator){.ty = ty});
 }
 
 // abstract-declarator = pointers ("(" abstract-declarator ")")? type-suffix
@@ -926,7 +961,7 @@ static Type *abstract_declarator(Parser *p, Type *ty) {
     p->tok = start + 1;
     abstract_declarator(p, &dummy);
     expect(p, TK_RPAREN);
-    ty = type_suffix(p, ty);
+    ty = type_suffix(p, (Declarator){.ty = ty}).ty;
     // Reparse the inner declarator for its type; only the cursor rewinds.
     Token *after = peek(p);
     p->tok = start + 1;
@@ -935,7 +970,7 @@ static Type *abstract_declarator(Parser *p, Type *ty) {
     return result;
   }
 
-  return type_suffix(p, ty);
+  return type_suffix(p, (Declarator){.ty = ty}).ty;
 }
 
 // type-name = declspec abstract-declarator
@@ -1078,15 +1113,16 @@ static Node *declaration(Parser *p, Type *basety, VarAttr *attr,
       expect(p, TK_COMMA);
     first = false;
 
-    Type *ty = declarator(p, basety);
-    if (!ty->name)
-      error_tok(ty->name_pos, "name omitted");
+    Declarator decl = declarator(p, basety);
+    Type *ty = decl.ty;
+    if (!decl.name)
+      error_tok(decl.name_pos, "name omitted");
 
     if (ty->kind == TY_FUNC) {
       if (!is_global && attr && attr->is_static)
-        error_tok(ty->name,
+        error_tok(decl.name,
                   "static function declaration is not allowed in block scope");
-      if (!parse_func_decl(p, basety, attr, ty)) {
+      if (!parse_func_decl(p, attr, &decl)) {
         // Function definition — body already consumed, no trailing ';'.
         if (!is_global)
           error_tok(peek(p),
@@ -1105,7 +1141,7 @@ static Node *declaration(Parser *p, Type *basety, VarAttr *attr,
       error_tok(peek(p), "'inline' can only appear on functions");
 
     if (is_global || (attr && attr->is_extern)) {
-      parse_gvar_decl(p, attr, ty, is_global);
+      parse_gvar_decl(p, attr, &decl, is_global);
       continue;
     }
 
@@ -1113,10 +1149,10 @@ static Node *declaration(Parser *p, Type *basety, VarAttr *attr,
       // static local variable
       // it will modify the name to anonymous name, that's differet from
       // parse_gvar_decl so we should not put this logic into parse_gvar_decl
-      char *name = get_ident(ty->name);
+      char *name = get_ident(decl.name);
       Obj *var = new_anon_gvar(p, ty);
       after_declaration(p, var);
-      bind_var(p, ty->name, name, var);
+      bind_var(p, decl.name, name, var);
       if (consume(p, TK_ASSIGN))
         gvar_initializer(p, var);
       continue;
@@ -1133,9 +1169,9 @@ static Node *declaration(Parser *p, Type *basety, VarAttr *attr,
       if (check(p, TK_ASSIGN))
         error_tok(peek(p), "variable-sized object may not be initialized");
 
-      Obj *var = new_lvar(p, get_ident(ty->name), ty);
+      Obj *var = new_lvar(p, get_ident(decl.name), ty);
       after_declaration(p, var);
-      Token *name_tok = ty->name;
+      Token *name_tok = decl.name;
       Node *expr = new_binary(ND_ASSIGN, new_vla_ptr(var, name_tok),
                               new_alloca(new_var_node(ty->vla_size, name_tok)),
                               name_tok);
@@ -1143,7 +1179,7 @@ static Node *declaration(Parser *p, Type *basety, VarAttr *attr,
       continue;
     }
 
-    Obj *var = new_lvar(p, get_ident(ty->name), ty);
+    Obj *var = new_lvar(p, get_ident(decl.name), ty);
     after_declaration(p, var);
     if (attr && attr->align)
       var->align = attr->align;
@@ -1154,9 +1190,9 @@ static Node *declaration(Parser *p, Type *basety, VarAttr *attr,
     }
 
     if (var->ty->size < 0)
-      error_tok(ty->name, "variable has incomplete type");
+      error_tok(decl.name, "variable has incomplete type");
     if (var->ty->kind == TY_VOID)
-      error_tok(ty->name, "variable declared void");
+      error_tok(decl.name, "variable declared void");
   }
 
   Node *node = new_node(ND_BLOCK, peek(p));
@@ -2732,11 +2768,12 @@ static void struct_members(Parser *p, Type *ty) {
       first = false;
 
       Member *mem = calloc(1, sizeof(Member));
-      mem->ty = declarator(p, basety);
+      Declarator decl = declarator(p, basety);
+      mem->ty = decl.ty;
       if (check(p, TK___ATTRIBUTE__)) {
         attribute_list(p, ty);
       }
-      mem->name = mem->ty->name;
+      mem->name = decl.name;
       mem->idx = idx++;
       mem->align = attr.align ? attr.align : mem->ty->align;
 
@@ -3382,21 +3419,21 @@ static void parse_typedef(Parser *p, Type *basety) {
       expect(p, TK_COMMA);
     first = false;
 
-    Type *ty = declarator(p, basety);
-    if (!ty->name)
-      error_tok(ty->name_pos, "typedef name omitted");
+    Declarator decl = declarator(p, basety);
+    if (!decl.name)
+      error_tok(decl.name_pos, "typedef name omitted");
     if (check(p, TK___ATTRIBUTE__)) {
-      attribute_list(p, ty);
+      attribute_list(p, decl.ty);
     }
-    push_scope(p, get_ident(ty->name))->type_def = ty;
+    push_scope(p, get_ident(decl.name))->type_def = decl.ty;
   }
 }
 
-static void create_param_lvars(Parser *p, Type *param) {
+static void create_param_lvars(Parser *p, ParamDecl *param) {
   for (; param; param = param->next) {
     if (!param->name)
       error_tok(param->name_pos, "parameter name omitted");
-    new_lvar(p, get_ident(param->name), param);
+    new_lvar(p, get_ident(param->name), param->ty);
   }
 }
 
@@ -3423,16 +3460,17 @@ static void resolve_goto_labels(FunctionContext *fn) {
 
 // Handle a single variable declarator. Called once per declarator in a
 // comma-separated top-level declaration list.
-static void parse_gvar_decl(Parser *p, VarAttr *attr, Type *ty,
+static void parse_gvar_decl(Parser *p, VarAttr *attr, Declarator *decl,
                             bool is_global) {
-  Token *tok = ty->name;
+  Type *ty = decl->ty;
+  Token *tok = decl->name;
   if (attr->is_inline)
     error_tok(tok, "'inline' can only appear on functions");
-  char *name_str = get_ident(ty->name);
-  Obj *var = lookup_symbol(p, ty->name);
+  char *name_str = get_ident(tok);
+  Obj *var = lookup_symbol(p, tok);
   if (var && var->kind != OBJ_GLOBAL)
     error_tok(tok, "redeclared as a different kind of symbol");
-  Linkage linkage = linkage_for_decl(p, ty->name, attr, var, false);
+  Linkage linkage = linkage_for_decl(p, tok, attr, var, false);
   if (var) {
     if (!is_compatible_decl(var->ty, ty, false, false))
       error_tok(tok, "conflicting types for %s", name_str);
@@ -3452,7 +3490,7 @@ static void parse_gvar_decl(Parser *p, VarAttr *attr, Type *ty,
     put_symbol(p, var);
   }
 
-  bind_var(p, ty->name, name_str, var);
+  bind_var(p, tok, name_str, var);
   after_declaration(p, var);
 
   bool has_init = check(p, TK_ASSIGN);
@@ -3493,15 +3531,16 @@ static void parse_asm_label(Parser *p, Obj *fn) {
 // Handle a single function declarator. If the declarator is followed by
 // '{' (a definition), parses the function body.
 // Returns false if a function definition was parsed.
-static bool parse_func_decl(Parser *p, Type *basety, VarAttr *attr, Type *ty) {
+static bool parse_func_decl(Parser *p, VarAttr *attr, Declarator *decl) {
+  Type *ty = decl->ty;
   Token *tok = peek(p);
-  Token *name_tok = ty->name;
+  Token *name_tok = decl->name;
   bool is_def = tok->kind == TK_LBRACE;
-  char *name_str = get_ident(ty->name);
-  Obj *fn = lookup_symbol(p, ty->name);
+  char *name_str = get_ident(name_tok);
+  Obj *fn = lookup_symbol(p, name_tok);
   if (fn && fn->kind != OBJ_FUNCTION)
     error_tok(tok, "redeclared %s as a different kind of symbol", name_str);
-  Linkage linkage = linkage_for_decl(p, ty->name, attr, fn, true);
+  Linkage linkage = linkage_for_decl(p, name_tok, attr, fn, true);
   if (fn) {
     if (!is_compatible_decl(fn->ty, ty, fn->is_definition, is_def))
       error_tok(name_tok, "conflicting types for %s", name_str);
@@ -3510,8 +3549,6 @@ static bool parse_func_decl(Parser *p, Type *basety, VarAttr *attr, Type *ty) {
     fn->is_definition = fn->is_definition || is_def;
     fn->is_inline = fn->is_inline || attr->is_inline;
     if (is_def) {
-      // update fn.ty because the previous function declaration may has
-      // different param names
       fn->ty = ty;
     } else if (!fn->is_definition && is_no_proto_func(fn->ty) &&
                !is_no_proto_func(ty)) {
@@ -3529,7 +3566,7 @@ static bool parse_func_decl(Parser *p, Type *basety, VarAttr *attr, Type *ty) {
         attr->is_inline && !attr->is_extern && !attr->is_static;
     put_symbol(p, fn);
   }
-  bind_var(p, ty->name, name_str, fn);
+  bind_var(p, name_tok, name_str, fn);
   after_declaration(p, fn);
 
   if (!check(p, TK_LBRACE)) {
@@ -3552,7 +3589,7 @@ static bool parse_func_decl(Parser *p, Type *basety, VarAttr *attr, Type *ty) {
   enter_scope(p);
   if (is_large_agg_type(fty->return_ty))
     new_lvar(p, "", pointer_to(fty->return_ty));
-  create_param_lvars(p, fty->params);
+  create_param_lvars(p, decl->params);
   func->param_count = func->locals.len;
   expect(p, TK_LBRACE);
 

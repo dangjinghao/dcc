@@ -127,3 +127,5 @@ _dcc_add_parser_error_test(extern-initializer-in-block "initialized and declared
 _dcc_add_parser_error_test(duplicate-initialization "redefinition of x")
 _dcc_add_parser_error_test(incomplete-internal-tentative "tentative definition of a has incomplete type")
 _dcc_add_parser_error_test(incomplete-external-tentative "tentative definition of s has incomplete type")
+_dcc_add_parser_error_test(invalid-atomic-exchange "pointer expected")
+_dcc_add_parser_error_test(unnamed-array-param "parameter name omitted")
