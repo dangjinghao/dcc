@@ -11,11 +11,88 @@
 
 static DFile *current_file;
 
-static Token *copy_token(Token *tok) {
-  Token *t = calloc(1, sizeof(Token));
-  *t = *tok;
-  t->next = NULL;
-  return t;
+typedef struct {
+  Token *data;
+  int len;
+  int cap;
+} TokenArray;
+
+// Append a zero-initialized token to the contiguous token array.
+static Token *push_token(TokenArray *tokens, TokenKind kind, char *start,
+                         char *end) {
+  if (tokens->len == tokens->cap) {
+    tokens->cap = tokens->cap ? tokens->cap * 2 : 256;
+    tokens->data = realloc(tokens->data, tokens->cap * sizeof(Token));
+    if (!tokens->data)
+      error("out of memory");
+  }
+
+  Token *tok = &tokens->data[tokens->len++];
+  memset(tok, 0, sizeof(*tok));
+  tok->kind = kind;
+  tok->loc = start;
+  tok->len = end - start;
+  tok->file = current_file;
+  return tok;
+}
+
+static struct {
+  TokenKind kind;
+  char *spelling;
+} token_map[] = {
+#define XMACRO(kw, str) {kw, str},
+#define PMACRO(punct, str) {punct, str},
+#include "tokens.h"
+#undef XMACRO
+#undef PMACRO
+    {TK__ALIGNOF, "__alignof__"},
+    {TK__ALIGNOF, "__alignof"},
+    {TK_CONST, "__const"},
+    {TK_CONST, "__const__"},
+    {TK_SIGNED, "__signed__"},
+    {TK_SIGNED, "__signed"},
+    {TK_TYPEOF, "__typeof__"},
+    {TK_TYPEOF, "__typeof"},
+    {TK_INLINE, "__inline__"},
+    {TK_INLINE, "__inline"},
+    {TK_VOLATILE, "__volatile__"},
+    {TK_VOLATILE, "__volatile"},
+    {TK__NORETURN, "__noreturn__"},
+    {TK_ASM, "__asm"},
+    {TK_ASM, "__asm__"},
+    {TK_RESTRICT, "__restrict"},
+    {TK_RESTRICT, "__restrict__"},
+    {TK_THREAD_LOCAL, "__thread"},
+    {TK___ATTRIBUTE__, "__attribute"},
+    {TK_EOF, "<EOF>"},
+    {TK_IDENT, "<IDENT>"},
+    {TK_STR, "<STR>"},
+    {TK_NUM, "<NUM>"},
+};
+
+static const struct {
+  TokenKind kind;
+  char *spelling;
+} punct_table[] = {
+#define XMACRO(kw, str)
+#define PMACRO(punct, str) {punct, str},
+#include "tokens.h"
+#undef XMACRO
+#undef PMACRO
+};
+
+static TokenKind read_punct(char *p, int *len) {
+  TokenKind kind = TK_EOF;
+  int best = 0;
+  for (size_t i = 0; i < sizeof(punct_table) / sizeof(*punct_table); i++) {
+    int n = strlen(punct_table[i].spelling);
+    if (n > best && str_startswith(p, punct_table[i].spelling)) {
+      best = n;
+      kind = punct_table[i].kind;
+    }
+  }
+  *len = best;
+  return kind;
 }
 
 // Throw an error message with this format:
@@ -75,17 +152,6 @@ bool equal(Token *tok, char *op) {
   return strlen(op) == tok->len && memcmp(tok->loc, op, tok->len) == 0;
 }
 
-// Create a new token.
-static Token *new_token(TokenKind kind, char *start, char *end) {
-  Token *tok = calloc(1, sizeof(Token));
-  tok->kind = kind;
-  tok->loc = start;
-  tok->len = end - start;
-  tok->file = current_file;
-
-  return tok;
-}
-
 static int read_ident(char *start) {
   char *p = start;
   uint32_t c = utf8_decode(&p, p);
@@ -101,19 +167,6 @@ static int read_ident(char *start) {
       return p - start;
     p = q;
   }
-}
-
-static int read_punct(char *p) {
-  static char *kw[] = {
-      "<<=", ">>=", "...", "==", "!=", "<=", ">=", "->", "+=", "-=", "*=",
-      "/=",  "++",  "--",  "%=", "&=", "|=", "^=", "&&", "||", "<<", ">>",
-  };
-  for (int i = 0; i < sizeof(kw) / sizeof(*kw); i++) {
-    if (str_startswith(p, kw[i])) {
-      return strlen(kw[i]);
-    }
-  }
-  return ispunct(*p) ? 1 : 0;
 }
 
 static int from_hex(char c) {
@@ -196,83 +249,69 @@ static char *string_literal_end(char *p) {
   return p;
 }
 
-static Token *read_string_literal(char *start, char *quote) {
-  char *end = string_literal_end(quote + 1);
-  char *buf = calloc(end - quote, sizeof(char));
+// Decode a string literal body into the byte width of `basety`.
+static char *decode_string_literal(char *quote, char *end, Type *basety,
+                                   int *out_len) {
   int len = 0;
 
-  for (char *p = quote + 1; p < end;) {
-    if (*p == '\\') {
-      buf[len++] = read_escaped_char(p + 1, &p);
-    } else
-      buf[len++] = *p++;
+  if (basety->size == 1) {
+    char *buf = calloc(end - quote + 1, sizeof(char));
+    for (char *p = quote + 1; p < end;) {
+      if (*p == '\\')
+        buf[len++] = read_escaped_char(p + 1, &p);
+      else
+        buf[len++] = *p++;
+    }
+    *out_len = len;
+    return buf;
   }
 
-  Token *tok = new_token(TK_STR, start, end + 1);
-  tok->ty = array_of(ty_char, len + 1);
-  tok->str = buf;
-  return tok;
-}
+  if (basety->size == 2) {
+    uint16_t *buf = calloc(end - quote + 1, sizeof(uint16_t));
+    for (char *p = quote + 1; p < end;) {
+      if (*p == '\\') {
+        buf[len++] = read_escaped_char(p + 1, &p);
+        continue;
+      }
 
-// Read a UTF-8-encoded string literal and transcode it in UTF-16.
-//
-// UTF-16 is yet another variable-width encoding for Unicode. Code
-// points smaller than U+10000 are encoded in 2 bytes. Code points
-// equal to or larger than that are encoded in 4 bytes. Each 2 bytes
-// in the 4 byte sequence is called "surrogate", and a 4 byte sequence
-// is called a "surrogate pair".
-static Token *read_utf16_string_literal(char *start, char *quote) {
-  char *end = string_literal_end(quote + 1);
-  uint16_t *buf = calloc(end - start, sizeof(uint16_t));
-  int len = 0;
-
-  for (char *p = quote + 1; p < end;) {
-    if (*p == '\\') {
-      buf[len++] = read_escaped_char(p + 1, &p);
-      continue;
+      uint32_t c = utf8_decode(&p, p);
+      if (c < 0x10000) {
+        buf[len++] = c;
+      } else {
+        c -= 0x10000;
+        buf[len++] = 0xd800 + ((c >> 10) & 0x3ff);
+        buf[len++] = 0xdc00 + (c & 0x3ff);
+      }
     }
-
-    uint32_t c = utf8_decode(&p, p);
-    if (c < 0x10000) {
-      // Encode a code point in 2 bytes.
-      buf[len++] = c;
-    } else {
-      // Encode a code point in 4 bytes.
-      c -= 0x10000;
-      buf[len++] = 0xd800 + ((c >> 10) & 0x3ff);
-      buf[len++] = 0xdc00 + (c & 0x3ff);
-    }
+    *out_len = len;
+    return (char *)buf;
   }
 
-  Token *tok = new_token(TK_STR, start, end + 1);
-  tok->ty = array_of(ty_ushort, len + 1);
-  tok->str = (char *)buf;
-  return tok;
-}
-
-// Read a UTF-8-encoded string literal and transcode it in UTF-32.
-//
-// UTF-32 is a fixed-width encoding for Unicode. Each code point is
-// encoded in 4 bytes.
-static Token *read_utf32_string_literal(char *start, char *quote, Type *ty) {
-  char *end = string_literal_end(quote + 1);
-  uint32_t *buf = calloc(end - quote, sizeof(uint32_t));
-  int len = 0;
-
+  uint32_t *buf = calloc(end - quote + 1, sizeof(uint32_t));
   for (char *p = quote + 1; p < end;) {
     if (*p == '\\')
       buf[len++] = read_escaped_char(p + 1, &p);
     else
       buf[len++] = utf8_decode(&p, p);
   }
+  *out_len = len;
+  return (char *)buf;
+}
 
-  Token *tok = new_token(TK_STR, start, end + 1);
-  tok->ty = array_of(ty, len + 1);
-  tok->str = (char *)buf;
+static Token *read_string_literal(TokenArray *tokens, char *start, char *quote,
+                                  Type *basety) {
+  char *end = string_literal_end(quote + 1);
+  int len;
+  char *buf = decode_string_literal(quote, end, basety, &len);
+
+  Token *tok = push_token(tokens, TK_STR, start, end + 1);
+  tok->ty = array_of(basety, len + 1);
+  tok->str = buf;
   return tok;
 }
 
-static Token *read_char_literal(char *start, char *quote, Type *ty) {
+static Token *read_char_literal(TokenArray *tokens, char *start, char *quote,
+                                Type *ty) {
   char *p = quote + 1;
   if (*p == '\0')
     error_at(start, "unclosed char literal");
@@ -287,7 +326,7 @@ static Token *read_char_literal(char *start, char *quote, Type *ty) {
   if (!end)
     error_at(p, "unclosed char literal");
 
-  Token *tok = new_token(TK_NUM, start, end + 1);
+  Token *tok = push_token(tokens, TK_NUM, start, end + 1);
   tok->val = c;
   tok->ty = ty;
   return tok;
@@ -437,53 +476,49 @@ static void convert_number(Token *tok) {
   tok->ty = ty;
 }
 
-// Initialize line info for all tokens.
-static void add_line_numbers(Token *tok) {
-  if (!tok)
-    return;
-  char *p = current_file->contents;
+// Initialize line info for all tokens, including the EOF sentinel.
+static void add_line_numbers(TokenArray *tokens, DFile *file) {
+  char *p = file->contents;
   int n = 1;
-  char *filename = current_file->name;
+  char *filename = file->name;
   bool at_bol = true;
 
-  while (*p) {
-    if (p == tok->loc) {
-      tok->line_no = n;
-      tok->filename = filename;
-      tok = tok->next;
-      if (!tok)
-        break;
-    }
+  for (int i = 0; i < tokens->len; i++) {
+    Token *tok = &tokens->data[i];
 
-    if (at_bol && *p == '#') {
-      p++;
-      while (isspace(*p))
+    while (*p && p < tok->loc) {
+      if (at_bol && *p == '#') {
         p++;
-      if (isdigit(*p)) {
-        n = strtol(p, &p, 10) - 1;
-        while (isspace(*p))
+        while (isspace((unsigned char)*p))
           p++;
-        if (*p == '"') {
-          char *start = p + 1;
-          p++;
-          while (*p && *p != '"' && *p != '\n')
+        if (isdigit((unsigned char)*p)) {
+          n = strtol(p, &p, 10) - 1;
+          while (isspace((unsigned char)*p))
             p++;
-          filename = strndup(start, p - start);
+          if (*p == '"') {
+            char *start = p + 1;
+            p++;
+            while (*p && *p != '"' && *p != '\n')
+              p++;
+            filename = strndup(start, p - start);
+          }
         }
+        while (*p && *p != '\n')
+          p++;
+        continue;
       }
-      while (*p && *p != '\n') {
-        p++;
+
+      if (*p == '\n') {
+        n++;
+        at_bol = true;
+      } else if (!isspace((unsigned char)*p)) {
+        at_bol = false;
       }
-      continue;
+      p++;
     }
 
-    if (*p == '\n') {
-      n++;
-      at_bol = true;
-    } else if (!isspace(*p)) {
-      at_bol = false;
-    }
-    p++;
+    tok->line_no = n;
+    tok->filename = filename;
   }
 }
 
@@ -579,96 +614,48 @@ void error(char *fmt, ...) {
   exit(1);
 }
 
-static struct {
-  TokenKind t;
-  char *s;
-} token_map[] = {
-#define XMACRO(a, b) {a, b},
-#include "tokens.h"
-#undef XMACRO
-    {TK__ALIGNOF, "__alignof__"},
-    {TK__ALIGNOF, "__alignof"},
-    {TK_CONST, "__const"},
-    {TK_CONST, "__const__"},
-    {TK_SIGNED, "__signed__"},
-    {TK_SIGNED, "__signed"},
-    {TK_TYPEOF, "__typeof__"},
-    {TK_TYPEOF, "__typeof"},
-    {TK_INLINE, "__inline__"},
-    {TK_INLINE, "__inline"},
-    {TK_VOLATILE, "__volatile__"},
-    {TK_VOLATILE, "__volatile"},
-    {TK__NORETURN, "__noreturn__"},
-    {TK_ASM, "__asm"},
-    {TK_ASM, "__asm__"},
-    {TK_RESTRICT, "__restrict"},
-    {TK_RESTRICT, "__restrict__"},
-    {TK_THREAD_LOCAL, "__thread"},
-    {TK___ATTRIBUTE__, "__attribute"},
-    {TK_EOF, "<EOF>"},
-    {TK_IDENT, "<IDENT>"},
-    {TK_PUNCT, "<PUNCT>"},
-    {TK_STR, "<STR>"},
-    {TK_NUM, "<NUM>"},
-};
-
 static char *token_to_str(TokenKind t) {
   for (int i = 0; i < sizeof(token_map) / sizeof(token_map[0]); i++) {
-    if (t == token_map[i].t)
-      return token_map[i].s;
+    if (t == token_map[i].kind)
+      return token_map[i].spelling;
   }
   return NULL;
 }
 
 static TokenKind str_to_kw(char *s, size_t len) {
   for (int i = 0; i < sizeof(token_map) / sizeof(token_map[0]); i++) {
-    if (strlen(token_map[i].s) == len && !strncmp(token_map[i].s, s, len)) {
-      return token_map[i].t;
+    if (strlen(token_map[i].spelling) == len &&
+        !strncmp(token_map[i].spelling, s, len)) {
+      return token_map[i].kind;
     }
   }
   return TK_EOF;
 }
 
-// Ensure that the current token is `op`
-Token *skip(Token *tok, char *op) {
-  if (!equal(tok, op))
-    error_tok(tok, "expected '%s'", op);
-  return tok->next;
-}
-
-Token *skip2(Token *tok, TokenKind tk) {
+// Ensure that the current token has kind `tk`.
+Token *skip(Token *tok, TokenKind tk) {
   if (tok->kind != tk) {
     error_tok(tok, "expected '%s'", token_to_str(tk));
   }
-  return tok->next;
+  return tok + 1;
 }
 
-bool consume(Token **rest, Token *tok, char *str) {
+bool consume(Token **rest, Token *tok, TokenKind tk) {
+  if (tok->kind == tk) {
+    *rest = tok + 1;
+    return true;
+  }
+  *rest = tok;
+  return false;
+}
+
+bool consume_str(Token **rest, Token *tok, char *str) {
   if (equal(tok, str)) {
-    *rest = tok->next;
+    *rest = tok + 1;
     return true;
   }
   *rest = tok;
   return false;
-}
-
-bool consume2(Token **rest, Token *tok, TokenKind tk) {
-  if (tk == tok->kind) {
-    *rest = tok->next;
-    return true;
-  }
-  *rest = tok;
-  return false;
-}
-
-Token *tokenize_string_literal(Token *tok, Type *basety) {
-  Token *t;
-  if (basety->size == 2)
-    t = read_utf16_string_literal(tok->loc, tok->loc);
-  else
-    t = read_utf32_string_literal(tok->loc, tok->loc, basety);
-  t->next = tok->next;
-  return t;
 }
 
 static void convert_ident_to_keyword(Token *tok) {
@@ -679,13 +666,11 @@ static void convert_ident_to_keyword(Token *tok) {
   }
 }
 
-static Token *tokenize(DFile *file) {
+static TokenArray tokenize(DFile *file) {
   current_file = file;
 
   char *p = file->contents;
-
-  Token head = {};
-  Token *cur = &head;
+  TokenArray tokens = {};
   bool at_bol = true;
 
   while (*p) {
@@ -731,94 +716,94 @@ static Token *tokenize(DFile *file) {
         else
           break;
       }
-      cur = cur->next = new_token(TK_NUM, start, p);
-      convert_number(cur);
+      Token *tok = push_token(&tokens, TK_NUM, start, p);
+      convert_number(tok);
       continue;
     }
 
     if (*p == '"') {
-      cur = cur->next = read_string_literal(p, p);
-      p += cur->len;
+      Token *tok = read_string_literal(&tokens, p, p, ty_char);
+      p += tok->len;
       continue;
     }
 
     // UTF-8 string literal
     if (str_startswith(p, "u8\"")) {
-      cur = cur->next = read_string_literal(p, p + 2);
-      p += cur->len;
+      Token *tok = read_string_literal(&tokens, p, p + 2, ty_char);
+      p += tok->len;
       continue;
     }
 
     // UTF-16 string literal
     if (str_startswith(p, "u\"")) {
-      cur = cur->next = read_utf16_string_literal(p, p + 1);
-      p += cur->len;
+      Token *tok = read_string_literal(&tokens, p, p + 1, ty_ushort);
+      p += tok->len;
       continue;
     }
 
     // Wide string literal
     if (str_startswith(p, "L\"")) {
-      cur = cur->next = read_utf32_string_literal(p, p + 1, ty_int);
-      p += cur->len;
+      Token *tok = read_string_literal(&tokens, p, p + 1, ty_int);
+      p += tok->len;
       continue;
     }
 
     // UTF-32 string literal
     if (str_startswith(p, "U\"")) {
-      cur = cur->next = read_utf32_string_literal(p, p + 1, ty_uint);
-      p += cur->len;
+      Token *tok = read_string_literal(&tokens, p, p + 1, ty_uint);
+      p += tok->len;
       continue;
     }
 
     if (*p == '\'') {
-      cur = cur->next = read_char_literal(p, p, ty_int);
-      cur->val = (char)cur->val;
-      p += cur->len;
+      Token *tok = read_char_literal(&tokens, p, p, ty_int);
+      tok->val = (char)tok->val;
+      p += tok->len;
       continue;
     }
 
     // UTF-16 character literal
     if (str_startswith(p, "u'")) {
-      cur = cur->next = read_char_literal(p, p + 1, ty_ushort);
-      cur->val &= 0xffff;
-      p += cur->len;
+      Token *tok = read_char_literal(&tokens, p, p + 1, ty_ushort);
+      tok->val &= 0xffff;
+      p += tok->len;
       continue;
     }
 
     // Wide character literal
     if (str_startswith(p, "L'")) {
-      cur = cur->next = read_char_literal(p, p + 1, ty_int);
-      p += cur->len;
+      Token *tok = read_char_literal(&tokens, p, p + 1, ty_int);
+      p += tok->len;
       continue;
     }
 
     // UTF-32 character literal
     if (str_startswith(p, "U'")) {
-      cur = cur->next = read_char_literal(p, p + 1, ty_uint);
-      p += cur->len;
+      Token *tok = read_char_literal(&tokens, p, p + 1, ty_uint);
+      p += tok->len;
       continue;
     }
 
     int ident_len = read_ident(p);
     if (ident_len) {
-      cur = cur->next = new_token(TK_IDENT, p, p + ident_len);
-      convert_ident_to_keyword(cur);
-      p += cur->len;
+      Token *tok = push_token(&tokens, TK_IDENT, p, p + ident_len);
+      convert_ident_to_keyword(tok);
+      p += tok->len;
       continue;
     }
 
-    int punct_len = read_punct(p);
+    int punct_len;
+    TokenKind punct_kind = read_punct(p, &punct_len);
     if (punct_len) {
-      cur = cur->next = new_token(TK_PUNCT, p, p + punct_len);
-      p += cur->len;
+      push_token(&tokens, punct_kind, p, p + punct_len);
+      p += punct_len;
       continue;
     }
 
     error_at(p, "invalid token");
   }
-  cur = cur->next = new_token(TK_EOF, p, p);
-  add_line_numbers(head.next);
-  return head.next;
+  push_token(&tokens, TK_EOF, p, p);
+  return tokens;
 }
 
 DFile *new_file(char *name, char *contents) {
@@ -836,8 +821,17 @@ typedef enum {
   STR_WIDE,
 } StringKind;
 
+static char *string_quote(Token *tok) {
+  char *p = tok->loc;
+  if (*p == '"')
+    return p;
+  if (p[0] == 'u' && p[1] == '8')
+    return p + 2;
+  return p + 1;
+}
+
 static StringKind getStringKind(Token *tok) {
-  if (!strcmp(tok->loc, "u8"))
+  if (tok->len >= 2 && tok->loc[0] == 'u' && tok->loc[1] == '8')
     return STR_UTF8;
 
   switch (tok->loc[0]) {
@@ -853,71 +847,82 @@ static StringKind getStringKind(Token *tok) {
   unreachable();
 }
 
-// Concatenate adjacent string literals into a single string literal
-// as per the C spec.
-static void join_adjacent_string_literals(Token *tok) {
+static void reencode_string_literal(Token *tok, Type *basety) {
+  char *quote = string_quote(tok);
+  char *end = tok->loc + tok->len - 1;
+  int len;
+  char *buf = decode_string_literal(quote, end, basety, &len);
+  free(tok->str);
+  tok->str = buf;
+  tok->ty = array_of(basety, len + 1);
+}
 
-  // First pass: If regular string literals are adjacent to wide
-  // string literals, regular string literals are converted to a wide
-  // type before concatenation. In this pass, we do the conversion.
-  for (Token *tok1 = tok; tok1->kind != TK_EOF;) {
-    if (tok1->kind != TK_STR || tok1->next->kind != TK_STR) {
-      tok1 = tok1->next;
+// Convert narrow literals in a string group to its widest type, then
+// concatenate the group into its first token.
+static void join_string_literal_group(Token *group, int count) {
+  StringKind kind = STR_NONE;
+  Type *basety = group[0].ty->base;
+
+  for (int i = 0; i < count; i++) {
+    StringKind k = getStringKind(&group[i]);
+    if (k == STR_NONE)
       continue;
+
+    if (kind == STR_NONE) {
+      kind = k;
+      basety = group[i].ty->base;
+    } else if (kind != k) {
+      error_tok(&group[i],
+                "unsupported non-standard concatenation of string literals");
     }
-
-    StringKind kind = getStringKind(tok1);
-    Type *basety = tok1->ty->base;
-
-    for (Token *t = tok1->next; t->kind == TK_STR; t = t->next) {
-      StringKind k = getStringKind(t);
-      if (kind == STR_NONE) {
-        kind = k;
-        basety = t->ty->base;
-      } else if (k != STR_NONE && kind != k) {
-        error_tok(t,
-                  "unsupported non-standard concatenation of string literals");
-      }
-    }
-
-    if (basety->size > 1)
-      for (Token *t = tok1; t->kind == TK_STR; t = t->next)
-        if (t->ty->base->size == 1)
-          *t = *tokenize_string_literal(t, basety);
-
-    while (tok1->kind == TK_STR)
-      tok1 = tok1->next;
   }
 
-  // Second pass: concatenate adjacent string literals.
-  for (Token *tok1 = tok; tok1->kind != TK_EOF;) {
-    if (tok1->kind != TK_STR || tok1->next->kind != TK_STR) {
-      tok1 = tok1->next;
-      continue;
+  if (basety->size > 1) {
+    for (int i = 0; i < count; i++) {
+      if (group[i].ty->base->size == 1)
+        reencode_string_literal(&group[i], basety);
     }
-
-    Token *tok2 = tok1->next;
-    while (tok2->kind == TK_STR)
-      tok2 = tok2->next;
-
-    int len = tok1->ty->array_len;
-    for (Token *t = tok1->next; t != tok2; t = t->next)
-      len = len + t->ty->array_len - 1;
-
-    char *buf = calloc(len, tok1->ty->base->size);
-
-    int i = 0;
-    for (Token *t = tok1; t != tok2; t = t->next) {
-      memcpy(buf + i, t->str, t->ty->size);
-      i = i + t->ty->size - t->ty->base->size;
-    }
-
-    *tok1 = *copy_token(tok1);
-    tok1->ty = array_of(tok1->ty->base, len);
-    tok1->str = buf;
-    tok1->next = tok2;
-    tok1 = tok2;
   }
+
+  Type *base = group[0].ty->base;
+  int len = group[0].ty->array_len;
+  for (int i = 1; i < count; i++)
+    len += group[i].ty->array_len - 1;
+
+  char *buf = calloc(len, base->size);
+  int offset = 0;
+  for (int i = 0; i < count; i++) {
+    Token *tok = &group[i];
+    memcpy(buf + offset, tok->str, tok->ty->size);
+    offset += tok->ty->size - base->size;
+    free(tok->str);
+  }
+
+  group[0].ty = array_of(base, len);
+  group[0].str = buf;
+}
+
+// Concatenate adjacent string literals in place, compacting the array.
+static void join_adjacent_string_literals(TokenArray *tokens) {
+  int write = 0;
+
+  for (int read = 0; read < tokens->len;) {
+    if (tokens->data[read].kind == TK_STR &&
+        read + 1 < tokens->len &&
+        tokens->data[read + 1].kind == TK_STR) {
+      int end = read + 2;
+      while (end < tokens->len && tokens->data[end].kind == TK_STR)
+        end++;
+
+      join_string_literal_group(&tokens->data[read], end - read);
+      tokens->data[write++] = tokens->data[read];
+      read = end;
+    } else {
+      tokens->data[write++] = tokens->data[read++];
+    }
+  }
+
+  tokens->len = write;
 }
 
 Token *tokenize_file(char *path) {
@@ -938,7 +943,12 @@ Token *tokenize_file(char *path) {
 
   DFile *file = new_file(path, p);
 
-  Token *tok = tokenize(file);
-  join_adjacent_string_literals(tok);
-  return tok;
+  TokenArray tokens = tokenize(file);
+  add_line_numbers(&tokens, file);
+  join_adjacent_string_literals(&tokens);
+
+  Token *data = realloc(tokens.data, tokens.len * sizeof(Token));
+  if (data)
+    tokens.data = data;
+  return tokens.data;
 }

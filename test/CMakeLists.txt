@@ -72,3 +72,14 @@ endfunction()
 _dcc_add_test_suite(stage1 dcc)
 _dcc_add_test_suite(stage2 dcc_stage2)
 _dcc_add_test_suite(stage3 dcc_stage3)
+
+add_executable(lexer_test tokenizer.c)
+target_link_libraries(lexer_test PRIVATE dcc_core)
+
+add_test(
+    NAME stage1/lexer
+    COMMAND "$<TARGET_FILE:lexer_test>"
+        "${CMAKE_CURRENT_SOURCE_DIR}/lexer-input.txt"
+)
+set_tests_properties(stage1/lexer PROPERTIES LABELS stage1)
+add_dependencies(test_stage1 lexer_test)

@@ -60,44 +60,44 @@ typedef struct {
 typedef enum {
   TK_EOF,   // End-of-file markers
   TK_IDENT, // Identifiers
-  TK_PUNCT, // Punctuators
   TK_STR,   // String literals
   TK_NUM,   // Numeric literals
 
 #define XMACRO(kw, str) kw,
+#define PMACRO(punct, str) punct,
 #include "tokens.h"
 #undef XMACRO
+#undef PMACRO
 
 } TokenKind;
 
 struct Token {
   TokenKind kind;
-  char *loc; // token location
   int len;
+  char *loc; // token location
   Type *ty; // TK_NUM or TK_STR
+  DFile *file; // Source location
+  char *filename;
+  int line_no;
   union {
     char *str;
     uint64_t val;     // TK_NUM
     long double fval; // TK_NUM
   };
-  DFile *file; // Source location
-  int line_no;
-  char *filename;
-  Token *next;
 };
 
 bool equal(Token *tok, char *op);
-bool consume(Token **rest, Token *tok, char *str);
-bool consume2(Token **rest, Token *tok, TokenKind tk);
-Token *skip(Token *tok, char *op);
-Token *skip2(Token *tok, TokenKind tk);
+bool consume(Token **rest, Token *tok, TokenKind tk);
+bool consume_str(Token **rest, Token *tok, char *str);
+Token *skip(Token *tok, TokenKind tk);
 
 noreturn void error(char *fmt, ...);
 noreturn void error_tok(Token *tok, char *fmt, ...);
 noreturn void error_at(char *loc, char *fmt, ...);
 void warn_tok(Token *tok, char *fmt, ...);
 
-Token *tokenize_string_literal(Token *tok, Type *basety);
+// Tokenize the file and return a stable, contiguous array of tokens terminated
+// by a TK_EOF token. Returns NULL if the file cannot be read.
 Token *tokenize_file(char *path);
 
 #ifdef unreachable

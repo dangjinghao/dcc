@@ -1,0 +1,7 @@
+>>= >> > ...
+if ifx
+"ab" "cd";
+"hi" L"yo"
+before_marker
+# 77 "marker.c"
+after_marker

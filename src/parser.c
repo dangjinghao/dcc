@@ -359,10 +359,9 @@ static char *new_unique_name(void) {
 
 static Obj *new_anon_gvar(Type *ty) { return new_gvar(new_unique_name(), ty); }
 
-static Obj *new_string_literal(char *p, Type *ty) {
+static Obj *new_string_literal(char *p, Type *ty, Token *tok) {
   Obj *var = new_anon_gvar(ty);
-  Token *fake_tok = calloc(1, sizeof(Token));
-  var->init = new_string_literal_initializer(ty, p, fake_tok);
+  var->init = new_string_literal_initializer(ty, p, tok);
   return var;
 }
 
@@ -459,21 +458,21 @@ static Type *declspec(Token **rest, Token *tok, VarAttr *attr) {
               1)
         error_tok(tok, "typedef may not be used together with static,"
                        " extern, inline, __thread or _Thread_local");
-      tok = tok->next;
+      tok++;
       continue;
     }
 
     // These keywords are recognized but ignored.
-    if (consume2(&tok, tok, TK_CONST) || consume2(&tok, tok, TK_VOLATILE) ||
-        consume2(&tok, tok, TK_AUTO) || consume2(&tok, tok, TK_REGISTER) ||
-        consume2(&tok, tok, TK_RESTRICT) || consume2(&tok, tok, TK__NORETURN))
+    if (consume(&tok, tok, TK_CONST) || consume(&tok, tok, TK_VOLATILE) ||
+        consume(&tok, tok, TK_AUTO) || consume(&tok, tok, TK_REGISTER) ||
+        consume(&tok, tok, TK_RESTRICT) || consume(&tok, tok, TK__NORETURN))
       continue;
 
     if (tok->kind == TK__ATOMIC) {
-      tok = tok->next;
-      if (equal(tok, "(")) {
-        ty = typename(&tok, tok->next);
-        tok = skip(tok, ")");
+      tok++;
+      if (tok->kind == TK_LPAREN) {
+        ty = typename(&tok, tok + 1);
+        tok = skip(tok, TK_RPAREN);
       }
       is_atomic = true;
       continue;
@@ -482,13 +481,13 @@ static Type *declspec(Token **rest, Token *tok, VarAttr *attr) {
     if (tok->kind == TK_ALIGNAS) {
       if (!attr)
         error_tok(tok, "_Alignas is not allowed in this context");
-      tok = skip(tok->next, "(");
+      tok = skip(tok + 1, TK_LPAREN);
 
       if (is_typename(tok))
         attr->align = typename(&tok, tok)->align;
       else
         attr->align = const_expr(&tok, tok);
-      tok = skip(tok, ")");
+      tok = skip(tok, TK_RPAREN);
       continue;
     }
 
@@ -500,16 +499,16 @@ static Type *declspec(Token **rest, Token *tok, VarAttr *attr) {
         break;
 
       if (tok->kind == TK_STRUCT) {
-        ty = struct_decl(&tok, tok->next);
+        ty = struct_decl(&tok, tok + 1);
       } else if (tok->kind == TK_UNION) {
-        ty = union_decl(&tok, tok->next);
+        ty = union_decl(&tok, tok + 1);
       } else if (tok->kind == TK_ENUM) {
-        ty = enum_specifier(&tok, tok->next);
+        ty = enum_specifier(&tok, tok + 1);
       } else if (tok->kind == TK_TYPEOF) {
-        ty = typeof_specifier(&tok, tok->next);
+        ty = typeof_specifier(&tok, tok + 1);
       } else {
         ty = ty2;
-        tok = tok->next;
+        tok++;
       }
       if (is_agg_type(ty) && is_atomic) {
         error_tok(tok, "Unsupported feature: atomic aggregate declaration");
@@ -604,7 +603,7 @@ static Type *declspec(Token **rest, Token *tok, VarAttr *attr) {
       error_tok(tok, "invalid type");
     }
 
-    tok = tok->next;
+    tok++;
   }
 
   if (is_atomic) {
@@ -619,8 +618,8 @@ static Type *declspec(Token **rest, Token *tok, VarAttr *attr) {
 // func-params = ("void" | param ("," param)* ("," "...")?)? ")"
 // param       = declspec declarator attribute
 static Type *func_params(Token **rest, Token *tok, Type *ty) {
-  if (tok->kind == TK_VOID && equal(tok->next, ")")) {
-    *rest = tok->next->next;
+  if (tok->kind == TK_VOID && tok[1].kind == TK_RPAREN) {
+    *rest = tok + 2;
     return func_type(ty);
   }
 
@@ -628,14 +627,14 @@ static Type *func_params(Token **rest, Token *tok, Type *ty) {
   Type *cur = &head;
   bool is_variadic = false;
 
-  while (!equal(tok, ")")) {
+  while (tok->kind != TK_RPAREN) {
     if (cur != &head)
-      tok = skip(tok, ",");
+      tok = skip(tok, TK_COMMA);
 
-    if (equal(tok, "...")) {
+    if (tok->kind == TK_ELLIPSIS) {
       is_variadic = true;
-      tok = tok->next;
-      skip(tok, ")");
+      tok++;
+      skip(tok, TK_RPAREN);
       break;
     }
 
@@ -659,7 +658,7 @@ static Type *func_params(Token **rest, Token *tok, Type *ty) {
   ty = func_type(ty);
   ty->params = head.next;
   ty->is_variadic = is_variadic;
-  *rest = tok->next;
+  *rest = tok + 1;
   return ty;
 }
 
@@ -667,15 +666,15 @@ static Type *func_params(Token **rest, Token *tok, Type *ty) {
 // type-suffix
 static Type *array_dimensions(Token **rest, Token *tok, Type *ty) {
   while (tok->kind == TK_STATIC || tok->kind == TK_RESTRICT)
-    tok = tok->next;
+    tok++;
 
-  if (equal(tok, "]")) {
-    ty = type_suffix(rest, tok->next, ty);
+  if (tok->kind == TK_RBRACKET) {
+    ty = type_suffix(rest, tok + 1, ty);
     return array_of(ty, -1);
   }
 
   Node *expr = conditional(&tok, tok);
-  tok = skip(tok, "]");
+  tok = skip(tok, TK_RBRACKET);
   ty = type_suffix(rest, tok, ty);
 
   if (ty->kind == TY_VLA || !is_const_expr(expr))
@@ -687,11 +686,11 @@ static Type *array_dimensions(Token **rest, Token *tok, Type *ty) {
 //             | "[" array-dimensions
 //             | ε
 static Type *type_suffix(Token **rest, Token *tok, Type *ty) {
-  if (equal(tok, "("))
-    return func_params(rest, tok->next, ty);
+  if (tok->kind == TK_LPAREN)
+    return func_params(rest, tok + 1, ty);
 
-  if (equal(tok, "["))
-    return array_dimensions(rest, tok->next, ty);
+  if (tok->kind == TK_LBRACKET)
+    return array_dimensions(rest, tok + 1, ty);
 
   *rest = tok;
   return ty;
@@ -699,11 +698,11 @@ static Type *type_suffix(Token **rest, Token *tok, Type *ty) {
 
 // pointers = ("*" ("const" | "volatile" | "restrict")*)*
 static Type *pointers(Token **rest, Token *tok, Type *ty) {
-  while (consume(&tok, tok, "*")) {
+  while (consume(&tok, tok, TK_STAR)) {
     ty = pointer_to(ty);
     while (tok->kind == TK_CONST || tok->kind == TK_VOLATILE ||
            tok->kind == TK_RESTRICT)
-      tok = tok->next;
+      tok++;
   }
   *rest = tok;
   return ty;
@@ -714,13 +713,13 @@ static Type *pointers(Token **rest, Token *tok, Type *ty) {
 static Type *declarator(Token **rest, Token *tok, Type *ty) {
   ty = pointers(&tok, tok, ty);
 
-  if (equal(tok, "(")) {
+  if (tok->kind == TK_LPAREN) {
     Token *start = tok;
     Type dummy = {};
-    declarator(&tok, start->next, &dummy);
-    tok = skip(tok, ")");
+    declarator(&tok, start + 1, &dummy);
+    tok = skip(tok, TK_RPAREN);
     ty = type_suffix(rest, tok, ty);
-    return declarator(&tok, start->next, ty);
+    return declarator(&tok, start + 1, ty);
   }
 
   Token *name = NULL;
@@ -728,7 +727,7 @@ static Type *declarator(Token **rest, Token *tok, Type *ty) {
 
   if (tok->kind == TK_IDENT) {
     name = tok;
-    tok = tok->next;
+    tok++;
   }
 
   ty = type_suffix(rest, tok, ty);
@@ -741,13 +740,13 @@ static Type *declarator(Token **rest, Token *tok, Type *ty) {
 static Type *abstract_declarator(Token **rest, Token *tok, Type *ty) {
   ty = pointers(&tok, tok, ty);
 
-  if (equal(tok, "(")) {
+  if (tok->kind == TK_LPAREN) {
     Token *start = tok;
     Type dummy = {};
-    abstract_declarator(&tok, start->next, &dummy);
-    tok = skip(tok, ")");
+    abstract_declarator(&tok, start + 1, &dummy);
+    tok = skip(tok, TK_RPAREN);
     ty = type_suffix(rest, tok, ty);
-    return abstract_declarator(&tok, start->next, ty);
+    return abstract_declarator(&tok, start + 1, ty);
   }
 
   return type_suffix(rest, tok, ty);
@@ -760,17 +759,18 @@ static Type *typename(Token **rest, Token *tok) {
 }
 
 static bool is_end(Token *tok) {
-  return equal(tok, "}") || (equal(tok, ",") && equal(tok->next, "}"));
+  return tok->kind == TK_RBRACE ||
+         (tok->kind == TK_COMMA && tok[1].kind == TK_RBRACE);
 }
 
 static bool consume_end(Token **rest, Token *tok) {
-  if (equal(tok, "}")) {
-    *rest = tok->next;
+  if (tok->kind == TK_RBRACE) {
+    *rest = tok + 1;
     return true;
   }
 
-  if (equal(tok, ",") && equal(tok->next, "}")) {
-    *rest = tok->next->next;
+  if (tok->kind == TK_COMMA && tok[1].kind == TK_RBRACE) {
+    *rest = tok + 2;
     return true;
   }
 
@@ -788,10 +788,10 @@ static Type *enum_specifier(Token **rest, Token *tok) {
   Token *tag = NULL;
   if (tok->kind == TK_IDENT) {
     tag = tok;
-    tok = tok->next;
+    tok++;
   }
 
-  if (tag && !equal(tok, "{")) {
+  if (tag && tok->kind != TK_LBRACE) {
     Type *ty = find_tag(tag);
     if (!ty)
       error_tok(tag, "unknown enum type");
@@ -801,20 +801,20 @@ static Type *enum_specifier(Token **rest, Token *tok) {
     return ty;
   }
 
-  tok = skip(tok, "{");
+  tok = skip(tok, TK_LBRACE);
 
   // Read an enum-list.
   int i = 0;
   int val = 0;
   while (!consume_end(rest, tok)) {
     if (i++ > 0)
-      tok = skip(tok, ",");
+      tok = skip(tok, TK_COMMA);
 
     char *name = get_ident(tok);
-    tok = tok->next;
+    tok++;
 
-    if (equal(tok, "="))
-      val = const_expr(&tok, tok->next);
+    if (tok->kind == TK_ASSIGN)
+      val = const_expr(&tok, tok + 1);
 
     VarScope *sc = push_scope(name);
     sc->enum_ty = ty;
@@ -828,7 +828,7 @@ static Type *enum_specifier(Token **rest, Token *tok) {
 
 // typeof-specifier = "(" (expr | typename) ")"
 static Type *typeof_specifier(Token **rest, Token *tok) {
-  tok = skip(tok, "(");
+  tok = skip(tok, TK_LPAREN);
 
   Type *ty;
   if (is_typename(tok)) {
@@ -838,7 +838,7 @@ static Type *typeof_specifier(Token **rest, Token *tok) {
     add_type(node, true);
     ty = node->ty;
   }
-  *rest = skip(tok, ")");
+  *rest = skip(tok, TK_RPAREN);
   return ty;
 }
 
@@ -870,7 +870,7 @@ static Node *new_alloca(Node *sz) {
 // (asm-labels | attribute)*
 static Token *after_declaration(Token *tok, Obj *var) {
   while (true) {
-    if (consume2(&tok, tok, TK_ASM)) {
+    if (consume(&tok, tok, TK_ASM)) {
       tok = parse_asm_label(tok, var);
       continue;
     } else if (tok->kind == TK___ATTRIBUTE__) {
@@ -892,9 +892,9 @@ static Node *declaration(Token **rest, Token *tok, Type *basety, VarAttr *attr,
   Node *cur = &head;
   bool first = true;
 
-  while (!equal(tok, ";")) {
+  while (tok->kind != TK_SEMICOLON) {
     if (!first)
-      tok = skip(tok, ",");
+      tok = skip(tok, TK_COMMA);
     first = false;
 
     Type *ty = declarator(&tok, tok, basety);
@@ -932,8 +932,8 @@ static Node *declaration(Token **rest, Token *tok, Type *basety, VarAttr *attr,
       Obj *var = new_anon_gvar(ty);
       tok = after_declaration(tok, var);
       push_scope(get_ident(ty->name))->var = var;
-      if (equal(tok, "="))
-        gvar_initializer(&tok, tok->next, var);
+      if (tok->kind == TK_ASSIGN)
+        gvar_initializer(&tok, tok + 1, var);
       continue;
     }
 
@@ -945,7 +945,7 @@ static Node *declaration(Token **rest, Token *tok, Type *basety, VarAttr *attr,
     cur = cur->next = new_unary(ND_EXPR_STMT, seq, tok);
 
     if (ty->kind == TY_VLA) {
-      if (equal(tok, "="))
+      if (tok->kind == TK_ASSIGN)
         error_tok(tok, "variable-sized object may not be initialized");
 
       Obj *var = new_lvar(get_ident(ty->name), ty);
@@ -963,8 +963,8 @@ static Node *declaration(Token **rest, Token *tok, Type *basety, VarAttr *attr,
     if (attr && attr->align)
       var->align = attr->align;
 
-    if (equal(tok, "=")) {
-      Node *expr = lvar_initializer(&tok, tok->next, var);
+    if (tok->kind == TK_ASSIGN) {
+      Node *expr = lvar_initializer(&tok, tok + 1, var);
       cur = cur->next = new_unary(ND_EXPR_STMT, expr, tok);
     }
 
@@ -976,14 +976,14 @@ static Node *declaration(Token **rest, Token *tok, Type *basety, VarAttr *attr,
 
   Node *node = new_node(ND_BLOCK, tok);
   node->body = head.next;
-  *rest = skip(tok, ";");
+  *rest = skip(tok, TK_SEMICOLON);
   return node;
 }
 
 static Token *skip_excess_element(Token *tok) {
-  if (equal(tok, "{")) {
-    tok = skip_excess_element(tok->next);
-    return skip(tok, "}");
+  if (tok->kind == TK_LBRACE) {
+    tok = skip_excess_element(tok + 1);
+    return skip(tok, TK_RBRACE);
   }
 
   assign(&tok, tok);
@@ -1021,7 +1021,7 @@ static void string_initializer(Token **rest, Token *tok, Initializer *init) {
     unreachable();
   }
 
-  *rest = tok->next;
+  *rest = tok + 1;
 }
 
 // array-designator = "[" const-expr "]"
@@ -1051,12 +1051,12 @@ static void string_initializer(Token **rest, Token *tok, Initializer *init) {
 // The above initializer sets x.c to 5.
 static void array_designator(Token **rest, Token *tok, Type *ty, int *begin,
                              int *end) {
-  *begin = const_expr(&tok, tok->next);
+  *begin = const_expr(&tok, tok + 1);
   if (*begin >= ty->array_len)
     error_tok(tok, "array designator index exceeds array bounds");
 
-  if (equal(tok, "...")) {
-    *end = const_expr(&tok, tok->next);
+  if (tok->kind == TK_ELLIPSIS) {
+    *end = const_expr(&tok, tok + 1);
     if (*end >= ty->array_len)
       error_tok(tok, "array designator index exceeds array bounds");
     if (*end < *begin)
@@ -1065,13 +1065,13 @@ static void array_designator(Token **rest, Token *tok, Type *ty, int *begin,
     *end = *begin;
   }
 
-  *rest = skip(tok, "]");
+  *rest = skip(tok, TK_RBRACKET);
 }
 
 // struct-designator = "." ident
 static Member *struct_designator(Token **rest, Token *tok, Type *ty) {
   Token *start = tok;
-  tok = skip(tok, ".");
+  tok = skip(tok, TK_DOT);
   if (tok->kind != TK_IDENT)
     error_tok(tok, "expected a field designator");
 
@@ -1088,7 +1088,7 @@ static Member *struct_designator(Token **rest, Token *tok, Type *ty) {
     // Regular struct member
     if (mem->name->len == tok->len &&
         !strncmp(mem->name->loc, tok->loc, tok->len)) {
-      *rest = tok->next;
+      *rest = tok + 1;
       return mem;
     }
   }
@@ -1098,7 +1098,7 @@ static Member *struct_designator(Token **rest, Token *tok, Type *ty) {
 
 // designation = ("[" const-expr "]" | "." ident)* "="? initializer
 static void designation(Token **rest, Token *tok, Initializer *init) {
-  if (equal(tok, "[")) {
+  if (tok->kind == TK_LBRACKET) {
     if (init->ty->kind != TY_ARRAY)
       error_tok(tok, "array index in non-array initializer");
 
@@ -1112,7 +1112,7 @@ static void designation(Token **rest, Token *tok, Initializer *init) {
     return;
   }
 
-  if (equal(tok, ".") && init->ty->kind == TY_STRUCT) {
+  if (tok->kind == TK_DOT && init->ty->kind == TY_STRUCT) {
     Member *mem = struct_designator(&tok, tok, init->ty);
     designation(&tok, tok, init->children[mem->idx]);
     init->expr = NULL;
@@ -1120,18 +1120,18 @@ static void designation(Token **rest, Token *tok, Initializer *init) {
     return;
   }
 
-  if (equal(tok, ".") && init->ty->kind == TY_UNION) {
+  if (tok->kind == TK_DOT && init->ty->kind == TY_UNION) {
     Member *mem = struct_designator(&tok, tok, init->ty);
     init->mem = mem;
     designation(rest, tok, init->children[mem->idx]);
     return;
   }
 
-  if (equal(tok, "."))
+  if (tok->kind == TK_DOT)
     error_tok(tok, "field name not in struct or union initializer");
 
-  if (equal(tok, "="))
-    tok = tok->next;
+  if (tok->kind == TK_ASSIGN)
+    tok++;
   initializer2(rest, tok, init);
 }
 
@@ -1146,14 +1146,14 @@ static int count_array_init_elements(Token *tok, Type *ty) {
 
   while (!consume_end(&tok, tok)) {
     if (!first)
-      tok = skip(tok, ",");
+      tok = skip(tok, TK_COMMA);
     first = false;
 
-    if (equal(tok, "[")) {
-      i = const_expr(&tok, tok->next);
-      if (equal(tok, "..."))
-        i = const_expr(&tok, tok->next);
-      tok = skip(tok, "]");
+    if (tok->kind == TK_LBRACKET) {
+      i = const_expr(&tok, tok + 1);
+      if (tok->kind == TK_ELLIPSIS)
+        i = const_expr(&tok, tok + 1);
+      tok = skip(tok, TK_RBRACKET);
       designation(&tok, tok, dummy);
     } else {
       initializer2(&tok, tok, dummy);
@@ -1167,7 +1167,7 @@ static int count_array_init_elements(Token *tok, Type *ty) {
 
 // array-initializer1 = "{" initializer ("," initializer)* ","? "}"
 static void array_initializer1(Token **rest, Token *tok, Initializer *init) {
-  tok = skip(tok, "{");
+  tok = skip(tok, TK_LBRACE);
 
   if (init->is_flexible) {
     int len = count_array_init_elements(tok, init->ty);
@@ -1183,10 +1183,10 @@ static void array_initializer1(Token **rest, Token *tok, Initializer *init) {
 
   for (int i = 0; !consume_end(rest, tok); i++) {
     if (!first)
-      tok = skip(tok, ",");
+      tok = skip(tok, TK_COMMA);
     first = false;
 
-    if (equal(tok, "[")) {
+    if (tok->kind == TK_LBRACKET) {
       int begin, end;
       array_designator(&tok, tok, init->ty, &begin, &end);
 
@@ -1216,15 +1216,16 @@ static void array_initializer2(Token **rest, Token *tok, Initializer *init,
   for (; i < init->ty->array_len && !is_end(tok); i++) {
     Token *start = tok;
     if (i > 0)
-      tok = skip(tok, ",");
+      tok = skip(tok, TK_COMMA);
 
     // Rewind comma so the caller's skip(",") can consume it naturally.
-    if (equal(tok, ",") && (equal(tok->next, "[") || equal(tok->next, "."))) {
+    if (tok->kind == TK_COMMA &&
+        (tok[1].kind == TK_LBRACKET || tok[1].kind == TK_DOT)) {
       *rest = tok;
       return;
     }
 
-    if (equal(tok, "[") || equal(tok, ".")) {
+    if (tok->kind == TK_LBRACKET || tok->kind == TK_DOT) {
       *rest = start;
       return;
     }
@@ -1236,17 +1237,17 @@ static void array_initializer2(Token **rest, Token *tok, Initializer *init,
 
 // struct-initializer1 = "{" initializer ("," initializer)* ","? "}"
 static void struct_initializer1(Token **rest, Token *tok, Initializer *init) {
-  tok = skip(tok, "{");
+  tok = skip(tok, TK_LBRACE);
 
   Member *mem = init->ty->members;
   bool first = true;
 
   while (!consume_end(rest, tok)) {
     if (!first)
-      tok = skip(tok, ",");
+      tok = skip(tok, TK_COMMA);
     first = false;
 
-    if (equal(tok, ".")) {
+    if (tok->kind == TK_DOT) {
       mem = struct_designator(&tok, tok, init->ty);
       designation(&tok, tok, init->children[mem->idx]);
       mem = mem->next;
@@ -1271,18 +1272,19 @@ static void struct_initializer2(Token **rest, Token *tok, Initializer *init,
     Token *start = tok;
 
     if (!first)
-      tok = skip(tok, ",");
+      tok = skip(tok, TK_COMMA);
     first = false;
 
     // When called from designation after a nested designated initializer
     // (e.g. .s.i = 2, .s.u.v = 1), the comma may already be at `tok`.
     // Rewind so the caller's skip(",") can consume it naturally.
-    if (equal(tok, ",") && (equal(tok->next, "[") || equal(tok->next, "."))) {
+    if (tok->kind == TK_COMMA &&
+        (tok[1].kind == TK_LBRACKET || tok[1].kind == TK_DOT)) {
       *rest = tok;
       return;
     }
 
-    if (equal(tok, "[") || equal(tok, ".")) {
+    if (tok->kind == TK_LBRACKET || tok->kind == TK_DOT) {
       *rest = start;
       return;
     }
@@ -1296,20 +1298,20 @@ static void union_initializer(Token **rest, Token *tok, Initializer *init) {
   // Unlike structs, union initializers take only one initializer,
   // and that initializes the first union member by default.
   // You can initialize other member using a designated initializer.
-  if (equal(tok, "{") && equal(tok->next, ".")) {
-    Member *mem = struct_designator(&tok, tok->next, init->ty);
+  if (tok->kind == TK_LBRACE && tok[1].kind == TK_DOT) {
+    Member *mem = struct_designator(&tok, tok + 1, init->ty);
     init->mem = mem;
     designation(&tok, tok, init->children[mem->idx]);
-    *rest = skip(tok, "}");
+    *rest = skip(tok, TK_RBRACE);
     return;
   }
 
   init->mem = init->ty->members;
 
-  if (equal(tok, "{")) {
-    initializer2(&tok, tok->next, init->children[0]);
-    consume(&tok, tok, ",");
-    *rest = skip(tok, "}");
+  if (tok->kind == TK_LBRACE) {
+    initializer2(&tok, tok + 1, init->children[0]);
+    consume(&tok, tok, TK_COMMA);
+    *rest = skip(tok, TK_RBRACE);
   } else {
     initializer2(rest, tok, init->children[0]);
   }
@@ -1325,7 +1327,7 @@ static void initializer2(Token **rest, Token *tok, Initializer *init) {
   }
 
   if (init->ty->kind == TY_ARRAY) {
-    if (equal(tok, "{"))
+    if (tok->kind == TK_LBRACE)
       array_initializer1(rest, tok, init);
     else
       array_initializer2(rest, tok, init, 0);
@@ -1333,7 +1335,7 @@ static void initializer2(Token **rest, Token *tok, Initializer *init) {
   }
 
   if (init->ty->kind == TY_STRUCT) {
-    if (equal(tok, "{")) {
+    if (tok->kind == TK_LBRACE) {
       struct_initializer1(rest, tok, init);
       return;
     }
@@ -1357,11 +1359,11 @@ static void initializer2(Token **rest, Token *tok, Initializer *init) {
     return;
   }
 
-  if (equal(tok, "{")) {
+  if (tok->kind == TK_LBRACE) {
     // An initializer for a scalar variable can be surrounded by
     // braces. E.g. `int x = {3};`. Handle that case.
-    initializer2(&tok, tok->next, init);
-    *rest = skip(tok, "}");
+    initializer2(&tok, tok + 1, init);
+    *rest = skip(tok, TK_RBRACE);
     return;
   }
 
@@ -1387,10 +1389,10 @@ static Initializer *initializer(Token **rest, Token *tok, Type *ty,
                                 Type **new_ty) {
   Initializer *init = new_initializer(ty, true);
 
-  if (ty->kind == TY_ARRAY && ty->base->kind == TY_CHAR && equal(tok, "{") &&
-      tok->next->kind == TK_STR) {
+  if (ty->kind == TY_ARRAY && ty->base->kind == TY_CHAR &&
+      tok->kind == TK_LBRACE && tok[1].kind == TK_STR) {
     // special string initializer: char v[] = { "str" }; -> char v[] = "str";
-    string_initializer(&tok, tok->next, init);
+    string_initializer(&tok, tok + 1, init);
     consume_end(rest, tok);
     *new_ty = init->ty;
     return init;
@@ -1548,16 +1550,16 @@ static bool is_typename(Token *tok) {
 // asm-stmt = "asm" ("volatile" | "inline")* "(" string-literal ")"
 static Node *asm_stmt(Token **rest, Token *tok) {
   Node *node = new_node(ND_ASM, tok);
-  tok = tok->next;
+  tok++;
 
   while (tok->kind == TK_VOLATILE || tok->kind == TK_INLINE)
-    tok = tok->next;
+    tok++;
 
-  tok = skip(tok, "(");
+  tok = skip(tok, TK_LPAREN);
   if (tok->kind != TK_STR || tok->ty->base->kind != TY_CHAR)
     error_tok(tok, "expected string literal");
   node->asm_str = tok->str;
-  *rest = skip(tok->next, ")");
+  *rest = skip(tok + 1, TK_RPAREN);
   return node;
 }
 
@@ -1579,11 +1581,11 @@ static Node *asm_stmt(Token **rest, Token *tok) {
 static Node *stmt(Token **rest, Token *tok) {
   if (tok->kind == TK_RETURN) {
     Node *node = new_node(ND_RETURN, tok);
-    if (consume(rest, tok->next, ";"))
+    if (consume(rest, tok + 1, TK_SEMICOLON))
       return node;
 
-    Node *exp = expr(&tok, tok->next);
-    *rest = skip(tok, ";");
+    Node *exp = expr(&tok, tok + 1);
+    *rest = skip(tok, TK_SEMICOLON);
 
     add_type(exp, false);
     Type *ty = current_fn->ty->return_ty;
@@ -1596,21 +1598,21 @@ static Node *stmt(Token **rest, Token *tok) {
 
   if (tok->kind == TK_IF) {
     Node *node = new_node(ND_IF, tok);
-    tok = skip(tok->next, "(");
+    tok = skip(tok + 1, TK_LPAREN);
     node->cond = expr(&tok, tok);
-    tok = skip(tok, ")");
+    tok = skip(tok, TK_RPAREN);
     node->then = stmt(&tok, tok);
     if (tok->kind == TK_ELSE)
-      node->_else = stmt(&tok, tok->next);
+      node->_else = stmt(&tok, tok + 1);
     *rest = tok;
     return node;
   }
 
   if (tok->kind == TK_SWITCH) {
     Node *node = new_node(ND_SWITCH, tok);
-    tok = skip(tok->next, "(");
+    tok = skip(tok + 1, TK_LPAREN);
     node->cond = expr(&tok, tok);
-    tok = skip(tok, ")");
+    tok = skip(tok, TK_RPAREN);
 
     Node *sw = current_switch;
     current_switch = node;
@@ -1630,19 +1632,19 @@ static Node *stmt(Token **rest, Token *tok) {
       error_tok(tok, "stray case");
 
     Node *node = new_node(ND_CASE, tok);
-    int begin = const_expr(&tok, tok->next);
+    int begin = const_expr(&tok, tok + 1);
     int end;
 
-    if (equal(tok, "...")) {
+    if (tok->kind == TK_ELLIPSIS) {
       // [GNU] Case ranges, e.g. "case 1 ... 5:"
-      end = const_expr(&tok, tok->next);
+      end = const_expr(&tok, tok + 1);
       if (end < begin)
         error_tok(tok, "empty case range specified");
     } else {
       end = begin;
     }
 
-    tok = skip(tok, ":");
+    tok = skip(tok, TK_COLON);
     node->label = new_unique_name();
     node->lhs = stmt(rest, tok);
     node->begin = begin;
@@ -1657,7 +1659,7 @@ static Node *stmt(Token **rest, Token *tok) {
       error_tok(tok, "stray default");
 
     Node *node = new_node(ND_CASE, tok);
-    tok = skip(tok->next, ":");
+    tok = skip(tok + 1, TK_COLON);
     node->label = new_unique_name();
     node->lhs = stmt(rest, tok);
     current_switch->default_case = node;
@@ -1666,7 +1668,7 @@ static Node *stmt(Token **rest, Token *tok) {
 
   if (tok->kind == TK_FOR) {
     Node *node = new_node(ND_FOR, tok);
-    tok = skip(tok->next, "(");
+    tok = skip(tok + 1, TK_LPAREN);
 
     enter_scope();
 
@@ -1682,13 +1684,13 @@ static Node *stmt(Token **rest, Token *tok) {
       node->init = expr_stmt(&tok, tok);
     }
 
-    if (!equal(tok, ";"))
+    if (tok->kind != TK_SEMICOLON)
       node->cond = expr(&tok, tok);
-    tok = skip(tok, ";");
+    tok = skip(tok, TK_SEMICOLON);
 
-    if (!equal(tok, ")"))
+    if (tok->kind != TK_RPAREN)
       node->inc = expr(&tok, tok);
-    tok = skip(tok, ")");
+    tok = skip(tok, TK_RPAREN);
 
     node->then = stmt(rest, tok);
 
@@ -1700,9 +1702,9 @@ static Node *stmt(Token **rest, Token *tok) {
 
   if (tok->kind == TK_WHILE) {
     Node *node = new_node(ND_FOR, tok);
-    tok = skip(tok->next, "(");
+    tok = skip(tok + 1, TK_LPAREN);
     node->cond = expr(&tok, tok);
-    tok = skip(tok, ")");
+    tok = skip(tok, TK_RPAREN);
 
     char *brk = brk_label;
     char *cont = cont_label;
@@ -1724,16 +1726,16 @@ static Node *stmt(Token **rest, Token *tok) {
     brk_label = node->break_label = new_unique_name();
     cont_label = node->cont_label = new_unique_name();
 
-    node->then = stmt(&tok, tok->next);
+    node->then = stmt(&tok, tok + 1);
 
     brk_label = brk;
     cont_label = cont;
 
-    tok = skip(tok, "while");
-    tok = skip(tok, "(");
+    tok = skip(tok, TK_WHILE);
+    tok = skip(tok, TK_LPAREN);
     node->cond = expr(&tok, tok);
-    tok = skip(tok, ")");
-    *rest = skip(tok, ";");
+    tok = skip(tok, TK_RPAREN);
+    *rest = skip(tok, TK_SEMICOLON);
     return node;
   }
 
@@ -1741,19 +1743,19 @@ static Node *stmt(Token **rest, Token *tok) {
     return asm_stmt(rest, tok);
 
   if (tok->kind == TK_GOTO) {
-    if (equal(tok->next, "*")) {
+    if (tok[1].kind == TK_STAR) {
       // [GNU] `goto *ptr` jumps to the address specified by `ptr`.
       Node *node = new_node(ND_GOTO_EXPR, tok);
-      node->lhs = expr(&tok, tok->next->next);
-      *rest = skip(tok, ";");
+      node->lhs = expr(&tok, tok + 2);
+      *rest = skip(tok, TK_SEMICOLON);
       return node;
     }
 
     Node *node = new_node(ND_GOTO, tok);
-    node->label = get_ident(tok->next);
+    node->label = get_ident(tok + 1);
     node->goto_next = gotos;
     gotos = node;
-    *rest = skip(tok->next->next, ";");
+    *rest = skip(tok + 2, TK_SEMICOLON);
     return node;
   }
 
@@ -1762,7 +1764,7 @@ static Node *stmt(Token **rest, Token *tok) {
       error_tok(tok, "stray break");
     Node *node = new_node(ND_GOTO, tok);
     node->unique_label = brk_label;
-    *rest = skip(tok->next, ";");
+    *rest = skip(tok + 1, TK_SEMICOLON);
     return node;
   }
 
@@ -1771,22 +1773,22 @@ static Node *stmt(Token **rest, Token *tok) {
       error_tok(tok, "stray continue");
     Node *node = new_node(ND_GOTO, tok);
     node->unique_label = cont_label;
-    *rest = skip(tok->next, ";");
+    *rest = skip(tok + 1, TK_SEMICOLON);
     return node;
   }
 
-  if (tok->kind == TK_IDENT && equal(tok->next, ":")) {
+  if (tok->kind == TK_IDENT && tok[1].kind == TK_COLON) {
     Node *node = new_node(ND_LABEL, tok);
     node->label = strndup(tok->loc, tok->len);
     node->unique_label = new_unique_name();
-    node->lhs = stmt(rest, tok->next->next);
+    node->lhs = stmt(rest, tok + 2);
     node->goto_next = labels;
     labels = node;
     return node;
   }
 
-  if (equal(tok, "{"))
-    return compound_stmt(rest, tok->next);
+  if (tok->kind == TK_LBRACE)
+    return compound_stmt(rest, tok + 1);
 
   return expr_stmt(rest, tok);
 }
@@ -1799,8 +1801,8 @@ static Node *compound_stmt(Token **rest, Token *tok) {
 
   enter_scope();
 
-  while (!equal(tok, "}")) {
-    if (is_typename(tok) && !equal(tok->next, ":")) {
+  while (tok->kind != TK_RBRACE) {
+    if (is_typename(tok) && tok[1].kind != TK_COLON) {
       VarAttr attr = {};
       Type *basety = declspec(&tok, tok, &attr);
 
@@ -1819,20 +1821,20 @@ static Node *compound_stmt(Token **rest, Token *tok) {
   leave_scope();
 
   node->body = head.next;
-  *rest = tok->next;
+  *rest = tok + 1;
   return node;
 }
 
 // expr-stmt = expr? ";"
 static Node *expr_stmt(Token **rest, Token *tok) {
-  if (equal(tok, ";")) {
-    *rest = tok->next;
+  if (tok->kind == TK_SEMICOLON) {
+    *rest = tok + 1;
     return new_node(ND_BLOCK, tok);
   }
 
   Node *node = new_node(ND_EXPR_STMT, tok);
   node->lhs = expr(&tok, tok);
-  *rest = skip(tok, ";");
+  *rest = skip(tok, TK_SEMICOLON);
   return node;
 }
 
@@ -1840,8 +1842,8 @@ static Node *expr_stmt(Token **rest, Token *tok) {
 static Node *expr(Token **rest, Token *tok) {
   Node *node = assign(&tok, tok);
 
-  if (equal(tok, ","))
-    return new_binary(ND_COMMA, node, expr(rest, tok->next), tok);
+  if (tok->kind == TK_COMMA)
+    return new_binary(ND_COMMA, node, expr(rest, tok + 1), tok);
 
   *rest = tok;
   return node;
@@ -2095,38 +2097,38 @@ double eval_double(Node *node) {
 static Node *assign(Token **rest, Token *tok) {
   Node *node = conditional(&tok, tok);
 
-  if (equal(tok, "="))
-    return new_binary(ND_ASSIGN, node, assign(rest, tok->next), tok);
+  if (tok->kind == TK_ASSIGN)
+    return new_binary(ND_ASSIGN, node, assign(rest, tok + 1), tok);
 
-  if (equal(tok, "+="))
-    return new_add(node, assign(rest, tok->next), tok, true);
+  if (tok->kind == TK_PLUS_ASSIGN)
+    return new_add(node, assign(rest, tok + 1), tok, true);
 
-  if (equal(tok, "-="))
-    return new_sub(node, assign(rest, tok->next), tok, true);
+  if (tok->kind == TK_MINUS_ASSIGN)
+    return new_sub(node, assign(rest, tok + 1), tok, true);
 
-  if (equal(tok, "*="))
-    return new_binary(ND_SA_MUL, node, assign(rest, tok->next), tok);
+  if (tok->kind == TK_MUL_ASSIGN)
+    return new_binary(ND_SA_MUL, node, assign(rest, tok + 1), tok);
 
-  if (equal(tok, "/="))
-    return new_binary(ND_SA_DIV, node, assign(rest, tok->next), tok);
+  if (tok->kind == TK_SLASH_ASSIGN)
+    return new_binary(ND_SA_DIV, node, assign(rest, tok + 1), tok);
 
-  if (equal(tok, "%="))
-    return new_binary(ND_SA_MOD, node, assign(rest, tok->next), tok);
+  if (tok->kind == TK_PERCENT_ASSIGN)
+    return new_binary(ND_SA_MOD, node, assign(rest, tok + 1), tok);
 
-  if (equal(tok, "&="))
-    return new_binary(ND_SA_BITAND, node, assign(rest, tok->next), tok);
+  if (tok->kind == TK_AMP_ASSIGN)
+    return new_binary(ND_SA_BITAND, node, assign(rest, tok + 1), tok);
 
-  if (equal(tok, "|="))
-    return new_binary(ND_SA_BITOR, node, assign(rest, tok->next), tok);
+  if (tok->kind == TK_PIPE_ASSIGN)
+    return new_binary(ND_SA_BITOR, node, assign(rest, tok + 1), tok);
 
-  if (equal(tok, "^="))
-    return new_binary(ND_SA_BITXOR, node, assign(rest, tok->next), tok);
+  if (tok->kind == TK_CARET_ASSIGN)
+    return new_binary(ND_SA_BITXOR, node, assign(rest, tok + 1), tok);
 
-  if (equal(tok, "<<="))
-    return new_binary(ND_SA_SHL, node, assign(rest, tok->next), tok);
+  if (tok->kind == TK_SHL_ASSIGN)
+    return new_binary(ND_SA_SHL, node, assign(rest, tok + 1), tok);
 
-  if (equal(tok, ">>="))
-    return new_binary(ND_SA_SHR, node, assign(rest, tok->next), tok);
+  if (tok->kind == TK_SHR_ASSIGN)
+    return new_binary(ND_SA_SHR, node, assign(rest, tok + 1), tok);
 
   *rest = tok;
   return node;
@@ -2136,12 +2138,12 @@ static Node *assign(Token **rest, Token *tok) {
 static Node *conditional(Token **rest, Token *tok) {
   Node *cond = logor(&tok, tok);
 
-  if (!equal(tok, "?")) {
+  if (tok->kind != TK_QUESTION) {
     *rest = tok;
     return cond;
   }
 
-  if (equal(tok->next, ":")) {
+  if (tok[1].kind == TK_COLON) {
     // [GNU] Compile `a ?: b` as `tmp = a, (tmp ? tmp : b)`.
     add_type(cond, false);
     Obj *var = new_lvar("", cond->ty);
@@ -2149,7 +2151,7 @@ static Node *conditional(Token **rest, Token *tok) {
     Node *rhs = new_node(ND_COND, tok);
     rhs->cond = new_var_node(var, tok);
     rhs->then = new_var_node(var, tok);
-    rhs->_else = conditional(rest, tok->next->next);
+    rhs->_else = conditional(rest, tok + 2);
     add_type(rhs->_else, false);
     // keep using ND_COMMA, because it's not sequnece and sometimes would be
     // used in compile-time eval
@@ -2158,8 +2160,8 @@ static Node *conditional(Token **rest, Token *tok) {
 
   Node *node = new_node(ND_COND, tok);
   node->cond = cond;
-  node->then = expr(&tok, tok->next);
-  tok = skip(tok, ":");
+  node->then = expr(&tok, tok + 1);
+  tok = skip(tok, TK_COLON);
   node->_else = conditional(rest, tok);
   return node;
 }
@@ -2167,9 +2169,9 @@ static Node *conditional(Token **rest, Token *tok) {
 // logor = logand ("||" logand)*
 static Node *logor(Token **rest, Token *tok) {
   Node *node = logand(&tok, tok);
-  while (equal(tok, "||")) {
+  while (tok->kind == TK_LOGOR) {
     Token *start = tok;
-    node = new_binary(ND_LOGOR, node, logand(&tok, tok->next), start);
+    node = new_binary(ND_LOGOR, node, logand(&tok, tok + 1), start);
   }
   *rest = tok;
   return node;
@@ -2178,9 +2180,9 @@ static Node *logor(Token **rest, Token *tok) {
 // logand = bitor ("&&" bitor)*
 static Node *logand(Token **rest, Token *tok) {
   Node *node = bitor(&tok, tok);
-  while (equal(tok, "&&")) {
+  while (tok->kind == TK_LOGAND) {
     Token *start = tok;
-    node = new_binary(ND_LOGAND, node, bitor(&tok, tok->next), start);
+    node = new_binary(ND_LOGAND, node, bitor(&tok, tok + 1), start);
   }
   *rest = tok;
   return node;
@@ -2189,9 +2191,9 @@ static Node *logand(Token **rest, Token *tok) {
 // bitor = bitxor ("|" bitxor)*
 static Node *bitor(Token **rest, Token *tok) {
   Node *node = bitxor(&tok, tok);
-  while (equal(tok, "|")) {
+  while (tok->kind == TK_PIPE) {
     Token *start = tok;
-    node = new_binary(ND_BITOR, node, bitxor(&tok, tok->next), start);
+    node = new_binary(ND_BITOR, node, bitxor(&tok, tok + 1), start);
   }
   *rest = tok;
   return node;
@@ -2200,9 +2202,9 @@ static Node *bitor(Token **rest, Token *tok) {
 // bitxor = bitand ("^" bitand)*
 static Node *bitxor(Token **rest, Token *tok) {
   Node *node = bitand(&tok, tok);
-  while (equal(tok, "^")) {
+  while (tok->kind == TK_CARET) {
     Token *start = tok;
-    node = new_binary(ND_BITXOR, node, bitand(&tok, tok->next), start);
+    node = new_binary(ND_BITXOR, node, bitand(&tok, tok + 1), start);
   }
   *rest = tok;
   return node;
@@ -2211,9 +2213,9 @@ static Node *bitxor(Token **rest, Token *tok) {
 // bitand = equality ("&" equality)*
 static Node *bitand(Token **rest, Token *tok) {
   Node *node = equality(&tok, tok);
-  while (equal(tok, "&")) {
+  while (tok->kind == TK_AMP) {
     Token *start = tok;
-    node = new_binary(ND_BITAND, node, equality(&tok, tok->next), start);
+    node = new_binary(ND_BITAND, node, equality(&tok, tok + 1), start);
   }
   *rest = tok;
   return node;
@@ -2226,13 +2228,13 @@ static Node *equality(Token **rest, Token *tok) {
   for (;;) {
     Token *start = tok;
 
-    if (equal(tok, "==")) {
-      node = new_binary(ND_EQ, node, relational(&tok, tok->next), start);
+    if (tok->kind == TK_EQ) {
+      node = new_binary(ND_EQ, node, relational(&tok, tok + 1), start);
       continue;
     }
 
-    if (equal(tok, "!=")) {
-      node = new_binary(ND_NE, node, relational(&tok, tok->next), start);
+    if (tok->kind == TK_NE) {
+      node = new_binary(ND_NE, node, relational(&tok, tok + 1), start);
       continue;
     }
 
@@ -2248,23 +2250,23 @@ static Node *relational(Token **rest, Token *tok) {
   for (;;) {
     Token *start = tok;
 
-    if (equal(tok, "<")) {
-      node = new_binary(ND_LT, node, shift(&tok, tok->next), start);
+    if (tok->kind == TK_LT) {
+      node = new_binary(ND_LT, node, shift(&tok, tok + 1), start);
       continue;
     }
 
-    if (equal(tok, "<=")) {
-      node = new_binary(ND_LE, node, shift(&tok, tok->next), start);
+    if (tok->kind == TK_LE) {
+      node = new_binary(ND_LE, node, shift(&tok, tok + 1), start);
       continue;
     }
 
-    if (equal(tok, ">")) {
-      node = new_binary(ND_LT, shift(&tok, tok->next), node, start);
+    if (tok->kind == TK_GT) {
+      node = new_binary(ND_LT, shift(&tok, tok + 1), node, start);
       continue;
     }
 
-    if (equal(tok, ">=")) {
-      node = new_binary(ND_LE, shift(&tok, tok->next), node, start);
+    if (tok->kind == TK_GE) {
+      node = new_binary(ND_LE, shift(&tok, tok + 1), node, start);
       continue;
     }
 
@@ -2280,13 +2282,13 @@ static Node *shift(Token **rest, Token *tok) {
   for (;;) {
     Token *start = tok;
 
-    if (equal(tok, "<<")) {
-      node = new_binary(ND_SHL, node, add(&tok, tok->next), start);
+    if (tok->kind == TK_SHL) {
+      node = new_binary(ND_SHL, node, add(&tok, tok + 1), start);
       continue;
     }
 
-    if (equal(tok, ">>")) {
-      node = new_binary(ND_SHR, node, add(&tok, tok->next), start);
+    if (tok->kind == TK_SHR) {
+      node = new_binary(ND_SHR, node, add(&tok, tok + 1), start);
       continue;
     }
 
@@ -2378,13 +2380,13 @@ static Node *add(Token **rest, Token *tok) {
   for (;;) {
     Token *start = tok;
 
-    if (equal(tok, "+")) {
-      node = new_add(node, mul(&tok, tok->next), start, false);
+    if (tok->kind == TK_PLUS) {
+      node = new_add(node, mul(&tok, tok + 1), start, false);
       continue;
     }
 
-    if (equal(tok, "-")) {
-      node = new_sub(node, mul(&tok, tok->next), start, false);
+    if (tok->kind == TK_MINUS) {
+      node = new_sub(node, mul(&tok, tok + 1), start, false);
       continue;
     }
 
@@ -2400,18 +2402,18 @@ static Node *mul(Token **rest, Token *tok) {
   for (;;) {
     Token *start = tok;
 
-    if (equal(tok, "*")) {
-      node = new_binary(ND_MUL, node, cast(&tok, tok->next), start);
+    if (tok->kind == TK_STAR) {
+      node = new_binary(ND_MUL, node, cast(&tok, tok + 1), start);
       continue;
     }
 
-    if (equal(tok, "/")) {
-      node = new_binary(ND_DIV, node, cast(&tok, tok->next), start);
+    if (tok->kind == TK_SLASH) {
+      node = new_binary(ND_DIV, node, cast(&tok, tok + 1), start);
       continue;
     }
 
-    if (equal(tok, "%")) {
-      node = new_binary(ND_MOD, node, cast(&tok, tok->next), start);
+    if (tok->kind == TK_PERCENT) {
+      node = new_binary(ND_MOD, node, cast(&tok, tok + 1), start);
       continue;
     }
 
@@ -2422,13 +2424,13 @@ static Node *mul(Token **rest, Token *tok) {
 
 // cast = "(" type-name ")" cast | unary
 static Node *cast(Token **rest, Token *tok) {
-  if (equal(tok, "(") && is_typename(tok->next)) {
+  if (tok->kind == TK_LPAREN && is_typename(tok + 1)) {
     Token *start = tok;
-    Type *ty = typename(&tok, tok->next);
-    tok = skip(tok, ")");
+    Type *ty = typename(&tok, tok + 1);
+    tok = skip(tok, TK_RPAREN);
 
     // compound literal
-    if (equal(tok, "{"))
+    if (tok->kind == TK_LBRACE)
       return unary(rest, start);
 
     // type cast
@@ -2445,14 +2447,14 @@ static Node *cast(Token **rest, Token *tok) {
 //       | "&&" ident
 //       | postfix
 static Node *unary(Token **rest, Token *tok) {
-  if (equal(tok, "+"))
-    return cast(rest, tok->next);
+  if (tok->kind == TK_PLUS)
+    return cast(rest, tok + 1);
 
-  if (equal(tok, "-"))
-    return new_unary(ND_NEG, cast(rest, tok->next), tok);
+  if (tok->kind == TK_MINUS)
+    return new_unary(ND_NEG, cast(rest, tok + 1), tok);
 
-  if (equal(tok, "&")) {
-    Node *lhs = cast(rest, tok->next);
+  if (tok->kind == TK_AMP) {
+    Node *lhs = cast(rest, tok + 1);
     // NO TYPE DECAY
     add_type(lhs, true);
     if (lhs->kind == ND_MEMBER && lhs->member->is_bitfield)
@@ -2460,36 +2462,36 @@ static Node *unary(Token **rest, Token *tok) {
     return new_unary(ND_ADDR, lhs, tok);
   }
 
-  if (equal(tok, "*")) {
-    Node *node = cast(rest, tok->next);
+  if (tok->kind == TK_STAR) {
+    Node *node = cast(rest, tok + 1);
 
     add_type(node, false);
 
     return new_unary(ND_DEREF, node, tok);
   }
 
-  if (equal(tok, "!"))
-    return new_unary(ND_NOT, cast(rest, tok->next), tok);
+  if (tok->kind == TK_BANG)
+    return new_unary(ND_NOT, cast(rest, tok + 1), tok);
 
-  if (equal(tok, "~"))
-    return new_unary(ND_BITNOT, cast(rest, tok->next), tok);
+  if (tok->kind == TK_TILDE)
+    return new_unary(ND_BITNOT, cast(rest, tok + 1), tok);
 
   // Read ++i as i+=1
-  if (equal(tok, "++"))
-    return new_add(unary(rest, tok->next), new_num(1, tok), tok, true);
+  if (tok->kind == TK_INC)
+    return new_add(unary(rest, tok + 1), new_num(1, tok), tok, true);
 
   // Read --i as i-=1
-  if (equal(tok, "--"))
-    return new_sub(unary(rest, tok->next), new_num(1, tok), tok, true);
+  if (tok->kind == TK_DEC)
+    return new_sub(unary(rest, tok + 1), new_num(1, tok), tok, true);
 
   // [GNU] labels-as-values
-  if (equal(tok, "&&")) {
+  if (tok->kind == TK_LOGAND) {
     Node *node = new_node(ND_LABEL_VAL, tok);
-    node->label = get_ident(tok->next);
+    node->label = get_ident(tok + 1);
     node->goto_next = gotos;
     node->parent_fn = current_fn;
     gotos = node;
-    *rest = tok->next->next;
+    *rest = tok + 2;
     return node;
   }
 
@@ -2502,13 +2504,13 @@ static void struct_members(Token **rest, Token *tok, Type *ty) {
   Member *cur = &head;
   int idx = 0;
 
-  while (!equal(tok, "}")) {
+  while (tok->kind != TK_RBRACE) {
     VarAttr attr = {};
     Type *basety = declspec(&tok, tok, &attr);
     bool first = true;
 
     // Anonymous struct member
-    if (is_agg_type(basety) && consume(&tok, tok, ";")) {
+    if (is_agg_type(basety) && consume(&tok, tok, TK_SEMICOLON)) {
       Member *mem = calloc(1, sizeof(Member));
       mem->ty = basety;
       mem->idx = idx++;
@@ -2518,9 +2520,9 @@ static void struct_members(Token **rest, Token *tok, Type *ty) {
     }
 
     // Regular struct members
-    while (!consume(&tok, tok, ";")) {
+    while (!consume(&tok, tok, TK_SEMICOLON)) {
       if (!first)
-        tok = skip(tok, ",");
+        tok = skip(tok, TK_COMMA);
       first = false;
 
       Member *mem = calloc(1, sizeof(Member));
@@ -2532,7 +2534,7 @@ static void struct_members(Token **rest, Token *tok, Type *ty) {
       mem->idx = idx++;
       mem->align = attr.align ? attr.align : mem->ty->align;
 
-      if (consume(&tok, tok, ":")) {
+      if (consume(&tok, tok, TK_COLON)) {
         mem->is_bitfield = true;
         mem->bit_width = const_expr(&tok, tok);
       }
@@ -2549,119 +2551,122 @@ static void struct_members(Token **rest, Token *tok, Type *ty) {
     ty->is_flexible = true;
   }
 
-  *rest = tok->next;
+  *rest = tok + 1;
   ty->members = head.next;
 }
 
 // attribute = ("__attribute__" "(" "(" "packed" ")" ")")*
 static Token *attribute_list(Token *tok, Type *ty) {
-  while (consume2(&tok, tok, TK___ATTRIBUTE__)) {
-    tok = skip(tok, "(");
-    tok = skip(tok, "(");
+  while (consume(&tok, tok, TK___ATTRIBUTE__)) {
+    tok = skip(tok, TK_LPAREN);
+    tok = skip(tok, TK_LPAREN);
 
     bool first = true;
 
-    while (!consume(&tok, tok, ")")) {
+    while (!consume(&tok, tok, TK_RPAREN)) {
       if (!first)
-        tok = skip(tok, ",");
+        tok = skip(tok, TK_COMMA);
       first = false;
 
-      if (consume(&tok, tok, "packed") || consume(&tok, tok, "__packed__")) {
+      if (consume_str(&tok, tok, "packed") ||
+          consume_str(&tok, tok, "__packed__")) {
         ty->is_packed = true;
         continue;
       }
 
-      if (consume(&tok, tok, "aligned") || consume(&tok, tok, "__aligned__")) {
-        if (consume(&tok, tok, "(")) {
+      if (consume_str(&tok, tok, "aligned") ||
+          consume_str(&tok, tok, "__aligned__")) {
+        if (consume(&tok, tok, TK_LPAREN)) {
           ty->align = const_expr(&tok, tok);
-          tok = skip(tok, ")");
+          tok = skip(tok, TK_RPAREN);
         }
         continue;
       }
 
-      if (consume(&tok, tok, "__pure__")) {
+      if (consume_str(&tok, tok, "__pure__")) {
         continue;
       }
 
-      if (consume(&tok, tok, "__nothrow__")) {
+      if (consume_str(&tok, tok, "__nothrow__")) {
         continue;
       }
 
-      if (consume(&tok, tok, "__malloc__")) {
+      if (consume_str(&tok, tok, "__malloc__")) {
         continue;
       }
 
-      if (consume(&tok, tok, "__warn_unused_result__")) {
+      if (consume_str(&tok, tok, "__warn_unused_result__")) {
         continue;
       }
 
-      if (consume(&tok, tok, "__noreturn__")) {
+      if (consume_str(&tok, tok, "__noreturn__")) {
         continue;
       }
 
-      if (consume(&tok, tok, "__const__")) {
+      if (consume_str(&tok, tok, "__const__")) {
         continue;
       }
-      if (consume(&tok, tok, "__leaf__")) {
-        continue;
-      }
-
-      if (consume(&tok, tok, "__weak__")) {
+      if (consume_str(&tok, tok, "__leaf__")) {
         continue;
       }
 
-      if (consume(&tok, tok, "noinline")) {
+      if (consume_str(&tok, tok, "__weak__")) {
         continue;
       }
 
-      if (consume(&tok, tok, "noreturn")) {
+      if (consume_str(&tok, tok, "noinline")) {
         continue;
       }
 
-      if (consume(&tok, tok, "deprecated") ||
-          consume(&tok, tok, "__deprecated__")) {
+      if (consume_str(&tok, tok, "noreturn")) {
         continue;
       }
 
-      if (consume(&tok, tok, "__format__") || consume(&tok, tok, "format")) {
-        tok = skip(tok, "(");
-        tok = tok->next; // __printf__ or something
-        tok = skip(tok, ",");
+      if (consume_str(&tok, tok, "deprecated") ||
+          consume_str(&tok, tok, "__deprecated__")) {
+        continue;
+      }
+
+      if (consume_str(&tok, tok, "__format__") ||
+          consume_str(&tok, tok, "format")) {
+        tok = skip(tok, TK_LPAREN);
+        tok++; // __printf__ or something
+        tok = skip(tok, TK_COMMA);
         const_expr(&tok, tok);
-        tok = skip(tok, ",");
+        tok = skip(tok, TK_COMMA);
         const_expr(&tok, tok);
-        tok = skip(tok, ")");
+        tok = skip(tok, TK_RPAREN);
         continue;
       }
 
-      if (consume(&tok, tok, "visibility")) {
-        tok = skip(tok, "(");
-        tok = tok->next;
-        tok = skip(tok, ")");
+      if (consume_str(&tok, tok, "visibility")) {
+        tok = skip(tok, TK_LPAREN);
+        tok++;
+        tok = skip(tok, TK_RPAREN);
         continue;
       }
 
-      if (consume(&tok, tok, "__nonnull__")) {
-        tok = skip(tok, "(");
+      if (consume_str(&tok, tok, "__nonnull__")) {
+        tok = skip(tok, TK_LPAREN);
         const_expr(&tok, tok);
-        while (consume(&tok, tok, ",")) {
+        while (consume(&tok, tok, TK_COMMA)) {
           const_expr(&tok, tok);
         }
-        tok = skip(tok, ")");
+        tok = skip(tok, TK_RPAREN);
         continue;
       }
 
-      if (consume(&tok, tok, "__mode__")) {
-        tok = skip(tok, "(");
-        tok = tok->next;
-        tok = skip(tok, ")");
+      if (consume_str(&tok, tok, "__mode__")) {
+        tok = skip(tok, TK_LPAREN);
+        tok++;
+        tok = skip(tok, TK_RPAREN);
         continue;
       }
 
       error_tok(tok, "unknown attribute");
     }
 
-    tok = skip(tok, ")");
+    tok = skip(tok, TK_RPAREN);
   }
   return tok;
 }
@@ -2677,10 +2682,10 @@ static Type *struct_union_decl(Token **rest, Token *tok) {
   Token *tag = NULL;
   if (tok->kind == TK_IDENT) {
     tag = tok;
-    tok = tok->next;
+    tok++;
   }
 
-  if (tag && !equal(tok, "{")) {
+  if (tag && tok->kind != TK_LBRACE) {
     *rest = tok;
 
     Type *ty2 = find_tag(tag);
@@ -2692,7 +2697,7 @@ static Type *struct_union_decl(Token **rest, Token *tok) {
     return ty;
   }
 
-  tok = skip(tok, "{");
+  tok = skip(tok, TK_LBRACE);
 
   // Construct a struct object.
   struct_members(&tok, tok, ty);
@@ -2845,11 +2850,11 @@ static Node *new_post_inc_dec(Node *node, Token *tok, bool is_inc) {
 //              | "++"
 //              | "--"
 static Node *postfix(Token **rest, Token *tok) {
-  if (equal(tok, "(") && is_typename(tok->next)) {
+  if (tok->kind == TK_LPAREN && is_typename(tok + 1)) {
     // Compound literal
     Token *start = tok;
-    Type *ty = typename(&tok, tok->next);
-    tok = skip(tok, ")");
+    Type *ty = typename(&tok, tok + 1);
+    tok = skip(tok, TK_RPAREN);
 
     if (scope->next == NULL) {
       // global scope
@@ -2870,43 +2875,43 @@ static Node *postfix(Token **rest, Token *tok) {
   Node *node = primary(&tok, tok);
 
   for (;;) {
-    if (equal(tok, "(")) {
-      node = funcall(&tok, tok->next, node);
+    if (tok->kind == TK_LPAREN) {
+      node = funcall(&tok, tok + 1, node);
       continue;
     }
 
-    if (equal(tok, "[")) {
+    if (tok->kind == TK_LBRACKET) {
       // x[y] is short for *(x+y)
       Token *start = tok;
-      Node *idx = expr(&tok, tok->next);
-      tok = skip(tok, "]");
+      Node *idx = expr(&tok, tok + 1);
+      tok = skip(tok, TK_RBRACKET);
       node = new_unary(ND_DEREF, new_add(node, idx, start, false), start);
       continue;
     }
 
-    if (equal(tok, ".")) {
-      node = struct_ref(node, tok->next);
-      tok = tok->next->next;
+    if (tok->kind == TK_DOT) {
+      node = struct_ref(node, tok + 1);
+      tok += 2;
       continue;
     }
 
-    if (equal(tok, "->")) {
+    if (tok->kind == TK_ARROW) {
       // x->y is short for (*x).y
       node = new_unary(ND_DEREF, node, tok);
-      node = struct_ref(node, tok->next);
-      tok = tok->next->next;
+      node = struct_ref(node, tok + 1);
+      tok += 2;
       continue;
     }
 
-    if (equal(tok, "++")) {
+    if (tok->kind == TK_INC) {
       node = new_post_inc_dec(node, tok, true);
-      tok = tok->next;
+      tok++;
       continue;
     }
 
-    if (equal(tok, "--")) {
+    if (tok->kind == TK_DEC) {
       node = new_post_inc_dec(node, tok, false);
-      tok = tok->next;
+      tok++;
       continue;
     }
 
@@ -2929,9 +2934,9 @@ static Node *funcall(Token **rest, Token *tok, Node *fn) {
   Node head = {};
   Node *cur = &head;
 
-  while (!equal(tok, ")")) {
+  while (tok->kind != TK_RPAREN) {
     if (cur != &head)
-      tok = skip(tok, ",");
+      tok = skip(tok, TK_COMMA);
 
     Node *arg = assign(&tok, tok);
     add_type(arg, false);
@@ -2958,7 +2963,7 @@ static Node *funcall(Token **rest, Token *tok, Node *fn) {
   if (param_ty)
     error_tok(tok, "too few arguments");
 
-  *rest = skip(tok, ")");
+  *rest = skip(tok, TK_RPAREN);
 
   Node *node = new_unary(ND_FUNCALL, fn, tok);
   node->func_ty = ty;
@@ -2976,7 +2981,7 @@ static Node *funcall(Token **rest, Token *tok, Node *fn) {
 // *",default:"default" );
 static Node *generic_selection(Token **rest, Token *tok) {
   Token *start = tok;
-  tok = skip(tok, "(");
+  tok = skip(tok, TK_LPAREN);
 
   Node *ctrl = assign(&tok, tok);
   add_type(ctrl, false);
@@ -2985,11 +2990,11 @@ static Node *generic_selection(Token **rest, Token *tok) {
   Type *t1 = ctrl->ty;
   Node *ret = NULL;
 
-  while (!consume(rest, tok, ")")) {
-    tok = skip(tok, ",");
+  while (!consume(rest, tok, TK_RPAREN)) {
+    tok = skip(tok, TK_COMMA);
 
     if (tok->kind == TK_DEFAULT) {
-      tok = skip(tok->next, ":");
+      tok = skip(tok + 1, TK_COLON);
       Node *node = assign(&tok, tok);
       if (!ret)
         ret = node;
@@ -2997,7 +3002,7 @@ static Node *generic_selection(Token **rest, Token *tok) {
     }
 
     Type *t2 = typename(&tok, tok);
-    tok = skip(tok, ":");
+    tok = skip(tok, TK_COLON);
     Node *node = assign(&tok, tok);
     if (is_compatible(t1, t2))
       ret = node;
@@ -3027,24 +3032,24 @@ static Node *generic_selection(Token **rest, Token *tok) {
 static Node *primary(Token **rest, Token *tok) {
   Token *start = tok;
   // "(" "{" stmt+ "}" ")"
-  if (equal(tok, "(") && equal(tok->next, "{")) {
+  if (tok->kind == TK_LPAREN && tok[1].kind == TK_LBRACE) {
     // [GNU] statement expression
     Node *node = new_node(ND_STMT_EXPR, tok);
-    node->body = compound_stmt(&tok, tok->next->next)->body;
-    *rest = skip(tok, ")");
+    node->body = compound_stmt(&tok, tok + 2)->body;
+    *rest = skip(tok, TK_RPAREN);
     return node;
   }
   // "(" expr ")"
-  if (equal(tok, "(")) {
-    Node *node = expr(&tok, tok->next);
-    *rest = skip(tok, ")");
+  if (tok->kind == TK_LPAREN) {
+    Node *node = expr(&tok, tok + 1);
+    *rest = skip(tok, TK_RPAREN);
     return node;
   }
   // "sizeof" "(" type-name ")"
-  if (tok->kind == TK_SIZEOF && equal(tok->next, "(") &&
-      is_typename(tok->next->next)) {
-    Type *ty = typename(&tok, tok->next->next);
-    *rest = skip(tok, ")");
+  if (tok->kind == TK_SIZEOF && tok[1].kind == TK_LPAREN &&
+      is_typename(tok + 2)) {
+    Type *ty = typename(&tok, tok + 2);
+    *rest = skip(tok, TK_RPAREN);
 
     if (ty->kind == TY_VLA) {
       if (ty->vla_size)
@@ -3060,7 +3065,7 @@ static Node *primary(Token **rest, Token *tok) {
   }
   // "sizeof" unary
   if (tok->kind == TK_SIZEOF) {
-    Node *node = unary(rest, tok->next);
+    Node *node = unary(rest, tok + 1);
     add_type(node, true);
     if (node->ty->kind == TY_VLA) {
       return new_var_node(node->ty->vla_size, tok);
@@ -3068,38 +3073,38 @@ static Node *primary(Token **rest, Token *tok) {
     return new_ulong(node->ty->size, tok);
   }
   // "_Alignof" "(" type-name ")"
-  if (tok->kind == TK__ALIGNOF && equal(tok->next, "(") &&
-      is_typename(tok->next->next)) {
+  if (tok->kind == TK__ALIGNOF && tok[1].kind == TK_LPAREN &&
+      is_typename(tok + 2)) {
 
-    Type *ty = typename(&tok, tok->next->next);
-    *rest = skip(tok, ")");
+    Type *ty = typename(&tok, tok + 2);
+    *rest = skip(tok, TK_RPAREN);
 
     return new_ulong(ty->align, tok);
   }
   //  "_Alignof" unary
   if (tok->kind == TK__ALIGNOF) {
-    Node *node = unary(rest, tok->next);
+    Node *node = unary(rest, tok + 1);
     add_type(node, true);
     return new_ulong(node->ty->align, tok);
   }
   // "_Generic" generic-selection
   if (tok->kind == TK_GENERIC) {
-    return generic_selection(rest, tok->next);
+    return generic_selection(rest, tok + 1);
   }
 
   if (equal(tok, "__builtin_types_compatible_p")) {
-    tok = skip(tok->next, "(");
+    tok = skip(tok + 1, TK_LPAREN);
     Type *t1 = typename(&tok, tok);
-    tok = skip(tok, ",");
+    tok = skip(tok, TK_COMMA);
     Type *t2 = typename(&tok, tok);
-    *rest = skip(tok, ")");
+    *rest = skip(tok, TK_RPAREN);
     return new_num(is_compatible(t1, t2), start);
   }
 
   if (equal(tok, "__builtin_reg_class")) {
-    tok = skip(tok->next, "(");
+    tok = skip(tok + 1, TK_LPAREN);
     Type *ty = typename(&tok, tok);
-    *rest = skip(tok, ")");
+    *rest = skip(tok, TK_RPAREN);
 
     if (is_integer(ty) || ty->kind == TY_PTR)
       return new_num(0, start);
@@ -3110,66 +3115,66 @@ static Node *primary(Token **rest, Token *tok) {
 
   if (equal(tok, "__builtin_alloca")) {
     Node *node = new_node(ND_ALLOCA, tok);
-    tok = skip(tok->next, "(");
+    tok = skip(tok + 1, TK_LPAREN);
     node->lhs = assign(&tok, tok);
-    *rest = skip(tok, ")");
+    *rest = skip(tok, TK_RPAREN);
     return node;
   }
 
   if (equal(tok, "__builtin_va_start")) {
     Node *node = new_node(ND_VA_START, tok);
-    tok = skip(tok->next, "(");
+    tok = skip(tok + 1, TK_LPAREN);
     node->lhs = assign(&tok, tok);
-    tok = skip(tok, ",");
+    tok = skip(tok, TK_COMMA);
     node->rhs = assign(&tok, tok); // unused in LLVM backend
-    *rest = skip(tok, ")");
+    *rest = skip(tok, TK_RPAREN);
     return node;
   }
 
   if (equal(tok, "__builtin_va_end")) {
     Node *node = new_node(ND_VA_END, tok);
-    tok = skip(tok->next, "(");
+    tok = skip(tok + 1, TK_LPAREN);
     node->lhs = assign(&tok, tok);
-    *rest = skip(tok, ")");
+    *rest = skip(tok, TK_RPAREN);
     return node;
   }
 
   if (equal(tok, "__builtin_va_copy")) {
     Node *node = new_node(ND_VA_COPY, tok);
-    tok = skip(tok->next, "(");
+    tok = skip(tok + 1, TK_LPAREN);
     node->lhs = assign(&tok, tok);
-    tok = skip(tok, ",");
+    tok = skip(tok, TK_COMMA);
     node->rhs = assign(&tok, tok);
-    *rest = skip(tok, ")");
+    *rest = skip(tok, TK_RPAREN);
     return node;
   }
 
   if (equal(tok, "__builtin_compare_and_swap")) {
     Node *node = new_node(ND_CAS, tok);
-    tok = skip(tok->next, "(");
+    tok = skip(tok + 1, TK_LPAREN);
     node->cas_addr = assign(&tok, tok);
-    tok = skip(tok, ",");
+    tok = skip(tok, TK_COMMA);
     node->cas_old = assign(&tok, tok);
-    tok = skip(tok, ",");
+    tok = skip(tok, TK_COMMA);
     node->cas_new = assign(&tok, tok);
-    *rest = skip(tok, ")");
+    *rest = skip(tok, TK_RPAREN);
     return node;
   }
 
   if (equal(tok, "__builtin_atomic_exchange")) {
     Node *node = new_node(ND_EXCH, tok);
-    tok = skip(tok->next, "(");
+    tok = skip(tok + 1, TK_LPAREN);
     node->lhs = assign(&tok, tok);
-    tok = skip(tok, ",");
+    tok = skip(tok, TK_COMMA);
     node->rhs = assign(&tok, tok);
-    *rest = skip(tok, ")");
+    *rest = skip(tok, TK_RPAREN);
     return node;
   }
 
   if (tok->kind == TK_IDENT) {
     // Variable or enum constant
     VarScope *sc = find_var(tok);
-    *rest = tok->next;
+    *rest = tok + 1;
 
     if (sc) {
       if (sc->var) {
@@ -3181,17 +3186,17 @@ static Node *primary(Token **rest, Token *tok) {
         return new_num(sc->enum_val, tok);
     }
 
-    if (equal(tok->next, "("))
+    if (tok[1].kind == TK_LPAREN)
       error_tok(tok, "implicit declaration of a function");
     error_tok(tok, "undefined variable");
   }
 
   if (tok->kind == TK_STR) {
-    Obj *var = new_string_literal(tok->str, tok->ty);
+    Obj *var = new_string_literal(tok->str, tok->ty, tok);
     // referenced string literal is a anonymous variable and  must be created in
     // global scope
     var->is_live = true;
-    *rest = tok->next;
+    *rest = tok + 1;
     return new_var_node(var, tok);
   }
 
@@ -3203,7 +3208,7 @@ static Node *primary(Token **rest, Token *tok) {
     } else {
       node->val = tok->val;
     }
-    *rest = tok->next;
+    *rest = tok + 1;
     return node;
   }
 
@@ -3213,9 +3218,9 @@ static Node *primary(Token **rest, Token *tok) {
 static Token *parse_typedef(Token *tok, Type *basety) {
   bool first = true;
 
-  while (!consume(&tok, tok, ";")) {
+  while (!consume(&tok, tok, TK_SEMICOLON)) {
     if (!first)
-      tok = skip(tok, ",");
+      tok = skip(tok, TK_COMMA);
     first = false;
 
     Type *ty = declarator(&tok, tok, basety);
@@ -3253,7 +3258,7 @@ static void resolve_goto_labels(void) {
     }
 
     if (x->unique_label == NULL)
-      error_tok(x->tok->next, "use of undeclared label");
+      error_tok(x->tok + 1, "use of undeclared label");
   }
 
   gotos = labels = NULL;
@@ -3279,7 +3284,7 @@ static Token *parse_gvar_decl(Token *tok, Type *basety, VarAttr *attr,
       error_tok(tok, "thread-local declaration conflicts with a same name "
                      "non-thread-local "
                      "declaration");
-    if (var->init && equal(tok, "="))
+    if (var->init && tok->kind == TK_ASSIGN)
       error_tok(tok, "redefinition of %s", var->name);
     var->is_definition = var->is_definition || !attr->is_extern;
   } else {
@@ -3293,10 +3298,10 @@ static Token *parse_gvar_decl(Token *tok, Type *basety, VarAttr *attr,
 
   tok = after_declaration(tok, var);
 
-  if (equal(tok, "=")) {
+  if (tok->kind == TK_ASSIGN) {
     if (attr->is_extern)
       error_tok(tok, "%s initialized and declared 'extern'", name_str);
-    gvar_initializer(&tok, tok->next, var);
+    gvar_initializer(&tok, tok + 1, var);
   }
 
   if (var->is_definition && !var->is_tls && !var->init)
@@ -3310,13 +3315,13 @@ static Token *parse_gvar_decl(Token *tok, Type *basety, VarAttr *attr,
 
 // asm-label = "asm" "(" <string> ")"
 static Token *parse_asm_label(Token *tok, Obj *fn) {
-  tok = skip(tok, "(");
+  tok = skip(tok, TK_LPAREN);
   if (tok->kind != TK_STR) {
     error_tok(tok, "expect string as the asm-label");
   }
   fn->asm_label = tok->str;
-  tok = tok->next;
-  tok = skip(tok, ")");
+  tok++;
+  tok = skip(tok, TK_RPAREN);
   return tok;
 }
 
@@ -3333,13 +3338,13 @@ static bool parse_func_decl(Token **rest, Token *tok, Type *basety,
     fn = sym->var;
     if (!fn || !fn->is_function)
       error_tok(tok, "redeclared %s as a different kind of symbol", name_str);
-    if (fn->is_definition && equal(tok, "{"))
+    if (fn->is_definition && tok->kind == TK_LBRACE)
       error_tok(tok, "redefinition of %s", name_str);
     if (!fn->is_static && attr->is_static)
       error_tok(tok, "static declaration of non-static function");
-    fn->is_definition = fn->is_definition || equal(tok, "{");
+    fn->is_definition = fn->is_definition || tok->kind == TK_LBRACE;
     fn->is_inline = fn->is_inline || attr->is_inline;
-    if (equal(tok, "{")) {
+    if (tok->kind == TK_LBRACE) {
       // update fn.ty because the previous function declaration may has
       // different param names
       fn->ty = ty;
@@ -3347,13 +3352,13 @@ static bool parse_func_decl(Token **rest, Token *tok, Type *basety,
   } else {
     fn = new_gvar(name_str, ty);
     fn->is_function = true;
-    fn->is_definition = equal(tok, "{");
+    fn->is_definition = tok->kind == TK_LBRACE;
     fn->is_static = attr->is_static || (attr->is_inline && !attr->is_extern);
     fn->is_inline = attr->is_inline;
   }
   tok = after_declaration(tok, fn);
 
-  if (!equal(tok, "{")) {
+  if (tok->kind != TK_LBRACE) {
     *rest = tok;
     return true;
   }
@@ -3370,10 +3375,11 @@ static bool parse_func_decl(Token **rest, Token *tok, Type *basety,
     new_lvar("", pointer_to(fty->return_ty));
 
   fn->params = locals;
-  tok = skip(tok, "{");
+  tok = skip(tok, TK_LBRACE);
 
   Obj *func_name_str =
-      new_string_literal(fn->name, array_of(ty_char, strlen(fn->name) + 1));
+      new_string_literal(fn->name, array_of(ty_char, strlen(fn->name) + 1),
+                         tok);
   push_scope("__func__")->var = func_name_str;
   push_scope("__FUNCTION__")->var = func_name_str;
   fn->body = compound_stmt(&tok, tok);
