@@ -264,6 +264,10 @@ static Type *find_tag(Parser *p, Token *tok) {
   return NULL;
 }
 
+static Type *lookup_current_tag(Parser *p, Token *tok) {
+  return hashmap_get2(&p->scope->tags, tok->loc, tok->len);
+}
+
 static Node *new_node(NodeKind kind, Token *tok) {
   Node *node = calloc(1, sizeof(Node));
   node->kind = kind;
@@ -455,15 +459,16 @@ static Initializer *new_initializer(Type *ty, bool is_flexible) {
   }
 
   if (is_agg_type(ty)) {
+    Record *record = ty->record;
     // Count the number of struct members.
     int len = 0;
-    for (Member *mem = ty->members; mem; mem = mem->next)
+    for (Member *mem = record->members; mem; mem = mem->next)
       len++;
 
     init->children = calloc(len, sizeof(Initializer *));
 
-    for (Member *mem = ty->members; mem; mem = mem->next) {
-      if (is_flexible && ty->is_flexible && !mem->next) {
+    for (Member *mem = record->members; mem; mem = mem->next) {
+      if (is_flexible && record->is_flexible && !mem->next) {
         Initializer *child = calloc(1, sizeof(Initializer));
         child->ty = mem->ty;
         child->is_flexible = true;
@@ -995,9 +1000,7 @@ static bool consume_end(Parser *p) {
 //
 // enum-list      = ident ("=" num)? ("," ident ("=" num)?)* ","?
 static Type *enum_specifier(Parser *p) {
-  Type *ty = enum_type();
-
-  // Read a struct tag.
+  // Read an enum tag.
   Token *tag = NULL;
   if (check(p, TK_IDENT))
     tag = advance(p);
@@ -1008,8 +1011,24 @@ static Type *enum_specifier(Parser *p) {
       error_tok(tag, "unknown enum type");
     if (ty->kind != TY_ENUM)
       error_tok(tag, "not an enum tag");
+    if (!ty->enumeration->integer_ty)
+      error_tok(tag, "incomplete enum type");
     return ty;
   }
+
+  if (tag) {
+    Type *existing = lookup_current_tag(p, tag);
+    if (existing) {
+      if (existing->kind != TY_ENUM)
+        error_tok(tag, "not an enum tag");
+      error_tok(tag, "redefinition of enum %.*s", tag->len, tag->loc);
+    }
+  }
+
+  Type *ty = enum_type();
+  ty->enumeration->tag = tag;
+  if (tag)
+    push_tag_scope(p, tag, ty);
 
   expect(p, TK_LBRACE);
 
@@ -1031,8 +1050,7 @@ static Type *enum_specifier(Parser *p) {
     sc->enum_val = val++;
   }
 
-  if (tag)
-    push_tag_scope(p, tag, ty);
+  ty->enumeration->integer_ty = ty_int;
   return ty;
 }
 
@@ -1291,7 +1309,7 @@ static Member *struct_designator(Parser *p, Type *ty) {
     error_tok(peek(p), "expected a field designator");
   Token *tok = peek(p);
 
-  for (Member *mem = ty->members; mem; mem = mem->next) {
+  for (Member *mem = ty->record->members; mem; mem = mem->next) {
     // Anonymous struct member
     if (mem->ty->kind == TY_STRUCT && !mem->name) {
       if (get_struct_member(mem->ty, tok)) {
@@ -1457,7 +1475,7 @@ static void array_initializer2(Parser *p, Initializer *init, int i) {
 static void struct_initializer1(Parser *p, Initializer *init) {
   expect(p, TK_LBRACE);
 
-  Member *mem = init->ty->members;
+  Member *mem = init->ty->record->members;
   bool first = true;
 
   while (!consume_end(p)) {
@@ -1522,7 +1540,7 @@ static void union_initializer(Parser *p, Initializer *init) {
     return;
   }
 
-  init->mem = init->ty->members;
+  init->mem = init->ty->record->members;
 
   if (consume(p, TK_LBRACE)) {
     initializer2(p, init->children[0]);
@@ -1569,7 +1587,7 @@ static void initializer2(Parser *p, Initializer *init) {
 
     // Fall back to member-wise initialization; only position is rewound.
     p->tok = start;
-    struct_initializer2(p, init, init->ty->members);
+    struct_initializer2(p, init, init->ty->record->members);
     return;
   }
 
@@ -1596,15 +1614,18 @@ static bool is_char_type(Type *ty) {
 static Type *copy_struct_type(Type *ty) {
   ty = copy_type(ty);
 
+  Record *record = calloc(1, sizeof(Record));
+  *record = *ty->record;
   Member head = {};
   Member *cur = &head;
-  for (Member *mem = ty->members; mem; mem = mem->next) {
+  for (Member *mem = record->members; mem; mem = mem->next) {
     Member *m = calloc(1, sizeof(Member));
     *m = *mem;
     cur = cur->next = m;
   }
 
-  ty->members = head.next;
+  record->members = head.next;
+  ty->record = record;
   return ty;
 }
 
@@ -1623,10 +1644,10 @@ static Initializer *initializer(Parser *p, Type *ty, Type **new_ty) {
 
   initializer2(p, init);
 
-  if (is_agg_type(ty) && ty->is_flexible) {
+  if (is_agg_type(ty) && ty->record->is_flexible) {
     ty = copy_struct_type(ty);
 
-    Member *mem = ty->members;
+    Member *mem = ty->record->members;
     while (mem->next)
       mem = mem->next;
     mem->ty = init->children[mem->idx]->ty;
@@ -1666,7 +1687,7 @@ static void create_lvar_init(Node *seq, Initializer *init, Type *ty,
   }
 
   if (ty->kind == TY_STRUCT && !init->expr) {
-    for (Member *mem = ty->members; mem; mem = mem->next) {
+    for (Member *mem = ty->record->members; mem; mem = mem->next) {
       InitDesg desg2 = {desg, 0, mem};
       create_lvar_init(seq, init->children[mem->idx], mem->ty, &desg2, tok);
     }
@@ -1674,7 +1695,7 @@ static void create_lvar_init(Node *seq, Initializer *init, Type *ty,
   }
 
   if (ty->kind == TY_UNION) {
-    Member *mem = init->mem ? init->mem : ty->members;
+    Member *mem = init->mem ? init->mem : ty->record->members;
     InitDesg desg2 = {desg, 0, mem};
     create_lvar_init(seq, init->children[mem->idx], mem->ty, &desg2, tok);
     return;
@@ -2732,6 +2753,13 @@ static Node *parse_prefix(Parser *p, bool allow_cast) {
   return primary(p);
 }
 
+static void check_complete_member(Token *tok, Type *ty) {
+  while (ty->kind == TY_ARRAY)
+    ty = ty->base;
+  if (is_agg_type(ty) && ty->record->state != RECORD_COMPLETE)
+    error_tok(tok, "field has incomplete type");
+}
+
 // struct-members = (declspec declarator (","  declarator)* ";")*
 static void struct_members(Parser *p, Type *ty) {
   Member head = {};
@@ -2739,12 +2767,14 @@ static void struct_members(Parser *p, Type *ty) {
   int idx = 0;
 
   while (!check(p, TK_RBRACE)) {
+    Token *start = peek(p);
     VarAttr attr = {};
     Type *basety = declspec(p, &attr);
     bool first = true;
 
     // Anonymous struct member
     if (is_agg_type(basety) && consume(p, TK_SEMICOLON)) {
+      check_complete_member(start, basety);
       Member *mem = calloc(1, sizeof(Member));
       mem->ty = basety;
       mem->idx = idx++;
@@ -2762,6 +2792,7 @@ static void struct_members(Parser *p, Type *ty) {
       Member *mem = calloc(1, sizeof(Member));
       Declarator decl = declarator(p, basety);
       mem->ty = decl.ty;
+      check_complete_member(decl.name ? decl.name : start, mem->ty);
       if (check(p, TK___ATTRIBUTE__)) {
         attribute_list(p, ty);
       }
@@ -2783,11 +2814,11 @@ static void struct_members(Parser *p, Type *ty) {
   // if were a zero-sized array.
   if (cur != &head && cur->ty->kind == TY_ARRAY && cur->ty->array_len < 0) {
     cur->ty = array_of(cur->ty->base, 0);
-    ty->is_flexible = true;
+    ty->record->is_flexible = true;
   }
 
   expect(p, TK_RBRACE);
-  ty->members = head.next;
+  ty->record->members = head.next;
 }
 
 // attribute = ("__attribute__" "(" "(" "packed" ")" ")")*
@@ -2804,7 +2835,8 @@ static void attribute_list(Parser *p, Type *ty) {
       first = false;
 
       if (consume_text(p, "packed") || consume_text(p, "__packed__")) {
-        ty->is_packed = true;
+        if (is_agg_type(ty))
+          ty->record->is_packed = true;
         continue;
       }
 
@@ -2901,10 +2933,49 @@ static void attribute_list(Parser *p, Type *ty) {
   }
 }
 
-// struct-union-decl = attribute? ident? ("{" struct-members)?
-static Type *struct_union_decl(Parser *p) {
+static char *tag_kind_name(TypeKind kind) {
+  switch (kind) {
+  case TY_STRUCT:
+    return "struct";
+  case TY_UNION:
+    return "union";
+  case TY_ENUM:
+    return "enum";
+  default:
+    return "tag";
+  }
+}
+
+static void check_tag_kind(Token *tag, Type *ty, TypeKind kind) {
+  if (ty->kind == kind)
+    return;
+  if (kind == TY_ENUM)
+    error_tok(tag, "not an enum tag");
+  error_tok(tag, "not a %s tag", tag_kind_name(kind));
+}
+
+static void error_tag_redefinition(Token *tag, TypeKind kind) {
+  error_tok(tag, "redefinition of %s %.*s", tag_kind_name(kind), tag->len,
+            tag->loc);
+}
+
+static Type *new_agg_type(TypeKind kind) {
   Type *ty = struct_type();
+  ty->kind = kind;
+  return ty;
+}
+
+// struct-union-decl = attribute? ident? ("{" struct-members)?
+static Type *struct_union_decl(Parser *p, TypeKind kind, bool *defined) {
+  *defined = false;
+
+  // Leading attributes need a type to attach to; this is the only case where
+  // a new type may be allocated before resolving an existing tag.
+  Type *ty = NULL;
+  int default_align = 0;
   if (check(p, TK___ATTRIBUTE__)) {
+    ty = new_agg_type(kind);
+    default_align = ty->align;
     attribute_list(p, ty);
   }
 
@@ -2913,16 +2984,49 @@ static Type *struct_union_decl(Parser *p) {
   if (check(p, TK_IDENT))
     tag = advance(p);
 
-  if (tag && !check(p, TK_LBRACE)) {
-    Type *ty2 = find_tag(p, tag);
-    if (ty2)
-      return ty2;
+  if (!tag && !check(p, TK_LBRACE))
+    expect(p, TK_LBRACE);
 
+  if (!check(p, TK_LBRACE)) {
+    bool standalone = check(p, TK_SEMICOLON);
+    Type *existing = standalone ? lookup_current_tag(p, tag) : find_tag(p, tag);
+    if (existing) {
+      check_tag_kind(tag, existing, kind);
+      return existing;
+    }
+
+    if (!ty)
+      ty = new_agg_type(kind);
     ty->size = -1;
     push_tag_scope(p, tag, ty);
     return ty;
   }
 
+  if (tag) {
+    Type *existing = lookup_current_tag(p, tag);
+    if (existing) {
+      check_tag_kind(tag, existing, kind);
+      if (existing->record->state != RECORD_FORWARD)
+        error_tag_redefinition(tag, kind);
+      if (ty) {
+        if (ty->record->is_packed)
+          existing->record->is_packed = true;
+        if (ty->align != default_align)
+          existing->align = ty->align;
+      }
+      ty = existing;
+    } else {
+      if (!ty)
+        ty = new_agg_type(kind);
+      push_tag_scope(p, tag, ty);
+    }
+  } else if (!ty) {
+    ty = new_agg_type(kind);
+  }
+
+  // Bind the tag before reading members so a self-reference resolves to this
+  // definition; also reject a nested redefinition of the same tag.
+  ty->record->state = RECORD_DEFINING;
   expect(p, TK_LBRACE);
 
   // Construct a struct object.
@@ -2931,33 +3035,22 @@ static Type *struct_union_decl(Parser *p) {
     attribute_list(p, ty);
   }
 
-  if (tag) {
-    // If this is a redefinition, overwrite a previous type.
-    // Otherwise, register the struct type.
-    Type *ty2 = hashmap_get2(&p->scope->tags, tag->loc, tag->len);
-    if (ty2) {
-      *ty2 = *ty;
-      return ty2;
-    }
-
-    push_tag_scope(p, tag, ty);
-  }
-
+  *defined = true;
   return ty;
 }
 
 // struct-decl = struct-union-decl
 static Type *struct_decl(Parser *p) {
-  Type *ty = struct_union_decl(p);
-  ty->kind = TY_STRUCT;
-
-  if (ty->size < 0)
+  bool defined = false;
+  Type *ty = struct_union_decl(p, TY_STRUCT, &defined);
+  if (!defined)
     return ty;
 
+  Record *record = ty->record;
   // Assign offsets within the struct to members.
   int bits = 0;
 
-  for (Member *mem = ty->members; mem; mem = mem->next) {
+  for (Member *mem = record->members; mem; mem = mem->next) {
     if (mem->is_bitfield && mem->bit_width == 0) {
       // Zero-width anonymous bitfield has a special meaning.
       // It affects only alignment.
@@ -2971,44 +3064,46 @@ static Type *struct_decl(Parser *p) {
       mem->bit_offset = bits % (sz * 8);
       bits += mem->bit_width;
     } else {
-      if (!ty->is_packed)
+      if (!record->is_packed)
         bits = align_to(bits, mem->align * 8);
       mem->offset = bits / 8;
       bits += mem->ty->size * 8;
     }
 
-    if (!ty->is_packed && ty->align < mem->align)
+    if (!record->is_packed && ty->align < mem->align)
       ty->align = mem->align;
   }
 
   ty->size = align_to(bits, ty->align * 8) / 8;
+  record->state = RECORD_COMPLETE;
   return ty;
 }
 
 // union-decl = struct-union-decl
 static Type *union_decl(Parser *p) {
-  Type *ty = struct_union_decl(p);
-  ty->kind = TY_UNION;
-
-  if (ty->size < 0)
+  bool defined = false;
+  Type *ty = struct_union_decl(p, TY_UNION, &defined);
+  if (!defined)
     return ty;
 
+  Record *record = ty->record;
   // If union, we don't have to assign offsets because they
   // are already initialized to zero. We need to compute the
   // alignment and the size though.
-  for (Member *mem = ty->members; mem; mem = mem->next) {
+  for (Member *mem = record->members; mem; mem = mem->next) {
     if (ty->align < mem->align)
       ty->align = mem->align;
     if (ty->size < mem->ty->size)
       ty->size = mem->ty->size;
   }
   ty->size = align_to(ty->size, ty->align);
+  record->state = RECORD_COMPLETE;
   return ty;
 }
 
 // Find a struct member by name.
 static Member *get_struct_member(Type *ty, Token *tok) {
-  for (Member *mem = ty->members; mem; mem = mem->next) {
+  for (Member *mem = ty->record->members; mem; mem = mem->next) {
     // Anonymous struct member
     if (is_agg_type(mem->ty) && !mem->name) {
       if (get_struct_member(mem->ty, tok))

@@ -15,6 +15,8 @@ typedef struct Literal Literal;
 typedef struct Node Node;
 typedef struct Obj Obj;
 typedef struct Member Member;
+typedef struct Record Record;
+typedef struct EnumType EnumType;
 typedef struct Initializer Initializer;
 typedef struct Function Function;
 typedef struct TranslationUnit TranslationUnit;
@@ -159,18 +161,14 @@ struct Type {
       Obj *vla_size;
     };
     struct {
-      // struct
-      Member *members;
-      bool is_flexible;
-      bool is_packed;
-    };
-    struct {
       // func
       Type *return_ty;
       Type **params;
       int param_count;
       FuncKind func_kind;
     };
+    Record *record;        // struct/union definition
+    EnumType *enumeration; // enum definition
   };
 };
 
@@ -187,6 +185,24 @@ struct Member {
   bool is_bitfield;
   int bit_offset;
   int bit_width;
+};
+
+typedef enum {
+  RECORD_FORWARD,
+  RECORD_DEFINING,
+  RECORD_COMPLETE,
+} RecordState;
+
+struct Record {
+  Member *members;
+  bool is_packed;
+  bool is_flexible;
+  RecordState state;
+};
+
+struct EnumType {
+  Token *tag;
+  Type *integer_ty;
 };
 
 extern Type *ty_void;

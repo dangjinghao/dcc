@@ -66,6 +66,10 @@ static Type *new_type(TypeKind kind, int size, int align) {
   ty->kind = kind;
   ty->size = size;
   ty->align = align;
+  if (kind == TY_STRUCT || kind == TY_UNION)
+    ty->record = calloc(1, sizeof(Record));
+  else if (kind == TY_ENUM)
+    ty->enumeration = calloc(1, sizeof(EnumType));
   return ty;
 }
 
@@ -103,7 +107,7 @@ static int type_rank(Type *ty) { return basic_types[ty->kind].rank; }
 
 static Type *type_integer_promotion(Type *ty) {
   if (ty->kind == TY_ENUM)
-    return ty_int;
+    return ty->enumeration->integer_ty;
   if (is_integer(ty) && type_rank(ty) < type_rank(ty_int))
     return ty_int;
   return ty;
@@ -175,6 +179,11 @@ bool is_compatible(Type *t1, Type *t2) {
     return t1->array_len < 0 || t2->array_len < 0 ||
            t1->array_len == t2->array_len;
   }
+  case TY_ENUM:
+    return t1->enumeration == t2->enumeration;
+  case TY_STRUCT:
+  case TY_UNION:
+    return t1->record == t2->record;
   default:
     break;
   }
@@ -245,7 +254,8 @@ Type *struct_full_type2(size_t nmem, Type **members, int *members_attr_align) {
     }
     cur = cur->next = mem;
   }
-  ty->members = head.next;
+  ty->record->members = head.next;
+  ty->record->state = RECORD_COMPLETE;
   return ty;
 }
 

@@ -464,12 +464,12 @@ static void write_type(ReprCtx *ctx, Type *ty) {
       fprintf(ctx->out, "}");
     }
   }
-  if ((ty->kind == TY_STRUCT || ty->kind == TY_UNION) && ty->members) {
+  if ((ty->kind == TY_STRUCT || ty->kind == TY_UNION) && ty->record->members) {
     childlist_add_start(&cl);
     fprintf(ctx->out, "{\"name\":\"members\"");
     ChildList ml;
     childlist_init(&ml, ctx->out);
-    write_member_list(ctx, &ml, ty->members);
+    write_member_list(ctx, &ml, ty->record->members);
     childlist_close(&ml);
     fprintf(ctx->out, "}");
   }

@@ -124,7 +124,7 @@ static LLVMValueRef gen_stmt(Node *node);
 
 // Returns true if the struct type has any bitfield member.
 static bool is_struct_bitfield(Type *ty) {
-  for (Member *m = ty->members; m; m = m->next)
+  for (Member *m = ty->record->members; m; m = m->next)
     if (m->is_bitfield)
       return true;
   return false;
@@ -134,7 +134,7 @@ enum { CLASS_INT = 0, CLASS_SSE = 1 };
 
 static int eightbyte_class(Type *ty, int start_offset) {
   bool has_int = false, has_sse = false;
-  for (Member *m = ty->members; m; m = m->next) {
+  for (Member *m = ty->record->members; m; m = m->next) {
     int begin = m->offset < start_offset ? start_offset : m->offset;
     int end = m->offset + m->ty->size < start_offset + 8
                   ? m->offset + m->ty->size
@@ -164,7 +164,7 @@ static int eightbyte_class(Type *ty, int start_offset) {
 
 static int eightbyte_data_size(Type *ty, int start_offset) {
   int bytes = 0;
-  for (Member *m = ty->members; m; m = m->next) {
+  for (Member *m = ty->record->members; m; m = m->next) {
     int begin = m->offset < start_offset ? start_offset : m->offset;
     int end = m->offset + m->ty->size < start_offset + 8
                   ? m->offset + m->ty->size
@@ -177,7 +177,7 @@ static int eightbyte_data_size(Type *ty, int start_offset) {
 
 static LLVMTypeRef sse_eightbyte_type(Type *ty, int start_offset) {
   int sse_bytes = 0;
-  for (Member *m = ty->members; m; m = m->next) {
+  for (Member *m = ty->record->members; m; m = m->next) {
     Type *mt = m->ty;
     while (mt->kind == TY_ARRAY)
       mt = mt->base;
@@ -285,18 +285,20 @@ static LLVMTypeRef type_convert(Type *ty) {
     return LLVMArrayType2(type_convert(ty->base), repr_array_len);
   }
   case TY_STRUCT: {
+    bool packed = ty->record->is_packed;
     if (is_struct_bitfield(ty)) {
       // Bitfield structs may have overlapping storage units that LLVM
       // typed structs cannot express. Decay to a byte array.
       LLVMTypeRef i8_arr = LLVMArrayType2(LLVMInt8TypeInContext(C), ty->size);
-      return LLVMStructTypeInContext(C, &i8_arr, 1, ty->is_packed);
+      return LLVMStructTypeInContext(C, &i8_arr, 1, packed);
     }
 
-    size_t member_count = next_iter_count(ty->members);
+    Member *members = ty->record->members;
+    size_t member_count = next_iter_count(members);
     LLVMTypeRef *members_type = calloc(member_count, sizeof(LLVMTypeRef));
     {
       size_t members_type_idx = 0;
-      for (Member *m = ty->members; m; m = m->next) {
+      for (Member *m = members; m; m = m->next) {
         if (m->align != m->ty->align) {
           todo_impl("aligned member in struct");
         }
@@ -305,7 +307,7 @@ static LLVMTypeRef type_convert(Type *ty) {
       assert(member_count == members_type_idx);
     }
     LLVMTypeRef r =
-        LLVMStructTypeInContext(C, members_type, member_count, ty->is_packed);
+        LLVMStructTypeInContext(C, members_type, member_count, packed);
     free(members_type);
     return r;
   }
@@ -354,8 +356,11 @@ static LLVMTypeRef type_convert(Type *ty) {
   }
   case TY_UNION: {
     // find max type member and init union as this type
-    Type *max_ty = ty->members->ty;
-    for (Member *mem = ty->members; mem; mem = mem->next) {
+    Member *members = ty->record->members;
+    if (!members)
+      return LLVMInt8TypeInContext(C);
+    Type *max_ty = members->ty;
+    for (Member *mem = members; mem; mem = mem->next) {
       if (max_ty->size < mem->ty->size)
         max_ty = mem->ty;
     }
@@ -407,7 +412,7 @@ static uint64_t read_buf(char *buf, int sz) {
 // or global variables) are skipped - they will be handled separately as
 // native LLVM constants by init_bitfield_struct_global.
 static void fill_bitfield_buf(Type *ty, Initializer *init, uint8_t *buf) {
-  for (Member *m = ty->members; m; m = m->next) {
+  for (Member *m = ty->record->members; m; m = m->next) {
     Initializer *child = init->children[m->idx];
     if (!child)
       continue;
@@ -494,9 +499,7 @@ ARRAY_DEFINE(RelocArray, RelocEntry, reloc_array_push, 8)
 // outermost struct.
 static void collect_relocs_rec(Type *ty, Initializer *init, int base_offset,
                                RelocArray *relocs) {
-  if (!ty->members)
-    return;
-  for (Member *m = ty->members; m; m = m->next) {
+  for (Member *m = ty->record->members; m; m = m->next) {
     Initializer *child = init->children[m->idx];
     if (!child || m->is_bitfield)
       continue;
@@ -555,7 +558,7 @@ static LLVMValueRef init_bitfield_struct_global(Type *ty, Initializer *init) {
     free(gap_bytes);
   }
 
-  bool packed = ty->is_packed || n_reloc > 0;
+  bool packed = ty->record->is_packed || n_reloc > 0;
   LLVMValueRef r = LLVMConstStructInContext(C, elems, n_elems, packed);
   free(elems);
   free(reloc_list.data);
@@ -596,10 +599,11 @@ static LLVMValueRef init_global_data(Type *ty, Initializer *init) {
     if (is_struct_bitfield(ty)) {
       init_val = init_bitfield_struct_global(ty, init);
     } else {
-      size_t member_count = next_iter_count(ty->members);
+      Member *members = ty->record->members;
+      size_t member_count = next_iter_count(members);
       LLVMValueRef *cv_array = calloc(member_count, sizeof(LLVMValueRef));
       size_t cv_array_idx = 0;
-      for (Member *m = ty->members; m; m = m->next)
+      for (Member *m = members; m; m = m->next)
         cv_array[cv_array_idx++] =
             init_global_data(m->ty, init->children[m->idx]);
       assert(cv_array_idx == member_count);
