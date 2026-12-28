@@ -42,14 +42,14 @@ int main(int argc, char **argv) {
   check(tok[4].kind == TK_IF && !tok[4].literal, "if");
   check(tok[5].kind == TK_IDENT && !tok[5].literal, "ifx");
   check(tok[6].kind == TK_STR && tok[6].literal && tok[6].literal->ty &&
-            tok[6].literal->ty->size == 5 && tok[6].literal->str &&
+            type_size(tok[6].literal->ty) == 5 && tok[6].literal->str &&
             memcmp(tok[6].literal->str, "abcd", 5) == 0,
         "narrow string");
   check(tok[7].kind == TK_SEMICOLON && !tok[7].literal, ";");
 
   int mixed[] = {'h', 'i', 'y', 'o', 0};
   check(tok[8].kind == TK_STR && tok[8].literal && tok[8].literal->ty &&
-            tok[8].literal->ty->size == (int)sizeof(mixed) &&
+            type_size(tok[8].literal->ty) == (int)sizeof(mixed) &&
             tok[8].literal->str &&
             memcmp(tok[8].literal->str, mixed, sizeof(mixed)) == 0,
         "mixed string");

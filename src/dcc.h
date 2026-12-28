@@ -198,6 +198,8 @@ struct Record {
   bool is_packed;
   bool is_flexible;
   RecordState state;
+  int size;
+  int align;
 };
 
 struct EnumType {
@@ -231,6 +233,9 @@ bool is_flonum(Type *ty);
 bool is_numeric(Type *ty);
 bool is_agg_type(Type *ty);
 bool is_large_agg_type(Type *ty);
+int type_size(Type *ty);
+int type_align(Type *ty);
+void type_set_align(Type *ty, int align);
 bool is_compatible(Type *t1, Type *t2);
 Type *copy_type(Type *ty);
 Type *pointer_to(Type *base);

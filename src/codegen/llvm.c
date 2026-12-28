@@ -136,9 +136,9 @@ static int eightbyte_class(Type *ty, int start_offset) {
   bool has_int = false, has_sse = false;
   for (Member *m = ty->record->members; m; m = m->next) {
     int begin = m->offset < start_offset ? start_offset : m->offset;
-    int end = m->offset + m->ty->size < start_offset + 8
-                  ? m->offset + m->ty->size
-                  : start_offset + 8;
+    int mem_size = type_size(m->ty);
+    int end = m->offset + mem_size < start_offset + 8 ? m->offset + mem_size
+                                                      : start_offset + 8;
     if (begin >= end)
       continue;
     Type *mt = m->ty;
@@ -166,9 +166,9 @@ static int eightbyte_data_size(Type *ty, int start_offset) {
   int bytes = 0;
   for (Member *m = ty->record->members; m; m = m->next) {
     int begin = m->offset < start_offset ? start_offset : m->offset;
-    int end = m->offset + m->ty->size < start_offset + 8
-                  ? m->offset + m->ty->size
-                  : start_offset + 8;
+    int mem_size = type_size(m->ty);
+    int end = m->offset + mem_size < start_offset + 8 ? m->offset + mem_size
+                                                      : start_offset + 8;
     if (begin < end)
       bytes += end - begin;
   }
@@ -181,7 +181,7 @@ static LLVMTypeRef sse_eightbyte_type(Type *ty, int start_offset) {
     Type *mt = m->ty;
     while (mt->kind == TY_ARRAY)
       mt = mt->base;
-    int offset = m->offset, size = m->ty->size;
+    int offset = m->offset, size = type_size(m->ty);
     int begin = offset < start_offset ? start_offset : offset;
     int end =
         offset + size < start_offset + 8 ? offset + size : start_offset + 8;
@@ -206,7 +206,7 @@ static LLVMTypeRef sse_eightbyte_type(Type *ty, int start_offset) {
 }
 
 static LLVMTypeRef abi_coerce_arg_type(Type *ty) {
-  if (!is_agg_type(ty) || is_large_agg_type(ty) || ty->size > 16)
+  if (!is_agg_type(ty) || is_large_agg_type(ty) || type_size(ty) > 16)
     return type_convert(ty);
 
   int cls0 = eightbyte_class(ty, 0);
@@ -216,7 +216,7 @@ static LLVMTypeRef abi_coerce_arg_type(Type *ty) {
   else
     t0 = LLVMIntTypeInContext(C, eightbyte_data_size(ty, 0) * 8);
 
-  if (ty->size <= 8)
+  if (type_size(ty) <= 8)
     return t0;
 
   int cls1 = eightbyte_class(ty, 8);
@@ -289,7 +289,8 @@ static LLVMTypeRef type_convert(Type *ty) {
     if (is_struct_bitfield(ty)) {
       // Bitfield structs may have overlapping storage units that LLVM
       // typed structs cannot express. Decay to a byte array.
-      LLVMTypeRef i8_arr = LLVMArrayType2(LLVMInt8TypeInContext(C), ty->size);
+      LLVMTypeRef i8_arr =
+          LLVMArrayType2(LLVMInt8TypeInContext(C), type_size(ty));
       return LLVMStructTypeInContext(C, &i8_arr, 1, packed);
     }
 
@@ -299,7 +300,7 @@ static LLVMTypeRef type_convert(Type *ty) {
     {
       size_t members_type_idx = 0;
       for (Member *m = members; m; m = m->next) {
-        if (m->align != m->ty->align) {
+        if (m->align != type_align(m->ty)) {
           todo_impl("aligned member in struct");
         }
         members_type[members_type_idx++] = type_convert(m->ty);
@@ -361,7 +362,7 @@ static LLVMTypeRef type_convert(Type *ty) {
       return LLVMInt8TypeInContext(C);
     Type *max_ty = members->ty;
     for (Member *mem = members; mem; mem = mem->next) {
-      if (max_ty->size < mem->ty->size)
+      if (type_size(max_ty) < type_size(mem->ty))
         max_ty = mem->ty;
     }
     return type_convert(max_ty);
@@ -421,7 +422,7 @@ static void fill_bitfield_buf(Type *ty, Initializer *init, uint8_t *buf) {
       if (!child->expr)
         continue;
       int64_t val = eval(child->expr);
-      int sz = m->ty->size;
+      int sz = type_size(m->ty);
       uint64_t mask = (1ULL << m->bit_width) - 1;
       uint64_t bits = ((uint64_t)val & mask) << m->bit_offset;
 
@@ -436,7 +437,7 @@ static void fill_bitfield_buf(Type *ty, Initializer *init, uint8_t *buf) {
         // Relocation member - skip, handled separately
         continue;
       }
-      write_buf((char *)(buf + m->offset), (uint64_t)val, m->ty->size);
+      write_buf((char *)(buf + m->offset), (uint64_t)val, type_size(m->ty));
     }
   }
 }
@@ -509,14 +510,14 @@ static void collect_relocs_rec(Type *ty, Initializer *init, int base_offset,
     }
     LLVMValueRef val = gen_scalar_reloc_init(m->ty, child);
     if (val) {
-      reloc_array_push(relocs,
-                       (RelocEntry){base_offset + m->offset, m->ty->size, val});
+      reloc_array_push(
+          relocs, (RelocEntry){base_offset + m->offset, type_size(m->ty), val});
     }
   }
 }
 
 static LLVMValueRef init_bitfield_struct_global(Type *ty, Initializer *init) {
-  int sz = ty->size;
+  int sz = type_size(ty);
   uint8_t *buf = calloc(sz, 1);
   fill_bitfield_buf(ty, init, buf);
 
@@ -582,7 +583,7 @@ static LLVMValueRef init_global_data(Type *ty, Initializer *init) {
       // create specific union type
       LLVMValueRef val =
           init_global_data(init_mem->ty, init->children[init_mem->idx]);
-      int padding = ty->size - init_mem->ty->size;
+      int padding = type_size(ty) - type_size(init_mem->ty);
       if (padding > 0) {
         LLVMValueRef pad =
             LLVMConstNull(LLVMArrayType(LLVMInt8TypeInContext(C), padding));
@@ -674,7 +675,7 @@ static void llvm_set_value_attr(Obj *o, LLVMValueRef v) {
       LLVMAddAttributeAtIndex(v, LLVMAttributeFunctionIndex, inline_attr);
     }
   } else {
-    LLVMSetAlignment(v, o->ty->align);
+    LLVMSetAlignment(v, type_align(o->ty));
     if (opt_fcommon && o->is_tentative) {
       LLVMSetLinkage(v, LLVMCommonLinkage);
     }
@@ -968,7 +969,7 @@ static LLVMValueRef gen_ptr_index(Node *idx) {
 // Read a bitfield value from its storage unit. `ptr` points to the
 // start of the storage unit byte (from GEP into the [N x i8] array).
 static LLVMValueRef bf_load(Member *mem, LLVMValueRef ptr) {
-  int sz = mem->ty->size;
+  int sz = type_size(mem->ty);
   LLVMTypeRef ity = LLVMIntTypeInContext(C, sz * 8);
 
   LLVMValueRef unit = LLVMBuildLoad2(B, ity, ptr, "bf_unit");
@@ -992,7 +993,7 @@ static LLVMValueRef bf_load(Member *mem, LLVMValueRef ptr) {
 // Store a value into a bitfield. `ptr` points to the start of the
 // storage unit byte. Performs read-modify-write.
 static void bf_store(Member *mem, LLVMValueRef ptr, LLVMValueRef val) {
-  int sz = mem->ty->size;
+  int sz = type_size(mem->ty);
   LLVMTypeRef ity = LLVMIntTypeInContext(C, sz * 8);
   uint64_t bf_mask = (1ULL << mem->bit_width) - 1;
 
@@ -1098,7 +1099,7 @@ static LLVMValueRef load(Type *pointee_ty, LLVMValueRef ptr) {
   LLVMValueRef load_v =
       LLVMBuildLoad2(B, type_convert(pointee_ty), ptr, "load");
   // LLVM atomic memory operation needs restrict alignment
-  LLVMSetAlignment(load_v, pointee_ty->align);
+  LLVMSetAlignment(load_v, type_align(pointee_ty));
   if (pointee_ty->is_atomic)
     LLVMSetOrdering(load_v, LLVMAtomicOrderingSequentiallyConsistent);
   return load_v;
@@ -1110,7 +1111,7 @@ static void store(Type *ty, LLVMValueRef ptr, LLVMValueRef v) {
   case TY_UNION: {
     if (is_large_agg_type(ty)) {
       // v is the agg ptr if it is large agg
-      llvm_memcpy(ptr, v, ty->size, false);
+      llvm_memcpy(ptr, v, type_size(ty), false);
       return;
     }
     // small agg type is already loaded in v by gen_expr
@@ -1120,7 +1121,7 @@ static void store(Type *ty, LLVMValueRef ptr, LLVMValueRef v) {
   }
   LLVMValueRef store_v = LLVMBuildStore(B, v, ptr);
   // LLVM atomic memory operation needs restrict alignment
-  LLVMSetAlignment(store_v, ty->align);
+  LLVMSetAlignment(store_v, type_align(ty));
   if (ty->is_atomic)
     LLVMSetOrdering(store_v, LLVMAtomicOrderingSequentiallyConsistent);
 }
@@ -1545,7 +1546,7 @@ static LLVMValueRef gen_expr_sa_ptr_add(Node *node) {
   if (node->lhs->ty->is_atomic) {
     rhs = LLVMBuildMul(B, rhs,
                        LLVMConstInt(LLVMInt64TypeInContext(C),
-                                    node->lhs->ty->base->size, false),
+                                    type_size(node->lhs->ty->base), false),
                        "");
     LLVMValueRef old_v =
         LLVMBuildAtomicRMW(B, LLVMAtomicRMWBinOpAdd, ptr, rhs,
@@ -1577,7 +1578,7 @@ static LLVMValueRef gen_expr_sa_ptr_sub(Node *node) {
   if (node->lhs->ty->is_atomic) {
     rhs = LLVMBuildMul(B, rhs,
                        LLVMConstInt(LLVMInt64TypeInContext(C),
-                                    node->lhs->ty->base->size, false),
+                                    type_size(node->lhs->ty->base), false),
                        "");
     rhs = LLVMBuildNeg(B, rhs, "");
     LLVMValueRef old_v =
@@ -1968,6 +1969,11 @@ static LLVMValueRef gen_expr_assign(Node *node) {
     bf_store(node->lhs->member, ptr, v);
     return bf_load(node->lhs->member, ptr);
   }
+  if (node->lhs->kind == ND_VLA_PTR) {
+    // Store the array address, not an element value; keep slot alignment.
+    store(pointer_to(node->lhs->ty->base), ptr, v);
+    return v;
+  }
   store(node->ty, ptr, v);
   return load(node->lhs->ty, ptr);
 }
@@ -2090,8 +2096,8 @@ static LLVMValueRef gen_expr(Node *node) {
   }
   case ND_MEMZERO: {
     assert(node->var->codegen_data);
-    llvm_memset((LLVMValueRef)node->var->codegen_data, 0, node->var->ty->size,
-                false);
+    llvm_memset((LLVMValueRef)node->var->codegen_data, 0,
+                type_size(node->var->ty), false);
     return NULL;
   }
   case ND_COND: {
@@ -2245,7 +2251,7 @@ static LLVMValueRef gen_stmt(Node *node) {
     if (is_agg_type(node->lhs->ty)) {
       LLVMValueRef v = gen_expr(node->lhs);
       if (is_large_agg_type(node->lhs->ty)) {
-        llvm_memcpy(LLVMGetParam(F, 0), v, node->lhs->ty->size, false);
+        llvm_memcpy(LLVMGetParam(F, 0), v, type_size(node->lhs->ty), false);
         LLVMBuildRetVoid(B);
         return NULL;
       }

@@ -325,7 +325,7 @@ static char *decode_string_literal(char *quote, char *end, Type *basety,
                                    int *out_len) {
   int len = 0;
 
-  if (basety->size == 1) {
+  if (type_size(basety) == 1) {
     char *buf = calloc(end - quote + 1, sizeof(char));
     for (char *p = quote + 1; p < end;) {
       if (*p == '\\')
@@ -337,7 +337,7 @@ static char *decode_string_literal(char *quote, char *end, Type *basety,
     return buf;
   }
 
-  if (basety->size == 2) {
+  if (type_size(basety) == 2) {
     uint16_t *buf = calloc(end - quote + 1, sizeof(uint16_t));
     for (char *p = quote + 1; p < end;) {
       if (*p == '\\') {
@@ -919,24 +919,26 @@ static void join_string_literal_group(Token *group, int count) {
     }
   }
 
-  if (basety->size > 1) {
+  if (type_size(basety) > 1) {
     for (int i = 0; i < count; i++) {
-      if (group[i].literal->ty->base->size == 1)
+      if (type_size(group[i].literal->ty->base) == 1)
         reencode_string_literal(&group[i], basety);
     }
   }
 
   Type *base = group[0].literal->ty->base;
+  int base_size = type_size(base);
   int len = group[0].literal->ty->array_len;
   for (int i = 1; i < count; i++)
     len += group[i].literal->ty->array_len - 1;
 
-  char *buf = calloc(len, base->size);
+  char *buf = calloc(len, base_size);
   int offset = 0;
   for (int i = 0; i < count; i++) {
     Token *tok = &group[i];
-    memcpy(buf + offset, tok->literal->str, tok->literal->ty->size);
-    offset += tok->literal->ty->size - base->size;
+    int lit_size = type_size(tok->literal->ty);
+    memcpy(buf + offset, tok->literal->str, lit_size);
+    offset += lit_size - base_size;
     free(tok->literal->str);
     if (i > 0)
       free(tok->literal);

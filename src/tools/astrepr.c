@@ -428,14 +428,15 @@ static void write_type(ReprCtx *ctx, Type *ty) {
   }
   if (seen_put(&ctx->seen_type, ty)) {
     const char *k = TypeKind_string[ty->kind];
-    char *summary =
-        format("Type(ref) %s size=%d align=%d", k, ty->size, ty->align);
+    char *summary = format("Type(ref) %s size=%d align=%d", k, type_size(ty),
+                           type_align(ty));
     write_ref(ctx->out, summary);
     return;
   }
 
   const char *k = TypeKind_string[ty->kind];
-  char *name = format("Type %s size=%d align=%d", k, ty->size, ty->align);
+  char *name =
+      format("Type %s size=%d align=%d", k, type_size(ty), type_align(ty));
 
   fprintf(ctx->out, "{\"name\":");
   json_write_string(ctx->out, name);

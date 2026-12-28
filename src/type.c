@@ -64,12 +64,16 @@ Type *ty_ldouble = &basic_types[TY_LDOUBLE].ty;
 static Type *new_type(TypeKind kind, int size, int align) {
   Type *ty = calloc(1, sizeof(Type));
   ty->kind = kind;
-  ty->size = size;
-  ty->align = align;
-  if (kind == TY_STRUCT || kind == TY_UNION)
+  if (kind == TY_STRUCT || kind == TY_UNION) {
     ty->record = calloc(1, sizeof(Record));
-  else if (kind == TY_ENUM)
-    ty->enumeration = calloc(1, sizeof(EnumType));
+    ty->record->size = size;
+    ty->record->align = align;
+  } else {
+    ty->size = size;
+    ty->align = align;
+    if (kind == TY_ENUM)
+      ty->enumeration = calloc(1, sizeof(EnumType));
+  }
   return ty;
 }
 
@@ -99,7 +103,47 @@ bool is_agg_type(Type *ty) {
 bool is_large_agg_type(Type *ty) {
   if (!is_agg_type(ty))
     return false;
-  return ty->size > 16;
+  return type_size(ty) > 16;
+}
+
+int type_size(Type *ty) {
+  switch (ty->kind) {
+  case TY_ARRAY: {
+    if (ty->array_len < 0)
+      return -1;
+    int base = type_size(ty->base);
+    if (base < 0)
+      return -1;
+    return base * ty->array_len;
+  }
+  case TY_VLA:
+    return -1;
+  case TY_STRUCT:
+  case TY_UNION:
+    return ty->record->size;
+  default:
+    return ty->size;
+  }
+}
+
+int type_align(Type *ty) {
+  switch (ty->kind) {
+  case TY_ARRAY:
+  case TY_VLA:
+    return type_align(ty->base);
+  case TY_STRUCT:
+  case TY_UNION:
+    return ty->record->align;
+  default:
+    return ty->align;
+  }
+}
+
+void type_set_align(Type *ty, int align) {
+  if (is_agg_type(ty))
+    ty->record->align = align;
+  else
+    ty->align = align;
 }
 
 /* Integer promotion and conversion rank helpers (C11 6.3.1.1). */
@@ -214,17 +258,14 @@ Type *func_type(Type *ret_ty, Type **params, int param_count,
 }
 
 Type *array_of(Type *base, int len) {
-  Type *ty = new_type(TY_ARRAY, base->size * len, base->align);
+  Type *ty = new_type(TY_ARRAY, 0, 0);
   ty->base = base;
   ty->array_len = len;
   return ty;
 }
 
 Type *vla_of(Type *base, Node *len) {
-  // VLA size and alignment cannot be determined at compile time.
-  // Storing 8 as a placeholder is harmless; the actual size comes from
-  // the expression tree.
-  Type *ty = new_type(TY_VLA, 8, 8);
+  Type *ty = new_type(TY_VLA, 0, 0);
   ty->base = base;
   ty->vla_len = len;
   return ty;
@@ -250,7 +291,7 @@ Type *struct_full_type2(size_t nmem, Type **members, int *members_attr_align) {
     if (members_attr_align && members_attr_align[i]) {
       mem->align = members_attr_align[i];
     } else {
-      mem->align = mem->ty->align;
+      mem->align = type_align(mem->ty);
     }
     cur = cur->next = mem;
   }

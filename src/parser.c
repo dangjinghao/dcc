@@ -211,7 +211,8 @@ static Node *parse_postfix(Parser *p, Node *lhs, Token *tok);
 static Node *parse_unary(Parser *p);
 static Node *conditional(Parser *p);
 static Node *new_add(Node *lhs, Node *rhs, Token *tok, bool self_assign);
-static Node *new_sub(Node *lhs, Node *rhs, Token *tok, bool self_assign);
+static Node *new_sub(Parser *p, Node *lhs, Node *rhs, Token *tok,
+                     bool self_assign);
 static Member *get_struct_member(Type *ty, Token *tok);
 static Type *struct_decl(Parser *p);
 static Type *union_decl(Parser *p);
@@ -437,9 +438,7 @@ static Type *merge_decl_type(Type *old_ty, Type *new_ty) {
 }
 
 static bool is_incomplete_type(Type *ty) {
-  if (ty->kind == TY_ARRAY)
-    return ty->array_len < 0 || is_incomplete_type(ty->base);
-  return ty->size < 0;
+  return ty->kind != TY_VLA && type_size(ty) < 0;
 }
 
 static Initializer *new_initializer(Type *ty, bool is_flexible) {
@@ -447,7 +446,7 @@ static Initializer *new_initializer(Type *ty, bool is_flexible) {
   init->ty = ty;
 
   if (ty->kind == TY_ARRAY) {
-    if (is_flexible && ty->size < 0) {
+    if (is_flexible && type_size(ty) < 0) {
       init->is_flexible = true;
       return init;
     }
@@ -488,7 +487,7 @@ static Initializer *new_string_literal_initializer(Type *ty, char *lit,
   Initializer *init = new_initializer(ty, false);
   size_t len = ty->array_len;
   assert(len);
-  switch (init->ty->base->size) {
+  switch (type_size(init->ty->base)) {
   case 1: {
     char *str = lit;
     for (size_t i = 0; i < len; i++)
@@ -518,7 +517,7 @@ static Obj *new_var(char *name, Type *ty, ObjKind kind) {
   Obj *var = calloc(1, sizeof(Obj));
   var->name = name;
   var->ty = ty;
-  var->align = ty->align;
+  var->align = type_align(ty);
   var->kind = kind;
   return var;
 }
@@ -680,7 +679,7 @@ static Type *declspec(Parser *p, VarAttr *attr) {
       expect(p, TK_LPAREN);
 
       if (is_typename(p, peek(p)))
-        attr->align = typename(p)->align;
+        attr->align = type_align(typename(p));
       else
         attr->align = const_expr(p);
       expect(p, TK_RPAREN);
@@ -1081,12 +1080,26 @@ static void compute_vla_size(Parser *p, Node *seq, Type *ty, Token *tok) {
   if (ty->base->kind == TY_VLA)
     base_sz = new_var_node(ty->base->vla_size, tok);
   else
-    base_sz = new_num(ty->base->size, tok);
+    base_sz = new_num(type_size(ty->base), tok);
 
   ty->vla_size = new_lvar(p, "", ty_ulong);
   Node *expr = new_binary(ND_ASSIGN, new_var_node(ty->vla_size, tok),
                           new_binary(ND_MUL, ty->vla_len, base_sz, tok), tok);
   seq_add_node(seq, expr);
+}
+
+static Node *sizeof_type(Parser *p, Type *ty, Token *tok) {
+  if (ty->kind != TY_VLA)
+    return new_ulong(type_size(ty), tok);
+
+  if (ty->vla_size)
+    return new_var_node(ty->vla_size, tok);
+
+  Node *seq = new_seq(tok);
+  compute_vla_size(p, seq, ty, tok);
+  Node *rhs = new_var_node(ty->vla_size, tok);
+  seq_add_node(seq, rhs);
+  return seq;
 }
 
 static Node *new_alloca(Node *sz) {
@@ -1200,7 +1213,7 @@ static Node *declaration(Parser *p, Type *basety, VarAttr *attr,
       cur = cur->next = new_unary(ND_EXPR_STMT, expr, peek(p));
     }
 
-    if (var->ty->size < 0)
+    if (type_size(var->ty) < 0)
       error_tok(decl.name, "variable has incomplete type");
     if (var->ty->kind == TY_VOID)
       error_tok(decl.name, "variable declared void");
@@ -1231,7 +1244,7 @@ static void string_initializer(Parser *p, Initializer *init) {
 
   int len = MIN(init->ty->array_len, tok->literal->ty->array_len);
 
-  switch (init->ty->base->size) {
+  switch (type_size(init->ty->base)) {
   case 1: {
     char *str = tok->literal->str;
     for (int i = 0; i < len; i++)
@@ -1651,7 +1664,7 @@ static Initializer *initializer(Parser *p, Type *ty, Type **new_ty) {
     while (mem->next)
       mem = mem->next;
     mem->ty = init->children[mem->idx]->ty;
-    ty->size += mem->ty->size;
+    ty->record->size += type_size(mem->ty);
 
     *new_ty = ty;
     return init;
@@ -2148,14 +2161,14 @@ int64_t eval2(Node *node, Node **label_node) {
     if (node->lhs->ty->base) {
       // node->rhs is the element index; convert to byte offset.
       return eval2(node->lhs, label_node) +
-             eval(node->rhs) * node->lhs->ty->base->size;
+             eval(node->rhs) * type_size(node->lhs->ty->base);
     }
     return eval2(node->lhs, label_node) + eval(node->rhs);
   }
   case ND_SUB: {
     if (node->lhs->ty->base) {
       return eval2(node->lhs, label_node) -
-             eval(node->rhs) * node->lhs->ty->base->size;
+             eval(node->rhs) * type_size(node->lhs->ty->base);
     }
     return eval2(node->lhs, label_node) - eval(node->rhs);
   }
@@ -2180,7 +2193,7 @@ int64_t eval2(Node *node, Node **label_node) {
   case ND_SHL:
     return eval(node->lhs) << eval(node->rhs);
   case ND_SHR:
-    if (is_unsigned(node->ty) && node->ty->size == 8)
+    if (is_unsigned(node->ty) && type_size(node->ty) == 8)
       return (uint64_t)eval(node->lhs) >> eval(node->rhs);
     return eval(node->lhs) >> eval(node->rhs);
   case ND_EQ:
@@ -2211,7 +2224,7 @@ int64_t eval2(Node *node, Node **label_node) {
   case ND_CAST: {
     int64_t val = eval2(node->lhs, label_node);
     if (is_integer(node->ty)) {
-      switch (node->ty->size) {
+      switch (type_size(node->ty)) {
       case 1:
         return is_unsigned(node->ty) ? (uint8_t)val : (int8_t)val;
       case 2:
@@ -2270,14 +2283,14 @@ static int64_t eval_lval_addr_offset(Node *node, Node **label_node) {
     if (node->lhs->ty->base) {
       // ptr
       return eval_lval_addr_offset(node->lhs, label_node) +
-             eval(node->rhs) * node->lhs->ty->base->size;
+             eval(node->rhs) * type_size(node->lhs->ty->base);
     }
     break;
   case ND_SUB: {
     if (node->lhs->ty->base) {
       // ptr
       return eval_lval_addr_offset(node->lhs, label_node) -
-             eval(node->rhs) * node->lhs->ty->base->size;
+             eval(node->rhs) * type_size(node->lhs->ty->base);
     }
     break;
   }
@@ -2442,7 +2455,8 @@ static Node *new_add(Node *lhs, Node *rhs, Token *tok, bool self_assign) {
 }
 
 // Like `+`, `-` is overloaded for the pointer type.
-static Node *new_sub(Node *lhs, Node *rhs, Token *tok, bool self_assign) {
+static Node *new_sub(Parser *p, Node *lhs, Node *rhs, Token *tok,
+                     bool self_assign) {
   add_type(lhs, false);
   add_type(rhs, false);
 
@@ -2472,7 +2486,12 @@ static Node *new_sub(Node *lhs, Node *rhs, Token *tok, bool self_assign) {
     rhs = new_cast(rhs, ty_ulong);
     Node *node = new_binary(ND_SUB, lhs, rhs, tok);
     node->ty = ty_long;
-    return new_binary(ND_DIV, node, new_num(ptr_ty->base->size, tok), tok);
+    Node *base_size;
+    if (ptr_ty->base->kind == TY_VLA)
+      base_size = new_cast(sizeof_type(p, ptr_ty->base, tok), ty_long);
+    else
+      base_size = new_num(type_size(ptr_ty->base), tok);
+    return new_binary(ND_DIV, node, base_size, tok);
   }
 
   error_tok(tok, "invalid operands");
@@ -2564,7 +2583,7 @@ static Node *parse_infix(Parser *p, Node *lhs, Token *tok, int min_bp) {
   case TK_PLUS_ASSIGN:
     return new_add(lhs, rhs, tok, true);
   case TK_MINUS_ASSIGN:
-    return new_sub(lhs, rhs, tok, true);
+    return new_sub(p, lhs, rhs, tok, true);
   case TK_MUL_ASSIGN:
     return new_binary(ND_SA_MUL, lhs, rhs, tok);
   case TK_SLASH_ASSIGN:
@@ -2584,7 +2603,7 @@ static Node *parse_infix(Parser *p, Node *lhs, Token *tok, int min_bp) {
   case TK_PLUS:
     return new_add(lhs, rhs, tok, false);
   case TK_MINUS:
-    return new_sub(lhs, rhs, tok, false);
+    return new_sub(p, lhs, rhs, tok, false);
   case TK_STAR:
     return new_binary(ND_MUL, lhs, rhs, tok);
   case TK_SLASH:
@@ -2652,9 +2671,9 @@ static Node *size_or_align_of_node(Node *node, bool is_sizeof, Token *tok) {
   if (is_sizeof) {
     if (node->ty->kind == TY_VLA)
       return new_var_node(node->ty->vla_size, tok);
-    return new_ulong(node->ty->size, tok);
+    return new_ulong(type_size(node->ty), tok);
   }
-  return new_ulong(node->ty->align, tok);
+  return new_ulong(type_align(node->ty), tok);
 }
 
 // parse-prefix = "(" type-name ")" ("{" initializer-list "}" | parse-expr)
@@ -2733,7 +2752,7 @@ static Node *parse_prefix(Parser *p, bool allow_cast) {
   // Read --i as i-=1
   if (tok->kind == TK_DEC) {
     advance(p);
-    return new_sub(parse_unary(p), new_num(1, tok), tok, true);
+    return new_sub(p, parse_unary(p), new_num(1, tok), tok, true);
   }
 
   // [GNU] labels-as-values
@@ -2778,7 +2797,7 @@ static void struct_members(Parser *p, Type *ty) {
       Member *mem = calloc(1, sizeof(Member));
       mem->ty = basety;
       mem->idx = idx++;
-      mem->align = attr.align ? attr.align : mem->ty->align;
+      mem->align = attr.align ? attr.align : type_align(mem->ty);
       cur = cur->next = mem;
       continue;
     }
@@ -2798,7 +2817,7 @@ static void struct_members(Parser *p, Type *ty) {
       }
       mem->name = decl.name;
       mem->idx = idx++;
-      mem->align = attr.align ? attr.align : mem->ty->align;
+      mem->align = attr.align ? attr.align : type_align(mem->ty);
 
       if (consume(p, TK_COLON)) {
         mem->is_bitfield = true;
@@ -2842,7 +2861,7 @@ static void attribute_list(Parser *p, Type *ty) {
 
       if (consume_text(p, "aligned") || consume_text(p, "__aligned__")) {
         if (consume(p, TK_LPAREN)) {
-          ty->align = const_expr(p);
+          type_set_align(ty, const_expr(p));
           expect(p, TK_RPAREN);
         }
         continue;
@@ -2975,7 +2994,7 @@ static Type *struct_union_decl(Parser *p, TypeKind kind, bool *defined) {
   int default_align = 0;
   if (check(p, TK___ATTRIBUTE__)) {
     ty = new_agg_type(kind);
-    default_align = ty->align;
+    default_align = type_align(ty);
     attribute_list(p, ty);
   }
 
@@ -2997,7 +3016,7 @@ static Type *struct_union_decl(Parser *p, TypeKind kind, bool *defined) {
 
     if (!ty)
       ty = new_agg_type(kind);
-    ty->size = -1;
+    ty->record->size = -1;
     push_tag_scope(p, tag, ty);
     return ty;
   }
@@ -3011,8 +3030,9 @@ static Type *struct_union_decl(Parser *p, TypeKind kind, bool *defined) {
       if (ty) {
         if (ty->record->is_packed)
           existing->record->is_packed = true;
-        if (ty->align != default_align)
-          existing->align = ty->align;
+        int align = type_align(ty);
+        if (align != default_align)
+          type_set_align(existing, align);
       }
       ty = existing;
     } else {
@@ -3047,16 +3067,18 @@ static Type *struct_decl(Parser *p) {
     return ty;
 
   Record *record = ty->record;
+  int align = type_align(ty);
   // Assign offsets within the struct to members.
   int bits = 0;
 
   for (Member *mem = record->members; mem; mem = mem->next) {
+    int mem_size = type_size(mem->ty);
     if (mem->is_bitfield && mem->bit_width == 0) {
       // Zero-width anonymous bitfield has a special meaning.
       // It affects only alignment.
-      bits = align_to(bits, mem->ty->size * 8);
+      bits = align_to(bits, mem_size * 8);
     } else if (mem->is_bitfield) {
-      int sz = mem->ty->size;
+      int sz = mem_size;
       if (bits / (sz * 8) != (bits + mem->bit_width - 1) / (sz * 8))
         bits = align_to(bits, sz * 8);
 
@@ -3067,14 +3089,15 @@ static Type *struct_decl(Parser *p) {
       if (!record->is_packed)
         bits = align_to(bits, mem->align * 8);
       mem->offset = bits / 8;
-      bits += mem->ty->size * 8;
+      bits += mem_size * 8;
     }
 
-    if (!record->is_packed && ty->align < mem->align)
-      ty->align = mem->align;
+    if (!record->is_packed && align < mem->align)
+      align = mem->align;
   }
 
-  ty->size = align_to(bits, ty->align * 8) / 8;
+  record->align = align;
+  record->size = align_to(bits, align * 8) / 8;
   record->state = RECORD_COMPLETE;
   return ty;
 }
@@ -3090,13 +3113,17 @@ static Type *union_decl(Parser *p) {
   // If union, we don't have to assign offsets because they
   // are already initialized to zero. We need to compute the
   // alignment and the size though.
+  int align = type_align(ty);
+  int size = type_size(ty);
   for (Member *mem = record->members; mem; mem = mem->next) {
-    if (ty->align < mem->align)
-      ty->align = mem->align;
-    if (ty->size < mem->ty->size)
-      ty->size = mem->ty->size;
+    if (align < mem->align)
+      align = mem->align;
+    int mem_size = type_size(mem->ty);
+    if (size < mem_size)
+      size = mem_size;
   }
-  ty->size = align_to(ty->size, ty->align);
+  record->align = align;
+  record->size = align_to(size, align);
   record->state = RECORD_COMPLETE;
   return ty;
 }
@@ -3344,19 +3371,9 @@ static Node *primary(Parser *p) {
       }
 
       if (!is_sizeof)
-        return new_ulong(ty->align, rparen);
+        return new_ulong(type_align(ty), rparen);
 
-      if (ty->kind == TY_VLA) {
-        if (ty->vla_size)
-          return new_var_node(ty->vla_size, rparen);
-
-        Node *seq = new_seq(rparen);
-        compute_vla_size(p, seq, ty, rparen);
-        Node *rhs = new_var_node(ty->vla_size, rparen);
-        seq_add_node(seq, rhs);
-        return seq;
-      }
-      return new_ulong(ty->size, start);
+      return sizeof_type(p, ty, ty->kind == TY_VLA ? rparen : start);
     }
 
     Node *node = parse_unary(p);
