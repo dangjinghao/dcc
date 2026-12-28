@@ -19,6 +19,30 @@ static TranslationUnit parse_file(char *path) {
   return tu;
 }
 
+static Obj *find_function(Obj *globals, const char *name) {
+  for (Obj *o = globals; o; o = o->next)
+    if (o->name && strcmp(o->name, name) == 0)
+      return o;
+  return NULL;
+}
+
+static void check_expr(Obj *globals, const char *name, NodeKind kind,
+                       ValueCategory category, CastKind cast_kind) {
+  Obj *fn = find_function(globals, name);
+  check(fn && fn->fn && fn->fn->body, "missing expression probe");
+  Node *block = fn->fn->body;
+  check(block->kind == ND_BLOCK && block->category == VC_NONE,
+        "block should have no value category");
+  Node *stmt = block->body;
+  check(stmt && (stmt->kind == ND_EXPR_STMT || stmt->kind == ND_RETURN) &&
+            stmt->category == VC_NONE,
+        "statement should have no value category");
+  check(stmt->lhs && stmt->lhs->kind == kind &&
+            stmt->lhs->category == category &&
+            stmt->lhs->cast_kind == cast_kind,
+        "expression metadata mismatch");
+}
+
 static void check_type_api(void) {
   Type *unknown = pointer_to(array_of(ty_int, -1));
   Type *known = pointer_to(array_of(ty_int, 3));
@@ -209,5 +233,17 @@ int main(int argc, char **argv) {
         "ellipsis_only should be variadic");
   check(ellipsis_only->ty->func.count == 0,
         "ellipsis_only param count mismatch");
+
+  check_expr(tu1.globals, "sem_var", ND_VAR, VC_LVALUE, CAST_NONE);
+  check_expr(tu1.globals, "sem_deref", ND_DEREF, VC_LVALUE, CAST_NONE);
+  check_expr(tu1.globals, "sem_func_designator", ND_VAR, VC_FUNCTION,
+             CAST_NONE);
+  check_expr(tu1.globals, "sem_func_deref", ND_DEREF, VC_FUNCTION, CAST_NONE);
+  check_expr(tu1.globals, "sem_explicit", ND_CAST, VC_RVALUE, CAST_EXPLICIT);
+  check_expr(tu1.globals, "sem_implicit_int", ND_CAST, VC_RVALUE,
+             CAST_INTEGRAL);
+  check_expr(tu1.globals, "sem_implicit_float", ND_CAST, VC_RVALUE,
+             CAST_FLOATING);
+  check_expr(tu1.globals, "sem_implicit_ptr", ND_CAST, VC_RVALUE, CAST_POINTER);
   return 0;
 }

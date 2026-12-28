@@ -56,6 +56,26 @@ static char *TypeKind_string[] = {
     array_string_item(TY_UNION),  array_string_item(TY_ATOMIC),
 };
 
+static char *ValueCategory_string[] = {
+    array_string_item(VC_NONE),
+    array_string_item(VC_RVALUE),
+    array_string_item(VC_LVALUE),
+    array_string_item(VC_FUNCTION),
+};
+
+static char *CastKind_string[] = {
+    array_string_item(CAST_NONE),
+    array_string_item(CAST_EXPLICIT),
+    array_string_item(CAST_LVALUE_TO_RVALUE),
+    array_string_item(CAST_ARRAY_TO_POINTER),
+    array_string_item(CAST_FUNCTION_TO_POINTER),
+    array_string_item(CAST_INTEGRAL),
+    array_string_item(CAST_FLOATING),
+    array_string_item(CAST_POINTER),
+    array_string_item(CAST_NOOP),
+    array_string_item(CAST_TO_VOID),
+};
+
 static char *quals_string(int quals) {
   if (!quals)
     return "";
@@ -279,39 +299,37 @@ static void write_obj(ReprCtx *ctx, Obj *o) {
   fprintf(ctx->out, "}");
 }
 
+static char *node_label(Node *n) {
+  const char *kind = NodeKind_string[n->kind];
+  char *label = NULL;
+  if (n->kind == ND_NUM) {
+    label = format("%s %llu", kind, (unsigned long long)n->val);
+  } else if (n->kind == ND_VAR && n->var && n->var->name) {
+    label = format("%s %s", kind, n->var->name);
+  } else if (n->kind == ND_LABEL && n->label) {
+    label = format("%s %s", kind, n->label);
+  } else {
+    label = format("%s", kind);
+  }
+  if (n->category != VC_NONE)
+    label = format("%s %s", label, ValueCategory_string[n->category]);
+  if (n->kind == ND_CAST)
+    label = format("%s %s", label, CastKind_string[n->cast_kind]);
+  return label;
+}
+
 static void write_node(ReprCtx *ctx, Node *n) {
   if (!n) {
     fprintf(ctx->out, "{\"name\":\"Node(null)\"}");
     return;
   }
   if (seen_put(&ctx->seen_node, n)) {
-    const char *kind = NodeKind_string[n->kind];
-    char *summary = NULL;
-    if (n->kind == ND_NUM) {
-      summary = format("Node(ref) %s %llu", kind, (unsigned long long)n->val);
-    } else if (n->kind == ND_VAR && n->var && n->var->name) {
-      summary = format("Node(ref) %s %s", kind, n->var->name);
-    } else if (n->kind == ND_LABEL && n->label) {
-      summary = format("Node(ref) %s %s", kind, n->label);
-    } else {
-      summary = format("Node(ref) %s", kind);
-    }
+    char *summary = format("Node(ref) %s", node_label(n));
     write_ref(ctx->out, summary);
     return;
   }
 
-  const char *kind = NodeKind_string[n->kind];
-  char *name = NULL;
-  if (n->kind == ND_NUM) {
-    name = format("%s %llu", kind, (unsigned long long)n->val);
-  } else if (n->kind == ND_VAR && n->var && n->var->name) {
-    name = format("%s %s", kind, n->var->name);
-  } else if (n->kind == ND_LABEL && n->label) {
-    name = format("%s %s", kind, n->label);
-  } else {
-    name = format("%s", kind);
-  }
-
+  char *name = node_label(n);
   fprintf(ctx->out, "{\"name\":");
   json_write_string(ctx->out, name);
 

@@ -1070,9 +1070,10 @@ static void add_type2(Node *node) {
 }
 
 void add_type(Node *node, bool supress_decay) {
-  add_type2(node);
-  if (node && !supress_decay) {
-    node->ty = type_decay(node->ty);
+  if (!node)
     return;
-  }
+  add_type2(node);
+  node->category = sema_value_category(node);
+  if (!supress_decay)
+    node->ty = type_decay(node->ty);
 }

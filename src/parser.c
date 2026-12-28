@@ -329,17 +329,6 @@ static Node *new_vla_ptr(Obj *var, Token *tok) {
   return node;
 }
 
-Node *new_cast(Node *expr, Type *ty) {
-  add_type(expr, false);
-
-  Node *node = calloc(1, sizeof(Node));
-  node->kind = ND_CAST;
-  node->tok = expr->tok;
-  node->lhs = expr;
-  node->ty = copy_type(ty);
-  return node;
-}
-
 static VarScope *push_scope(Parser *p, char *name) {
   VarScope *sc = calloc(1, sizeof(VarScope));
   hashmap_put(&p->scope->vars, name, sc);
@@ -2747,7 +2736,7 @@ static Node *parse_prefix(Parser *p, bool allow_cast) {
       error_tok(start, "expected expression");
 
     // type cast
-    Node *node = new_cast(parse_expr(p, BP_PREFIX), ty);
+    Node *node = new_explicit_cast(parse_expr(p, BP_PREFIX), ty);
     node->tok = start;
     return node;
   }

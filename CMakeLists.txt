@@ -23,6 +23,7 @@ set(DCC_CORE_SOURCES src/tokenizer.c
                      src/parser.c
                      src/strings.c
                      src/type.c
+                     src/sema.c
                      src/hashmap.c
                      src/unicode.c
                      )

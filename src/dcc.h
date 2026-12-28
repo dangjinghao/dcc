@@ -344,10 +344,32 @@ typedef enum {
 // Ordered sequence of expression nodes for ND__SEQ.
 ARRAY_DEFINE(NodeSeq, Node *, seq_push, 8)
 
+typedef enum {
+  VC_NONE = 0,
+  VC_RVALUE,
+  VC_LVALUE,
+  VC_FUNCTION,
+} ValueCategory;
+
+typedef enum {
+  CAST_NONE = 0,
+  CAST_EXPLICIT,
+  CAST_LVALUE_TO_RVALUE,
+  CAST_ARRAY_TO_POINTER,
+  CAST_FUNCTION_TO_POINTER,
+  CAST_INTEGRAL,
+  CAST_FLOATING,
+  CAST_POINTER,
+  CAST_NOOP,
+  CAST_TO_VOID,
+} CastKind;
+
 // AST node type
 struct Node {
-  NodeKind kind; // Node kind
-  Node *next;    // Next node
+  NodeKind kind : 16;         // Node kind
+  ValueCategory category : 8; // Value category before decay
+  CastKind cast_kind : 8;     // Cast classification; CAST_NONE if not a cast
+  Node *next;                 // Next node
   Type *ty; // Type, e.g. int or pointer to int or function calling return type
   Token *tok; // Representative token
 
@@ -487,7 +509,18 @@ struct Initializer {
   Member *mem;
 };
 
+//
+/// sema.c
+//
+
 Node *new_cast(Node *expr, Type *ty);
+Node *new_explicit_cast(Node *expr, Type *ty);
+ValueCategory sema_value_category(Node *node);
+
+//
+/// parser.c
+//
+
 void parse(TranslationUnit *tu);
 int64_t eval(Node *node);
 int64_t eval2(Node *node, Node **label_node);

@@ -19,3 +19,13 @@ int no_proto();
 int fixed_zero(void);
 int variadic(int, ...);
 int ellipsis_only(...);
+
+/* Expression metadata probes. */
+void sem_var(int x) { x; }
+void sem_deref(int *p) { *p; }
+void sem_func_designator(void) { f; }
+void sem_func_deref(int (*fp)(int)) { *fp; }
+void sem_explicit(int x) { (long)x; }
+long sem_implicit_int(int x) { return x; }
+double sem_implicit_float(float x) { return x; }
+void *sem_implicit_ptr(int *p) { return p; }
