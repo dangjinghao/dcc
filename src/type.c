@@ -17,7 +17,7 @@ typedef struct {
 #define BASIC_TYPE(k, sz, al, r, u)                                            \
   [k] = {{.kind = k, .size = sz, .align = al}, r, u}
 
-static BasicType basic_types[TY_UNION + 1] = {
+static BasicType basic_types[TY_ATOMIC + 1] = {
     BASIC_TYPE(TY_VOID, 1, 1, 0, false),
     BASIC_TYPE(TY_BOOL, 1, 1, 1, true),
     BASIC_TYPE(TY_CHAR, 1, 1, 2, false),
@@ -77,15 +77,33 @@ static Type *new_type(TypeKind kind, int size, int align) {
   return ty;
 }
 
-bool is_integer(Type *ty) { return basic_types[ty->kind].rank > 0; }
+bool is_atomic_type(Type *ty) { return ty && ty->kind == TY_ATOMIC; }
+
+Type *unwrap_atomic(Type *ty) {
+  while (ty && ty->kind == TY_ATOMIC)
+    ty = ty->base;
+  return ty;
+}
+
+Type *type_base(Type *ty) {
+  ty = unwrap_atomic(ty);
+  return ty ? ty->base : NULL;
+}
+
+bool is_integer(Type *ty) {
+  ty = unwrap_atomic(ty);
+  return ty && basic_types[ty->kind].rank > 0;
+}
 
 bool is_unsigned(Type *ty) {
+  ty = unwrap_atomic(ty);
   if (ty->kind == TY_PTR)
     return true; // preserve the previous unsigned pointer backend behavior
   return basic_types[ty->kind].is_unsigned;
 }
 
 bool is_flonum(Type *ty) {
+  ty = unwrap_atomic(ty);
   return ty->kind == TY_FLOAT || ty->kind == TY_DOUBLE ||
          ty->kind == TY_LDOUBLE;
 }
@@ -93,11 +111,15 @@ bool is_flonum(Type *ty) {
 bool is_numeric(Type *ty) { return is_integer(ty) || is_flonum(ty); }
 static bool is_arithmetic(Type *ty) { return is_numeric(ty); }
 static bool is_scalar(Type *ty) {
-  return is_arithmetic(ty) || ty->kind == TY_PTR;
+  if (is_arithmetic(ty))
+    return true;
+  ty = unwrap_atomic(ty);
+  return ty && ty->kind == TY_PTR;
 }
 
 bool is_agg_type(Type *ty) {
-  return ty->kind == TY_STRUCT || ty->kind == TY_UNION;
+  ty = unwrap_atomic(ty);
+  return ty && (ty->kind == TY_STRUCT || ty->kind == TY_UNION);
 };
 
 bool is_large_agg_type(Type *ty) {
@@ -146,10 +168,22 @@ void type_set_align(Type *ty, int align) {
     ty->align = align;
 }
 
+Type *unqualified_type(Type *ty) {
+  ty = unwrap_atomic(ty);
+  if (!ty->quals)
+    return ty;
+  Type *ret = copy_type(ty);
+  ret->quals = 0;
+  return ret;
+}
+
 /* Integer promotion and conversion rank helpers (C11 6.3.1.1). */
-static int type_rank(Type *ty) { return basic_types[ty->kind].rank; }
+static int type_rank(Type *ty) {
+  return basic_types[unwrap_atomic(ty)->kind].rank;
+}
 
 static Type *type_integer_promotion(Type *ty) {
+  ty = unqualified_type(ty);
   if (ty->kind == TY_ENUM)
     return ty->enumeration->integer_ty;
   if (is_integer(ty) && type_rank(ty) < type_rank(ty_int))
@@ -157,16 +191,37 @@ static Type *type_integer_promotion(Type *ty) {
   return ty;
 }
 
-// used in generic_selection and __builtin_types_compatible_p
-bool is_compatible(Type *t1, Type *t2) {
+static Record *canonical_record(Record *record) {
+  while (record && record->origin)
+    record = record->origin;
+  return record;
+}
+
+static int top_quals(Type *ty) {
+  return ty->kind == TY_ATOMIC ? ty->base->quals : ty->quals;
+}
+
+static bool is_compatible_impl(Type *t1, Type *t2, bool ignore_top_quals) {
   if (t1 == t2)
     return true;
+  if (!t1 || !t2)
+    return false;
 
-  if (t1->origin)
-    return is_compatible(t1->origin, t2);
+  if (ignore_top_quals) {
+    t1 = unwrap_atomic(t1);
+    t2 = unwrap_atomic(t2);
+    if (t1 == t2)
+      return true;
+  } else if (top_quals(t1) != top_quals(t2)) {
+    return false;
+  }
 
-  if (t2->origin)
-    return is_compatible(t1, t2->origin);
+  if (t1->kind == TY_ATOMIC || t2->kind == TY_ATOMIC) {
+    if (t1->kind != TY_ATOMIC || t2->kind != TY_ATOMIC)
+      return false;
+    // The wrapped type already contributes the atomic type's top-level quals.
+    return is_compatible_impl(t1->base, t2->base, true);
+  }
 
   if (t1->kind != t2->kind)
     return false;
@@ -190,9 +245,9 @@ bool is_compatible(Type *t1, Type *t2) {
   case TY_LDOUBLE:
     return true;
   case TY_PTR:
-    return is_compatible(t1->base, t2->base);
+    return is_compatible_impl(t1->base, t2->base, false);
   case TY_FUNC: {
-    if (!is_compatible(t1->return_ty, t2->return_ty))
+    if (!is_compatible_impl(t1->return_ty, t2->return_ty, false))
       return false;
     if (t1->func_kind != t2->func_kind) {
       // A prototype is compatible with no prototype only when non-variadic
@@ -203,8 +258,9 @@ bool is_compatible(Type *t1, Type *t2) {
       if (proto->func_kind == FUNC_VARIADIC)
         return false;
       for (int i = 0; i < proto->param_count; i++) {
-        Type *param = proto->params[i];
-        if (param->kind == TY_FLOAT || type_integer_promotion(param) != param)
+        Type *param = unqualified_type(proto->params[i]);
+        if (param->kind == TY_FLOAT ||
+            type_integer_promotion(param)->kind != param->kind)
           return false;
       }
       return true;
@@ -212,13 +268,14 @@ bool is_compatible(Type *t1, Type *t2) {
     if (t1->param_count != t2->param_count)
       return false;
     for (int i = 0; i < t1->param_count; i++) {
-      if (!is_compatible(t1->params[i], t2->params[i]))
+      // Parameter top-level qualifiers do not affect function compatibility.
+      if (!is_compatible_impl(t1->params[i], t2->params[i], true))
         return false;
     }
     return true;
   }
   case TY_ARRAY: {
-    if (!is_compatible(t1->base, t2->base))
+    if (!is_compatible_impl(t1->base, t2->base, ignore_top_quals))
       return false;
     return t1->array_len < 0 || t2->array_len < 0 ||
            t1->array_len == t2->array_len;
@@ -227,18 +284,62 @@ bool is_compatible(Type *t1, Type *t2) {
     return t1->enumeration == t2->enumeration;
   case TY_STRUCT:
   case TY_UNION:
-    return t1->record == t2->record;
+    return canonical_record(t1->record) == canonical_record(t2->record);
   default:
     break;
   }
   return false;
 }
 
+// used in generic_selection and ordinary compatibility checks
+bool is_compatible(Type *t1, Type *t2) {
+  return is_compatible_impl(t1, t2, false);
+}
+
+// __builtin_types_compatible_p ignores top-level qualifiers (including
+// _Atomic), while nested qualifiers remain strict.
+bool is_compatible_unqualified(Type *t1, Type *t2) {
+  return is_compatible_impl(t1, t2, true);
+}
+
 Type *copy_type(Type *ty) {
   Type *ret = calloc(1, sizeof(Type));
   *ret = *ty;
-  ret->origin = ty;
   return ret;
+}
+
+Type *qualify_type(Type *ty, int quals) {
+  if (!quals)
+    return ty;
+  if (ty->kind == TY_ATOMIC) {
+    Type *base = qualify_type(ty->base, quals);
+    if (base == ty->base)
+      return ty;
+    Type *ret = copy_type(ty);
+    ret->base = base;
+    ret->size = type_size(base);
+    ret->align = type_align(base);
+    return ret;
+  }
+  if (ty->kind == TY_ARRAY || ty->kind == TY_VLA) {
+    Type *base = qualify_type(ty->base, quals);
+    if (base == ty->base)
+      return ty;
+    Type *ret = copy_type(ty);
+    ret->base = base;
+    return ret;
+  }
+  if ((ty->quals & quals) == quals)
+    return ty;
+  Type *ret = copy_type(ty);
+  ret->quals |= quals;
+  return ret;
+}
+
+Type *atomic_of(Type *base) {
+  Type *ty = new_type(TY_ATOMIC, type_size(base), type_align(base));
+  ty->base = base;
+  return ty;
 }
 
 Type *pointer_to(Type *base) {
@@ -334,6 +435,8 @@ static Type *unsigned_type_for(Type *ty) {
 }
 
 static Type *type_usual_arithmetic_conversion(Type *t1, Type *t2) {
+  t1 = unqualified_type(t1);
+  t2 = unqualified_type(t2);
 
   if (t1->kind == TY_PTR || t2->kind == TY_PTR) {
     return ty_ulong;
@@ -405,6 +508,8 @@ Type *type_decay(Type *ty) {
   // need VLA node data, e.g. sizeof(<VLA>)
   if (ty->kind == TY_ARRAY) {
     Type *nt = pointer_to(ty->base);
+    if (ty->quals)
+      nt = qualify_type(nt, ty->quals);
     return nt;
   }
   if (ty->kind == TY_FUNC) {
@@ -420,6 +525,33 @@ static bool is_null_pointer_constant(Node *node) {
   if (node->kind == ND_CAST)
     return is_null_pointer_constant(node->lhs);
   return false;
+}
+
+static bool is_pointer_type(Type *ty) {
+  ty = unwrap_atomic(ty);
+  return ty && ty->kind == TY_PTR;
+}
+
+static int type_top_cvr(Type *ty) {
+  while (ty->kind == TY_ATOMIC || ty->kind == TY_ARRAY || ty->kind == TY_VLA)
+    ty = ty->base;
+  return ty->quals;
+}
+
+static Type *strip_top_cvr(Type *ty) {
+  if (ty->kind == TY_ATOMIC || ty->kind == TY_ARRAY || ty->kind == TY_VLA) {
+    Type *base = strip_top_cvr(ty->base);
+    if (base == ty->base)
+      return ty;
+    Type *ret = copy_type(ty);
+    ret->base = base;
+    return ret;
+  }
+  if (!ty->quals)
+    return ty;
+  Type *ret = copy_type(ty);
+  ret->quals = 0;
+  return ret;
 }
 
 static void add_type2(Node *node) {
@@ -451,7 +583,7 @@ static void add_type2(Node *node) {
   case ND_SUB: {
     // operation has been canonicalized and pointer will always in the lhs
     // ptr - ptr has been extracted in frontend
-    if (node->lhs->ty->base) {
+    if (type_base(node->lhs->ty)) {
       node->rhs = new_cast(node->rhs, type_integer_promotion(node->rhs->ty));
       node->ty = node->lhs->ty;
       return;
@@ -505,8 +637,8 @@ static void add_type2(Node *node) {
   }
   case ND_SA_ADD:
   case ND_SA_SUB: {
-    if (node->lhs->ty->base) {
-      if (node->lhs->ty->kind == TY_ARRAY)
+    if (type_base(node->lhs->ty)) {
+      if (unwrap_atomic(node->lhs->ty)->kind == TY_ARRAY)
         error_tok(node->lhs->tok, "not an lvalue");
       node->ty = node->lhs->ty;
       return;
@@ -522,9 +654,9 @@ static void add_type2(Node *node) {
   case ND_SA_BITXOR:
   case ND_SA_SHL:
   case ND_SA_SHR:
-    if (node->rhs->ty->kind == TY_VOID)
+    if (unwrap_atomic(node->rhs->ty)->kind == TY_VOID)
       error_tok(node->tok, "assign variable with incomplete type: void");
-    if (node->lhs->ty->kind == TY_ARRAY)
+    if (unwrap_atomic(node->lhs->ty)->kind == TY_ARRAY)
       error_tok(node->lhs->tok, "not an lvalue");
     // VLA declaration needs this so we should not check node->lhs->ty->kind ==
     // TY_VLA
@@ -532,7 +664,7 @@ static void add_type2(Node *node) {
     // For struct assignment, we should eventually check type
     // compatibility and insert memcpy. For now we leave the cast insertion only
     // for non-struct types.
-    if (node->lhs->ty->kind != TY_STRUCT)
+    if (unwrap_atomic(node->lhs->ty)->kind != TY_STRUCT)
       node->rhs = new_cast(node->rhs, node->lhs->ty);
     node->ty = node->lhs->ty;
     return;
@@ -570,7 +702,8 @@ static void add_type2(Node *node) {
     // C11 6.5.15p5: both void -> void.  Accept one-sided void as a
     // practical extension (void expression can appear on either branch
     // with a non-void counterpart; result is void).
-    if (node->then->ty->kind == TY_VOID || node->_else->ty->kind == TY_VOID) {
+    if (unwrap_atomic(node->then->ty)->kind == TY_VOID ||
+        unwrap_atomic(node->_else->ty)->kind == TY_VOID) {
       node->ty = ty_void;
     }
     // C11 6.5.15p5: both struct or union of the same type
@@ -580,37 +713,37 @@ static void add_type2(Node *node) {
     // C11 6.5.15p6: one operand is a pointer, the other is a null pointer
     // constant. Only applies when the other operand is actually a pointer.
     else if (is_null_pointer_constant(node->_else) &&
-             node->then->ty->kind == TY_PTR) {
+             is_pointer_type(node->then->ty)) {
       node->_else = new_cast(node->_else, node->then->ty);
       node->ty = node->then->ty;
     } else if (is_null_pointer_constant(node->then) &&
-               node->_else->ty->kind == TY_PTR) {
+               is_pointer_type(node->_else->ty)) {
       node->then = new_cast(node->then, node->_else->ty);
       node->ty = node->_else->ty;
     }
     // C11 6.5.15p6: both operands are pointers
-    else if (node->then->ty->kind == TY_PTR &&
-             node->_else->ty->kind == TY_PTR) {
-      Type *t_base = node->then->ty->base;
-      Type *e_base = node->_else->ty->base;
-      bool t_void = t_base->kind == TY_VOID;
-      bool e_void = e_base->kind == TY_VOID;
+    else if (is_pointer_type(node->then->ty) &&
+             is_pointer_type(node->_else->ty)) {
+      Type *t_base = type_base(node->then->ty);
+      Type *e_base = type_base(node->_else->ty);
+      bool t_void = unwrap_atomic(t_base)->kind == TY_VOID;
+      bool e_void = unwrap_atomic(e_base)->kind == TY_VOID;
+      int quals = type_top_cvr(t_base) | type_top_cvr(e_base);
 
       if (t_void || e_void) {
-        // One is void* -> result is void*. FIXME: merge qualifiers.
-        node->ty = pointer_to(ty_void);
-      } else if (is_compatible(t_base, e_base)) {
-        // Compatible pointer types. FIXME: merge qualifiers and
-        // build composite type per 6.5.15p6.
-        node->ty = node->then->ty;
+        // One is void* -> result is void* with merged qualifiers.
+        node->ty = pointer_to(qualify_type(ty_void, quals));
+      } else if (is_compatible(strip_top_cvr(t_base), strip_top_cvr(e_base))) {
+        // Compatible pointer types -> merge the pointed-to CVR qualifiers.
+        node->ty = pointer_to(qualify_type(t_base, quals));
       } else {
         error_tok(node->tok,
                   "incompatible pointer types in conditional expression");
       }
     }
     // C11 6.5.15p6: neither arithmetic, struct, void, pointer, nor NULL
-    else if (node->then->ty->kind == TY_PTR ||
-             node->_else->ty->kind == TY_PTR) {
+    else if (is_pointer_type(node->then->ty) ||
+             is_pointer_type(node->_else->ty)) {
       error_tok(node->tok,
                 "pointer/integer type mismatch in conditional expression");
     }
@@ -630,7 +763,8 @@ static void add_type2(Node *node) {
     node->ty = node->member->ty;
     return;
   case ND_ADDR: {
-    if (node->lhs->ty->kind == TY_PTR && node->lhs->ty->base->kind == TY_FUNC) {
+    Type *lhs_ty = unwrap_atomic(node->lhs->ty);
+    if (lhs_ty->kind == TY_PTR && lhs_ty->base->kind == TY_FUNC) {
       // in previous, we decay the lhs,if there is a function , it will become a
       // function pointer, we just need to return this
       node->ty = node->lhs->ty;
@@ -639,14 +773,16 @@ static void add_type2(Node *node) {
     node->ty = pointer_to(node->lhs->ty);
     return;
   }
-  case ND_DEREF:
-    if (!node->lhs->ty->base)
+  case ND_DEREF: {
+    Type *base = type_base(node->lhs->ty);
+    if (!base)
       error_tok(node->tok, "invalid pointer dereference");
-    if (node->lhs->ty->base->kind == TY_VOID)
+    if (unwrap_atomic(base)->kind == TY_VOID)
       error_tok(node->tok, "dereferencing a void pointer");
 
-    node->ty = node->lhs->ty->base;
+    node->ty = base;
     return;
+  }
   case ND_STMT_EXPR:
     if (node->body) {
       Node *stmt = node->body;
@@ -668,15 +804,15 @@ static void add_type2(Node *node) {
     add_type(node->cas_new, false);
     node->ty = ty_bool;
 
-    if (node->cas_addr->ty->kind != TY_PTR)
+    if (!is_pointer_type(node->cas_addr->ty))
       error_tok(node->cas_addr->tok, "pointer expected");
-    if (node->cas_old->ty->kind != TY_PTR)
+    if (!is_pointer_type(node->cas_old->ty))
       error_tok(node->cas_old->tok, "pointer expected");
     return;
   case ND_EXCH:
-    if (node->lhs->ty->kind != TY_PTR)
+    if (!is_pointer_type(node->lhs->ty))
       error_tok(node->lhs->tok, "pointer expected");
-    node->ty = node->lhs->ty->base;
+    node->ty = type_base(node->lhs->ty);
     return;
   case ND_ALLOCA:
     node->ty = pointer_to(ty_void);

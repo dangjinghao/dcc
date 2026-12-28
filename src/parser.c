@@ -401,11 +401,6 @@ static bool is_no_proto_func(Type *ty) {
 // Reuse is_compatible for declarations, keeping old-style f() compatible
 // with a non-variadic prototype (this is not a full composite-type algorithm).
 static bool is_compatible_decl(Type *t1, Type *t2, bool t1_def, bool t2_def) {
-  if (t1->origin)
-    return is_compatible_decl(t1->origin, t2, t1_def, t2_def);
-  if (t2->origin)
-    return is_compatible_decl(t1, t2->origin, t1_def, t2_def);
-
   if (is_no_proto_func(t1) || is_no_proto_func(t2)) {
     if (t1->kind != TY_FUNC || t2->kind != TY_FUNC)
       return false;
@@ -415,13 +410,6 @@ static bool is_compatible_decl(Type *t1, Type *t2, bool t1_def, bool t2_def) {
       return false;
     return is_compatible(t1, t2);
   }
-
-  if (t1->kind == TY_PTR && t2->kind == TY_PTR)
-    return is_compatible_decl(t1->base, t2->base, false, false);
-  if (t1->kind == TY_ARRAY && t2->kind == TY_ARRAY)
-    return is_compatible_decl(t1->base, t2->base, false, false) &&
-           (t1->array_len < 0 || t2->array_len < 0 ||
-            t1->array_len == t2->array_len);
   return is_compatible(t1, t2);
 }
 
@@ -577,6 +565,20 @@ static void push_tag_scope(Parser *p, Token *tok, Type *ty) {
   hashmap_put2(&p->scope->tags, tok->loc, tok->len, ty);
 }
 
+static int consume_quals(Parser *p) {
+  int quals = 0;
+  for (;;) {
+    if (consume(p, TK_CONST))
+      quals |= QUAL_CONST;
+    else if (consume(p, TK_VOLATILE))
+      quals |= QUAL_VOLATILE;
+    else if (consume(p, TK_RESTRICT))
+      quals |= QUAL_RESTRICT;
+    else
+      return quals;
+  }
+}
+
 // declspec = ("void" | "_Bool" | "char" | "short" | "int" | "long"
 //             | "typedef" | "static" | "extern" | "inline"
 //             | "_Thread_local" | "__thread"
@@ -618,6 +620,7 @@ static Type *declspec(Parser *p, VarAttr *attr) {
 
   Type *ty = ty_int;
   int counter = 0;
+  int quals = 0;
   bool is_atomic = false;
 
   while (is_typename(p, peek(p))) {
@@ -656,19 +659,36 @@ static Type *declspec(Parser *p, VarAttr *attr) {
       continue;
     }
 
+    int q = consume_quals(p);
+    if (q) {
+      quals |= q;
+      continue;
+    }
+
     // These keywords are recognized but ignored.
-    if (consume(p, TK_CONST) || consume(p, TK_VOLATILE) ||
-        consume(p, TK_AUTO) || consume(p, TK_REGISTER) ||
-        consume(p, TK_RESTRICT) || consume(p, TK__NORETURN))
+    if (consume(p, TK_AUTO) || consume(p, TK_REGISTER) ||
+        consume(p, TK__NORETURN))
       continue;
 
     if (tok->kind == TK__ATOMIC) {
       advance(p);
       if (consume(p, TK_LPAREN)) {
-        ty = typename(p);
+        Type *inner = typename(p);
         expect(p, TK_RPAREN);
+        if (is_agg_type(inner))
+          error_tok(peek(p),
+                    "Unsupported feature: atomic aggregate declaration");
+        if (inner->quals || inner->kind == TY_ARRAY || inner->kind == TY_VLA ||
+            inner->kind == TY_FUNC || inner->kind == TY_ATOMIC ||
+            inner->kind == TY_VOID)
+          error_tok(tok, "invalid atomic type");
+        if (counter)
+          error_tok(tok, "invalid type");
+        counter += OTHER;
+        ty = atomic_of(inner);
+      } else {
+        is_atomic = true;
       }
-      is_atomic = true;
       continue;
     }
 
@@ -708,9 +728,6 @@ static Type *declspec(Parser *p, VarAttr *attr) {
       } else {
         ty = ty2;
         advance(p);
-      }
-      if (is_agg_type(ty) && is_atomic) {
-        error_tok(peek(p), "Unsupported feature: atomic aggregate declaration");
       }
       counter += OTHER;
       continue;
@@ -811,11 +828,11 @@ static Type *declspec(Parser *p, VarAttr *attr) {
     advance(p);
   }
 
-  if (is_atomic) {
-    ty = copy_type(ty);
-    ty->is_atomic = true;
-  }
-
+  if (is_atomic && is_agg_type(ty))
+    error_tok(peek(p), "Unsupported feature: atomic aggregate declaration");
+  ty = qualify_type(ty, quals);
+  if (is_atomic)
+    ty = atomic_of(ty);
   return ty;
 }
 
@@ -864,15 +881,24 @@ static Declarator func_params(Parser *p, Type *ty) {
   return (Declarator){.ty = ty, .params = param_decls};
 }
 
-// array-dimensions = ("static" | "restrict")* [const-expr|expr]? "]"
+// array-dimensions = ("static" | type-qualifier)* [expr]? "]"
 // type-suffix
 static Declarator array_dimensions(Parser *p, Declarator decl) {
-  while (check(p, TK_STATIC) || check(p, TK_RESTRICT))
-    advance(p);
+  int quals = 0;
+  for (;;) {
+    if (consume(p, TK_STATIC))
+      continue;
+    int q = consume_quals(p);
+    if (!q)
+      break;
+    quals |= q;
+  }
 
   if (consume(p, TK_RBRACKET)) {
     Declarator base = type_suffix(p, decl);
-    return (Declarator){.ty = array_of(base.ty, -1)};
+    Type *ty = array_of(base.ty, -1);
+    ty->quals = quals;
+    return (Declarator){.ty = ty};
   }
 
   Node *expr = conditional(p);
@@ -880,9 +906,13 @@ static Declarator array_dimensions(Parser *p, Declarator decl) {
   Declarator base = type_suffix(p, decl);
   Type *ty = base.ty;
 
+  Type *arr;
   if (ty->kind == TY_VLA || !is_const_expr(expr))
-    return (Declarator){.ty = vla_of(ty, expr)};
-  return (Declarator){.ty = array_of(ty, eval(expr))};
+    arr = vla_of(ty, expr);
+  else
+    arr = array_of(ty, eval(expr));
+  arr->quals = quals;
+  return (Declarator){.ty = arr};
 }
 
 // type-suffix = "(" func-params
@@ -898,12 +928,23 @@ static Declarator type_suffix(Parser *p, Declarator decl) {
   return decl;
 }
 
-// pointers = ("*" ("const" | "volatile" | "restrict")*)*
+// pointers = ("*" (type-qualifier)*)*
 static Type *pointers(Parser *p, Type *ty) {
   while (consume(p, TK_STAR)) {
     ty = pointer_to(ty);
-    while (check(p, TK_CONST) || check(p, TK_VOLATILE) || check(p, TK_RESTRICT))
-      advance(p);
+    int quals = 0;
+    bool is_atomic = false;
+    for (;;) {
+      int q = consume_quals(p);
+      bool atomic = consume(p, TK__ATOMIC);
+      if (!q && !atomic)
+        break;
+      quals |= q;
+      is_atomic |= atomic;
+    }
+    ty = qualify_type(ty, quals);
+    if (is_atomic)
+      ty = atomic_of(ty);
   }
   return ty;
 }
@@ -1158,7 +1199,7 @@ static Node *declaration(Parser *p, Type *basety, VarAttr *attr,
       continue;
     }
     // variables
-    if (ty->kind == TY_VOID)
+    if (unwrap_atomic(ty)->kind == TY_VOID)
       error_tok(peek(p), "variable declared void");
 
     if (attr && attr->is_inline)
@@ -1215,7 +1256,7 @@ static Node *declaration(Parser *p, Type *basety, VarAttr *attr,
 
     if (type_size(var->ty) < 0)
       error_tok(decl.name, "variable has incomplete type");
-    if (var->ty->kind == TY_VOID)
+    if (unwrap_atomic(var->ty)->kind == TY_VOID)
       error_tok(decl.name, "variable declared void");
   }
 
@@ -1625,10 +1666,12 @@ static bool is_char_type(Type *ty) {
 }
 
 static Type *copy_struct_type(Type *ty) {
+  Record *original = ty->record->origin ? ty->record->origin : ty->record;
   ty = copy_type(ty);
 
   Record *record = calloc(1, sizeof(Record));
   *record = *ty->record;
+  record->origin = original;
   Member head = {};
   Member *cur = &head;
   for (Member *mem = record->members; mem; mem = mem->next) {
@@ -2158,17 +2201,17 @@ int64_t eval2(Node *node, Node **label_node) {
 
   switch (node->kind) {
   case ND_ADD: {
-    if (node->lhs->ty->base) {
+    Type *base = type_base(node->lhs->ty);
+    if (base) {
       // node->rhs is the element index; convert to byte offset.
-      return eval2(node->lhs, label_node) +
-             eval(node->rhs) * type_size(node->lhs->ty->base);
+      return eval2(node->lhs, label_node) + eval(node->rhs) * type_size(base);
     }
     return eval2(node->lhs, label_node) + eval(node->rhs);
   }
   case ND_SUB: {
-    if (node->lhs->ty->base) {
-      return eval2(node->lhs, label_node) -
-             eval(node->rhs) * type_size(node->lhs->ty->base);
+    Type *base = type_base(node->lhs->ty);
+    if (base) {
+      return eval2(node->lhs, label_node) - eval(node->rhs) * type_size(base);
     }
     return eval2(node->lhs, label_node) - eval(node->rhs);
   }
@@ -2279,18 +2322,21 @@ static int64_t eval_lval_addr_offset(Node *node, Node **label_node) {
     return eval2(node->lhs, label_node);
   case ND_MEMBER:
     return eval_lval_addr_offset(node->lhs, label_node) + node->member->offset;
-  case ND_ADD:
-    if (node->lhs->ty->base) {
+  case ND_ADD: {
+    Type *base = type_base(node->lhs->ty);
+    if (base) {
       // ptr
       return eval_lval_addr_offset(node->lhs, label_node) +
-             eval(node->rhs) * type_size(node->lhs->ty->base);
+             eval(node->rhs) * type_size(base);
     }
     break;
+  }
   case ND_SUB: {
-    if (node->lhs->ty->base) {
+    Type *base = type_base(node->lhs->ty);
+    if (base) {
       // ptr
       return eval_lval_addr_offset(node->lhs, label_node) -
-             eval(node->rhs) * type_size(node->lhs->ty->base);
+             eval(node->rhs) * type_size(base);
     }
     break;
   }
@@ -2432,12 +2478,15 @@ static Node *new_add(Node *lhs, Node *rhs, Token *tok, bool self_assign) {
     return new_binary(k, lhs, rhs, tok);
   }
 
+  Type *lbase = type_base(lhs->ty);
+  Type *rbase = type_base(rhs->ty);
+
   // ptr + ptr
-  if (lhs->ty->base && rhs->ty->base)
+  if (lbase && rbase)
     error_tok(tok, "invalid operands");
 
   // Canonicalize `num + ptr` to `ptr + num`.
-  if (!lhs->ty->base && rhs->ty->base) {
+  if (!lbase && rbase) {
     if (self_assign)
       error_tok(tok, "it's not allowed to use <num> += <ptr>");
     Node *tmp = lhs;
@@ -2468,8 +2517,11 @@ static Node *new_sub(Parser *p, Node *lhs, Node *rhs, Token *tok,
     return new_binary(k, lhs, rhs, tok);
   }
 
+  Type *lbase = type_base(lhs->ty);
+  Type *rbase = type_base(rhs->ty);
+
   // ptr - num
-  if (lhs->ty->base && is_integer(rhs->ty)) {
+  if (lbase && is_integer(rhs->ty)) {
     if (self_assign) {
       return new_binary(ND_SA_SUB, lhs, rhs, tok);
     }
@@ -2477,20 +2529,19 @@ static Node *new_sub(Parser *p, Node *lhs, Node *rhs, Token *tok,
   }
 
   // ptr - ptr, which returns how many elements are between the two.
-  if (lhs->ty->base && rhs->ty->base) {
+  if (lbase && rbase) {
     if (self_assign)
       error_tok(tok, "it's not allowed to use <ptr> -= <ptr>");
     // (long)(((ulong)ptr - (ulong)ptr) / <base-size>)
-    Type *ptr_ty = lhs->ty;
     lhs = new_cast(lhs, ty_ulong);
     rhs = new_cast(rhs, ty_ulong);
     Node *node = new_binary(ND_SUB, lhs, rhs, tok);
     node->ty = ty_long;
     Node *base_size;
-    if (ptr_ty->base->kind == TY_VLA)
-      base_size = new_cast(sizeof_type(p, ptr_ty->base, tok), ty_long);
+    if (unwrap_atomic(lbase)->kind == TY_VLA)
+      base_size = new_cast(sizeof_type(p, lbase, tok), ty_long);
     else
-      base_size = new_num(type_size(ptr_ty->base), tok);
+      base_size = new_num(type_size(lbase), tok);
     return new_binary(ND_DIV, node, base_size, tok);
   }
 
@@ -3226,11 +3277,12 @@ static Node *parse_postfix(Parser *p, Node *node, Token *tok) {
 static Node *funcall(Parser *p, Node *fn) {
   add_type(fn, false);
 
-  assert(fn->ty->kind != TY_FUNC);
-  if ((fn->ty->kind != TY_PTR || fn->ty->base->kind != TY_FUNC))
+  Type *fn_ty = unwrap_atomic(fn->ty);
+  assert(fn_ty->kind != TY_FUNC);
+  if (fn_ty->kind != TY_PTR || fn_ty->base->kind != TY_FUNC)
     error_tok(fn->tok, "not a function");
 
-  Type *ty = fn->ty->base;
+  Type *ty = fn_ty->base;
 
   Node head = {};
   Node *cur = &head;
@@ -3287,9 +3339,8 @@ static Node *generic_selection(Parser *p) {
 
   Node *ctrl = assign(p);
   add_type(ctrl, false);
-  assert(ctrl->ty->kind != TY_ARRAY || ctrl->ty->kind != TY_FUNC);
 
-  Type *t1 = ctrl->ty;
+  Type *t1 = unqualified_type(ctrl->ty);
   Node *ret = NULL;
 
   while (!check(p, TK_RPAREN)) {
@@ -3392,7 +3443,7 @@ static Node *primary(Parser *p) {
     expect(p, TK_COMMA);
     Type *t2 = typename(p);
     expect(p, TK_RPAREN);
-    return new_num(is_compatible(t1, t2), start);
+    return new_num(is_compatible_unqualified(t1, t2), start);
   }
 
   if (token_equal(tok, "__builtin_reg_class")) {

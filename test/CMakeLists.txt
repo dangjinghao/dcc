@@ -137,3 +137,7 @@ _dcc_add_parser_error_test(tag-define-inside-definition "redefinition of struct 
 _dcc_add_parser_error_test(tag-enum-undeclared "unknown enum type")
 _dcc_add_parser_error_test(tag-incomplete-member "field has incomplete type")
 _dcc_add_parser_error_test(tag-incomplete-enum "incomplete enum type")
+_dcc_add_parser_error_test(qual-conflict "conflicting types for x")
+_dcc_add_parser_error_test(atomic-conflict "conflicting types for x")
+_dcc_add_parser_error_test(qual-param-conflict "conflicting types for f")
+_dcc_add_parser_error_test(atomic-invalid-specifier "invalid atomic type")

@@ -127,7 +127,14 @@ typedef enum {
   TY_VLA, // variable-length array
   TY_STRUCT,
   TY_UNION,
+  TY_ATOMIC,
 } TypeKind;
+
+enum {
+  QUAL_CONST = 1 << 0,
+  QUAL_VOLATILE = 1 << 1,
+  QUAL_RESTRICT = 1 << 2,
+};
 
 typedef enum {
   FUNC_NO_PROTO,
@@ -137,10 +144,9 @@ typedef enum {
 
 struct Type {
   TypeKind kind;
-  int size;       // sizeof()
-  int align;      // alignment
-  bool is_atomic; // _Atomic
-  Type *origin;   // type compatibility check
+  int size;  // sizeof()
+  int align; // alignment
+  int quals; // QUAL_* bitmask
 
   // chibicc:
   // Pointer-to or array-of type. We intentionally use the same member
@@ -200,6 +206,7 @@ struct Record {
   RecordState state;
   int size;
   int align;
+  Record *origin; // original definition for private flexible-array layouts
 };
 
 struct EnumType {
@@ -237,7 +244,14 @@ int type_size(Type *ty);
 int type_align(Type *ty);
 void type_set_align(Type *ty, int align);
 bool is_compatible(Type *t1, Type *t2);
+bool is_compatible_unqualified(Type *t1, Type *t2);
+Type *unqualified_type(Type *ty);
+bool is_atomic_type(Type *ty);
+Type *unwrap_atomic(Type *ty);
+Type *type_base(Type *ty);
 Type *copy_type(Type *ty);
+Type *qualify_type(Type *ty, int quals);
+Type *atomic_of(Type *base);
 Type *pointer_to(Type *base);
 Type *func_type(Type *return_ty, Type **params, int param_count,
                 FuncKind func_kind);

@@ -144,6 +144,7 @@ static int eightbyte_class(Type *ty, int start_offset) {
     Type *mt = m->ty;
     while (mt->kind == TY_ARRAY)
       mt = mt->base;
+    mt = unwrap_atomic(mt);
     if (is_flonum(mt))
       has_sse = true;
     else if (is_agg_type(mt)) {
@@ -181,6 +182,7 @@ static LLVMTypeRef sse_eightbyte_type(Type *ty, int start_offset) {
     Type *mt = m->ty;
     while (mt->kind == TY_ARRAY)
       mt = mt->base;
+    mt = unwrap_atomic(mt);
     int offset = m->offset, size = type_size(m->ty);
     int begin = offset < start_offset ? start_offset : offset;
     int end =
@@ -252,6 +254,8 @@ static bool needs_abi_coercion(Type *ty) {
 static char *get_var_real_name(Obj *var) { return var->asm_label ?: var->name; }
 
 static LLVMTypeRef type_convert(Type *ty) {
+  if (ty->kind == TY_ATOMIC)
+    return type_convert(ty->base);
   switch (ty->kind) {
   case TY_VOID:
     return LLVMVoidTypeInContext(C);
@@ -448,7 +452,8 @@ static LLVMValueRef gen_scalar_reloc_init(Type *ty, Initializer *init) {
   if (!init->expr)
     return NULL;
 
-  if (ty->kind == TY_DOUBLE || ty->kind == TY_FLOAT)
+  Type *uty = unwrap_atomic(ty);
+  if (uty->kind == TY_DOUBLE || uty->kind == TY_FLOAT)
     return NULL;
 
   Node *var_node = NULL;
@@ -570,14 +575,15 @@ static LLVMValueRef init_bitfield_struct_global(Type *ty, Initializer *init) {
 static LLVMValueRef init_global_data(Type *ty, Initializer *init) {
   LLVMTypeRef llvm_ty = type_convert(ty);
   LLVMValueRef init_val;
-  if (ty->kind == TY_ARRAY) {
+  Type *uty = unwrap_atomic(ty);
+  if (uty->kind == TY_ARRAY) {
     LLVMValueRef *cv_array = calloc(ty->array_len, sizeof(LLVMValueRef));
     for (int i = 0; i < ty->array_len; i++) {
       cv_array[i] = init_global_data(ty->base, init->children[i]);
     }
     init_val = LLVMConstArray2(type_convert(ty->base), cv_array, ty->array_len);
     free(cv_array);
-  } else if (ty->kind == TY_UNION) {
+  } else if (uty->kind == TY_UNION) {
     Member *init_mem = init->mem;
     if (init_mem) {
       // create specific union type
@@ -596,7 +602,7 @@ static LLVMValueRef init_global_data(Type *ty, Initializer *init) {
     } else {
       init_val = LLVMConstNull(type_convert(ty));
     }
-  } else if (ty->kind == TY_STRUCT) {
+  } else if (uty->kind == TY_STRUCT) {
     if (is_struct_bitfield(ty)) {
       init_val = init_bitfield_struct_global(ty, init);
     } else {
@@ -613,7 +619,7 @@ static LLVMValueRef init_global_data(Type *ty, Initializer *init) {
     }
   } else if (!init->expr) {
     init_val = LLVMConstNull(llvm_ty);
-  } else if (ty->kind == TY_DOUBLE || ty->kind == TY_FLOAT) {
+  } else if (uty->kind == TY_DOUBLE || uty->kind == TY_FLOAT) {
     init_val = LLVMConstReal(llvm_ty, eval_double(init->expr));
   } else {
     // integer family and ptr
@@ -632,7 +638,7 @@ static LLVMValueRef init_global_data(Type *ty, Initializer *init) {
           hashmap_put(&block_labels, var_node->unique_label, bb);
         }
         init_val = LLVMBlockAddress(target_fn, bb);
-      } else if (ty->kind == TY_PTR) {
+      } else if (uty->kind == TY_PTR) {
         // pointer initialization with relocation
         assert(var_node->var);
         LLVMValueRef target_val = (LLVMValueRef)var_node->var->codegen_data;
@@ -655,7 +661,7 @@ static LLVMValueRef init_global_data(Type *ty, Initializer *init) {
         }
         init_val = LLVMConstPtrToInt(target_val, type_convert(ty));
       }
-    } else if (ty->kind == TY_PTR) {
+    } else if (uty->kind == TY_PTR) {
       init_val =
           LLVMConstInt(LLVMInt64TypeInContext(C), eval_val, is_unsigned(ty));
       init_val = LLVMBuildIntToPtr(B, init_val, llvm_ty, "");
@@ -711,6 +717,7 @@ static void new_block(char *name) {
 enum { I8, I16, I32, I64, U8, U16, U32, U64, F32, F64, F80, PTR };
 
 static int get_type_id(Type *ty) {
+  ty = unwrap_atomic(ty);
   switch (ty->kind) {
   case TY_BOOL:
     return I8;
@@ -934,10 +941,10 @@ static int cast_table[12][12] = {
 };
 
 static LLVMValueRef cast(LLVMValueRef v, Type *from, Type *to, Token *tok) {
-  if (to->kind == TY_VOID || is_agg_type(to)) {
+  if (unwrap_atomic(to)->kind == TY_VOID || is_agg_type(to)) {
     return v;
   }
-  if (to->kind == TY_BOOL) {
+  if (unwrap_atomic(to)->kind == TY_BOOL) {
     // special case: (bool)x -> (char)!!x
     v = cmp_nz(v);
     return LLVMBuildCast(B, LLVMZExt, v, type_convert(to), "cast_bool");
@@ -1100,8 +1107,10 @@ static LLVMValueRef load(Type *pointee_ty, LLVMValueRef ptr) {
       LLVMBuildLoad2(B, type_convert(pointee_ty), ptr, "load");
   // LLVM atomic memory operation needs restrict alignment
   LLVMSetAlignment(load_v, type_align(pointee_ty));
-  if (pointee_ty->is_atomic)
+  if (is_atomic_type(pointee_ty))
     LLVMSetOrdering(load_v, LLVMAtomicOrderingSequentiallyConsistent);
+  if (unwrap_atomic(pointee_ty)->quals & QUAL_VOLATILE)
+    LLVMSetVolatile(load_v, true);
   return load_v;
 }
 
@@ -1122,8 +1131,10 @@ static void store(Type *ty, LLVMValueRef ptr, LLVMValueRef v) {
   LLVMValueRef store_v = LLVMBuildStore(B, v, ptr);
   // LLVM atomic memory operation needs restrict alignment
   LLVMSetAlignment(store_v, type_align(ty));
-  if (ty->is_atomic)
+  if (is_atomic_type(ty))
     LLVMSetOrdering(store_v, LLVMAtomicOrderingSequentiallyConsistent);
+  if (unwrap_atomic(ty)->quals & QUAL_VOLATILE)
+    LLVMSetVolatile(store_v, true);
 }
 
 // Return i1, so do not use it as _Bool(i8) type directly
@@ -1182,6 +1193,7 @@ static LLVMValueRef logic_short_circuit(Node *node, bool is_and) {
 }
 
 static LLVMValueRef build_bitcast_to_integer_type(Type *ty, LLVMValueRef v) {
+  ty = unwrap_atomic(ty);
   if (is_flonum(ty)) {
     if (ty->kind == TY_FLOAT) {
       return LLVMBuildBitCast(B, v, type_convert(ty_int), "bitcast_float_int");
@@ -1217,10 +1229,10 @@ static LLVMValueRef build_sa_atomic_rmw(LLVMOpcode kind, Type *ty,
   LLVMPositionBuilderAtEnd(B, bb_cond);
   // bitcast to integer if it is non integer family
   // because LLVM doesn't support fp type rmw operation
-  new_v = build_bitcast_to_integer_type(ty, new_v);
-  old_v = build_bitcast_to_integer_type(ty, old_v);
+  LLVMValueRef old_bits = build_bitcast_to_integer_type(ty, old_v);
+  LLVMValueRef new_bits = build_bitcast_to_integer_type(ty, new_v);
   LLVMValueRef cas_result = LLVMBuildAtomicCmpXchg(
-      B, ptr, old_v, new_v, LLVMAtomicOrderingSequentiallyConsistent,
+      B, ptr, old_bits, new_bits, LLVMAtomicOrderingSequentiallyConsistent,
       LLVMAtomicOrderingSequentiallyConsistent, false);
   LLVMValueRef cond =
       LLVMBuildExtractValue(B, cas_result, 1, "armw_cas_result");
@@ -1256,32 +1268,43 @@ static LLVMValueRef llvm_build_alloca_at_entry(LLVMTypeRef ty, char *name) {
 
 static LLVMValueRef gen_expr_post_inc_dec(Node *node, bool is_inc) {
   LLVMValueRef ptr = gen_addr(node->lhs);
+  Type *lhs_ty = node->lhs->ty;
+  Type *base_ty = unwrap_atomic(lhs_ty);
 
-  if (node->lhs->ty->kind == TY_PTR) {
+  if (base_ty->kind == TY_PTR) {
+    Type *pointee = base_ty->base;
+    if (is_atomic_type(lhs_ty)) {
+      int64_t step = is_inc ? type_size(pointee) : -type_size(pointee);
+      LLVMValueRef delta =
+          LLVMConstInt(LLVMInt64TypeInContext(C), (uint64_t)step, true);
+      LLVMValueRef old_int =
+          LLVMBuildAtomicRMW(B, LLVMAtomicRMWBinOpAdd, ptr, delta,
+                             LLVMAtomicOrderingSequentiallyConsistent, false);
+      return LLVMBuildIntToPtr(B, old_int, LLVMPointerTypeInContext(C, 0),
+                               "postinc_ptr");
+    }
     LLVMValueRef result = NULL;
-    LLVMValueRef ptr2 = load(node->lhs->ty, ptr);
+    LLVMValueRef ptr2 = load(lhs_ty, ptr);
     if (is_inc) {
       LLVMValueRef one = LLVMConstInt(LLVMInt64TypeInContext(C), 1, false);
-      result = LLVMBuildGEP2(B, type_convert(node->lhs->ty->base), ptr2, &one,
-                             1, "");
+      result = LLVMBuildGEP2(B, type_convert(pointee), ptr2, &one, 1, "");
     } else {
       LLVMValueRef neg_one = LLVMConstInt(LLVMInt64TypeInContext(C), -1, true);
-      result = LLVMBuildGEP2(B, type_convert(node->lhs->ty->base), ptr2,
-                             &neg_one, 1, "");
+      result = LLVMBuildGEP2(B, type_convert(pointee), ptr2, &neg_one, 1, "");
     }
-    store(node->lhs->ty, ptr, result);
+    store(lhs_ty, ptr, result);
     return ptr2;
   }
 
-  LLVMValueRef one = llvm_const_one(node->lhs->ty);
+  LLVMValueRef one = llvm_const_one(lhs_ty);
   if (node->lhs->kind == ND_MEMBER && node->lhs->member->is_bitfield) {
     LLVMValueRef old = bf_load(node->lhs->member, ptr);
 
     LLVMValueRef result = NULL;
 
-    if (is_flonum(node->lhs->ty) && is_inc) {
+    if (is_flonum(lhs_ty) && is_inc) {
       result = LLVMBuildFAdd(B, old, one, "");
-    } else if (is_flonum(node->lhs->ty) && !is_inc) {
+    } else if (is_flonum(lhs_ty) && !is_inc) {
       result = LLVMBuildFSub(B, old, one, "");
     } else if (is_inc) {
       result = LLVMBuildAdd(B, old, one, "");
@@ -1293,9 +1316,9 @@ static LLVMValueRef gen_expr_post_inc_dec(Node *node, bool is_inc) {
     return old;
   }
 
-  if (node->lhs->ty->is_atomic) {
+  if (is_atomic_type(lhs_ty)) {
     LLVMValueRef old = NULL;
-    if (is_flonum(node->lhs->ty)) {
+    if (is_flonum(lhs_ty)) {
       old = LLVMBuildAtomicRMW(
           B, is_inc ? LLVMAtomicRMWBinOpFAdd : LLVMAtomicRMWBinOpFSub, ptr, one,
           LLVMAtomicOrderingSequentiallyConsistent, false);
@@ -1308,17 +1331,17 @@ static LLVMValueRef gen_expr_post_inc_dec(Node *node, bool is_inc) {
   }
 
   LLVMValueRef result = NULL;
-  LLVMValueRef old = load(node->lhs->ty, ptr);
-  if (is_flonum(node->lhs->ty) && is_inc) {
+  LLVMValueRef old = load(lhs_ty, ptr);
+  if (is_flonum(lhs_ty) && is_inc) {
     result = LLVMBuildFAdd(B, old, one, "");
-  } else if (is_flonum(node->lhs->ty) && !is_inc) {
+  } else if (is_flonum(lhs_ty) && !is_inc) {
     result = LLVMBuildFSub(B, old, one, "");
   } else if (is_inc) {
     result = LLVMBuildAdd(B, old, one, "");
   } else {
     result = LLVMBuildSub(B, old, one, "");
   }
-  store(node->lhs->ty, ptr, result);
+  store(lhs_ty, ptr, result);
   return old;
 }
 
@@ -1375,7 +1398,7 @@ static LLVMValueRef gen_expr_funcall(Node *node) {
   LLVMValueRef large_agg_ptr = NULL;
   // extract the function type from ponter because LLVM only can recognise
   // this format
-  Type *F_ty = node->lhs->ty->base;
+  Type *F_ty = node->func_ty;
   size_t arg_count = next_iter_count(node->args);
   if (is_large_agg_type(F_ty->return_ty)) {
     arg_count++;
@@ -1442,43 +1465,41 @@ static LLVMValueRef gen_expr_funcall(Node *node) {
 }
 
 static LLVMValueRef gen_expr_ptr_add(Node *node) {
-  if (node->lhs->ty->base->kind == TY_VLA) {
+  Type *lbase = type_base(node->lhs->ty);
+  if (lbase->kind == TY_VLA) {
     LLVMValueRef ptr = gen_expr(node->lhs);
     LLVMValueRef idx = gen_ptr_index(node->rhs);
     LLVMValueRef step =
-        load(node->lhs->ty->base->vla_size->ty,
-             (LLVMValueRef)node->lhs->ty->base->vla_size->codegen_data);
+        load(lbase->vla_size->ty, (LLVMValueRef)lbase->vla_size->codegen_data);
     LLVMValueRef bytes = LLVMBuildMul(B, idx, step, "vla_add_bytes");
     return LLVMBuildGEP2(B, LLVMInt8TypeInContext(C), ptr, &bytes, 1,
                          "vla_add");
   }
-  Type *pointee_ty =
-      node->lhs->ty->base->kind == TY_VOID ? ty_char : node->lhs->ty->base;
+  Type *pointee_ty = unwrap_atomic(lbase)->kind == TY_VOID ? ty_char : lbase;
   LLVMValueRef base = gen_expr(node->lhs);
   LLVMValueRef idx = gen_ptr_index(node->rhs);
   return LLVMBuildGEP2(B, type_convert(pointee_ty), base, &idx, 1, "ptr_add");
 }
 
 static LLVMValueRef gen_expr_ptr_sub(Node *node) {
-  if (node->lhs->ty->base->kind == TY_VLA) {
+  Type *lbase = type_base(node->lhs->ty);
+  if (lbase->kind == TY_VLA) {
     LLVMValueRef ptr = gen_expr(node->lhs);
     LLVMValueRef idx = gen_ptr_index(node->rhs);
     LLVMValueRef step =
-        load(node->lhs->ty->base->vla_size->ty,
-             (LLVMValueRef)node->lhs->ty->base->vla_size->codegen_data);
+        load(lbase->vla_size->ty, (LLVMValueRef)lbase->vla_size->codegen_data);
     LLVMValueRef bytes = LLVMBuildMul(B, idx, step, "vla_sub_bytes");
     LLVMValueRef neg = LLVMBuildNeg(B, bytes, "vla_sub_neg");
     return LLVMBuildGEP2(B, LLVMInt8TypeInContext(C), ptr, &neg, 1, "vla_sub");
   }
   LLVMValueRef neg = LLVMBuildNeg(B, gen_ptr_index(node->rhs), "ptr_sub_neg");
-  Type *pointee_ty =
-      node->lhs->ty->kind == TY_VOID ? ty_char : node->lhs->ty->base;
+  Type *pointee_ty = unwrap_atomic(lbase)->kind == TY_VOID ? ty_char : lbase;
   return LLVMBuildGEP2(B, type_convert(pointee_ty), gen_expr(node->lhs), &neg,
                        1, "ptr_sub");
 }
 
 static LLVMValueRef gen_expr_add(Node *node) {
-  if (node->lhs->ty->base) {
+  if (type_base(node->lhs->ty)) {
     return gen_expr_ptr_add(node);
   } else if (is_flonum(node->lhs->ty)) {
     return LLVMBuildFAdd(B, gen_expr(node->lhs), gen_expr(node->rhs), "fadd");
@@ -1488,7 +1509,7 @@ static LLVMValueRef gen_expr_add(Node *node) {
 }
 
 static LLVMValueRef gen_expr_sub(Node *node) {
-  if (node->lhs->ty->base) {
+  if (type_base(node->lhs->ty)) {
     return gen_expr_ptr_sub(node);
   } else if (is_flonum(node->lhs->ty)) {
     return LLVMBuildFSub(B, gen_expr(node->lhs), gen_expr(node->rhs), "fsub");
@@ -1540,74 +1561,80 @@ static LLVMValueRef gen_expr_cmp(Node *node) {
 }
 
 static LLVMValueRef gen_expr_sa_ptr_add(Node *node) {
+  Type *lhs_ty = node->lhs->ty;
+  Type *pointee = type_base(lhs_ty);
   LLVMValueRef ptr = gen_addr(node->lhs);
-  LLVMValueRef val = load(node->lhs->ty, ptr);
   LLVMValueRef rhs = gen_ptr_index(node->rhs);
-  if (node->lhs->ty->is_atomic) {
-    rhs = LLVMBuildMul(B, rhs,
-                       LLVMConstInt(LLVMInt64TypeInContext(C),
-                                    type_size(node->lhs->ty->base), false),
-                       "");
+  if (is_atomic_type(lhs_ty)) {
+    rhs = LLVMBuildMul(
+        B, rhs,
+        LLVMConstInt(LLVMInt64TypeInContext(C), type_size(pointee), false),
+        "sa_atomic_ptr_bytes");
     LLVMValueRef old_v =
         LLVMBuildAtomicRMW(B, LLVMAtomicRMWBinOpAdd, ptr, rhs,
                            LLVMAtomicOrderingSequentiallyConsistent, false);
-    return LLVMBuildAdd(B, old_v, rhs, "sa_add_ptr_atom_ret_val_add");
+    LLVMValueRef new_v = LLVMBuildAdd(B, old_v, rhs, "sa_atomic_ptr_new");
+    return LLVMBuildIntToPtr(B, new_v, LLVMPointerTypeInContext(C, 0),
+                             "sa_atomic_ptr");
   }
-  if (node->lhs->ty->base->kind == TY_VLA) {
-    LLVMValueRef step =
-        load(node->lhs->ty->base->vla_size->ty,
-             (LLVMValueRef)node->lhs->ty->base->vla_size->codegen_data);
+  LLVMValueRef val = load(lhs_ty, ptr);
+  if (pointee->kind == TY_VLA) {
+    LLVMValueRef step = load(pointee->vla_size->ty,
+                             (LLVMValueRef)pointee->vla_size->codegen_data);
     LLVMValueRef bytes = LLVMBuildMul(B, rhs, step, "sa_vla_add_bytes");
     LLVMValueRef tmp_v = LLVMBuildGEP2(B, LLVMInt8TypeInContext(C), val, &bytes,
                                        1, "sa_vla_ptr_add");
-    store(node->lhs->ty, ptr, tmp_v);
+    store(lhs_ty, ptr, tmp_v);
     return load(node->ty, ptr);
   }
   Type *pointee_ty =
-      node->lhs->ty->kind == TY_VOID ? ty_char : node->lhs->ty->base;
+      unwrap_atomic(pointee)->kind == TY_VOID ? ty_char : pointee;
   LLVMValueRef tmp_v =
       LLVMBuildGEP2(B, type_convert(pointee_ty), val, &rhs, 1, "sa_ptr_add");
-  store(node->lhs->ty, ptr, tmp_v);
+  store(lhs_ty, ptr, tmp_v);
   return load(node->ty, ptr);
 }
 
 static LLVMValueRef gen_expr_sa_ptr_sub(Node *node) {
+  Type *lhs_ty = node->lhs->ty;
+  Type *pointee = type_base(lhs_ty);
   LLVMValueRef ptr = gen_addr(node->lhs);
-  LLVMValueRef val = load(node->lhs->ty, ptr);
   LLVMValueRef rhs = gen_ptr_index(node->rhs);
-  if (node->lhs->ty->is_atomic) {
-    rhs = LLVMBuildMul(B, rhs,
-                       LLVMConstInt(LLVMInt64TypeInContext(C),
-                                    type_size(node->lhs->ty->base), false),
-                       "");
-    rhs = LLVMBuildNeg(B, rhs, "");
+  if (is_atomic_type(lhs_ty)) {
+    rhs = LLVMBuildMul(
+        B, rhs,
+        LLVMConstInt(LLVMInt64TypeInContext(C), type_size(pointee), false),
+        "sa_atomic_ptr_bytes");
+    rhs = LLVMBuildNeg(B, rhs, "sa_atomic_ptr_neg");
     LLVMValueRef old_v =
         LLVMBuildAtomicRMW(B, LLVMAtomicRMWBinOpAdd, ptr, rhs,
                            LLVMAtomicOrderingSequentiallyConsistent, false);
-    return LLVMBuildAdd(B, old_v, rhs, "sa_add_ptr_atom_ret_val_add");
+    LLVMValueRef new_v = LLVMBuildAdd(B, old_v, rhs, "sa_atomic_ptr_new");
+    return LLVMBuildIntToPtr(B, new_v, LLVMPointerTypeInContext(C, 0),
+                             "sa_atomic_ptr");
   }
-  if (node->lhs->ty->base->kind == TY_VLA) {
-    LLVMValueRef step =
-        load(node->lhs->ty->base->vla_size->ty,
-             (LLVMValueRef)node->lhs->ty->base->vla_size->codegen_data);
+  LLVMValueRef val = load(lhs_ty, ptr);
+  if (pointee->kind == TY_VLA) {
+    LLVMValueRef step = load(pointee->vla_size->ty,
+                             (LLVMValueRef)pointee->vla_size->codegen_data);
     LLVMValueRef bytes = LLVMBuildMul(B, rhs, step, "sa_vla_sub_bytes");
     LLVMValueRef neg = LLVMBuildNeg(B, bytes, "sa_vla_sub_neg");
     LLVMValueRef tmp_v = LLVMBuildGEP2(B, LLVMInt8TypeInContext(C), val, &neg,
                                        1, "sa_vla_ptr_sub");
-    store(node->lhs->ty, ptr, tmp_v);
+    store(lhs_ty, ptr, tmp_v);
     return load(node->ty, ptr);
   }
   LLVMValueRef neg = LLVMBuildNeg(B, rhs, "sa_ptr_sub_neg");
   Type *pointee_ty =
-      node->lhs->ty->kind == TY_VOID ? ty_char : node->lhs->ty->base;
+      unwrap_atomic(pointee)->kind == TY_VOID ? ty_char : pointee;
   LLVMValueRef tmp_v = LLVMBuildGEP2(B, type_convert(pointee_ty), val,
                                      &(LLVMValueRef){neg}, 1, "sa_ptr_sub");
-  store(node->lhs->ty, ptr, tmp_v);
+  store(lhs_ty, ptr, tmp_v);
   return load(node->ty, ptr);
 }
 
 static LLVMValueRef gen_expr_sa_add(Node *node) {
-  if (node->lhs->ty->base) {
+  if (type_base(node->lhs->ty)) {
     return gen_expr_sa_ptr_add(node);
   }
   LLVMValueRef ptr = gen_addr(node->lhs);
@@ -1622,7 +1649,7 @@ static LLVMValueRef gen_expr_sa_add(Node *node) {
     return bf_load(node->lhs->member, ptr);
   }
 
-  if (node->lhs->ty->is_atomic) {
+  if (is_atomic_type(node->lhs->ty)) {
     LLVMValueRef result_v = NULL;
     if (is_flonum(node->lhs->ty)) {
       LLVMValueRef old_v =
@@ -1649,7 +1676,7 @@ static LLVMValueRef gen_expr_sa_add(Node *node) {
 }
 
 static LLVMValueRef gen_expr_sa_sub(Node *node) {
-  if (node->lhs->ty->base) {
+  if (type_base(node->lhs->ty)) {
     return gen_expr_sa_ptr_sub(node);
   }
   LLVMValueRef ptr = gen_addr(node->lhs);
@@ -1664,7 +1691,7 @@ static LLVMValueRef gen_expr_sa_sub(Node *node) {
     return bf_load(node->lhs->member, ptr);
   }
 
-  if (node->lhs->ty->is_atomic) {
+  if (is_atomic_type(node->lhs->ty)) {
     LLVMValueRef result_v = NULL;
     if (is_flonum(node->lhs->ty)) {
       LLVMValueRef old_v =
@@ -1703,7 +1730,7 @@ static LLVMValueRef gen_expr_sa_mul(Node *node) {
     return bf_load(node->lhs->member, ptr);
   }
 
-  if (node->lhs->ty->is_atomic) {
+  if (is_atomic_type(node->lhs->ty)) {
     if (is_flonum(node->lhs->ty)) {
       return build_sa_atomic_rmw(LLVMFMul, node->lhs->ty, ptr, rhs);
     } else {
@@ -1737,7 +1764,7 @@ static LLVMValueRef gen_expr_sa_div(Node *node) {
     return bf_load(node->lhs->member, ptr);
   }
 
-  if (node->lhs->ty->is_atomic) {
+  if (is_atomic_type(node->lhs->ty)) {
     if (is_flonum(node->lhs->ty)) {
       return build_sa_atomic_rmw(LLVMFDiv, node->lhs->ty, ptr, rhs);
     } else if (is_unsigned(node->lhs->ty)) {
@@ -1771,7 +1798,7 @@ static LLVMValueRef gen_expr_sa_mod(Node *node) {
     return bf_load(node->lhs->member, ptr);
   }
 
-  if (node->lhs->ty->is_atomic) {
+  if (is_atomic_type(node->lhs->ty)) {
     if (is_unsigned(node->lhs->ty)) {
       return build_sa_atomic_rmw(LLVMURem, node->lhs->ty, ptr, rhs);
     } else {
@@ -1799,7 +1826,7 @@ static LLVMValueRef gen_expr_sa_bitand(Node *node) {
     return bf_load(node->lhs->member, ptr);
   }
 
-  if (node->lhs->ty->is_atomic) {
+  if (is_atomic_type(node->lhs->ty)) {
     LLVMValueRef old_v =
         LLVMBuildAtomicRMW(B, LLVMAtomicRMWBinOpAnd, ptr, rhs,
                            LLVMAtomicOrderingSequentiallyConsistent, false);
@@ -1823,7 +1850,7 @@ static LLVMValueRef gen_expr_sa_bitor(Node *node) {
     return bf_load(node->lhs->member, ptr);
   }
 
-  if (node->lhs->ty->is_atomic) {
+  if (is_atomic_type(node->lhs->ty)) {
     LLVMValueRef old_v =
         LLVMBuildAtomicRMW(B, LLVMAtomicRMWBinOpOr, ptr, rhs,
                            LLVMAtomicOrderingSequentiallyConsistent, false);
@@ -1847,7 +1874,7 @@ static LLVMValueRef gen_expr_sa_bitxor(Node *node) {
     return bf_load(node->lhs->member, ptr);
   }
 
-  if (node->lhs->ty->is_atomic) {
+  if (is_atomic_type(node->lhs->ty)) {
     LLVMValueRef old_v =
         LLVMBuildAtomicRMW(B, LLVMAtomicRMWBinOpXor, ptr, rhs,
                            LLVMAtomicOrderingSequentiallyConsistent, false);
@@ -1872,7 +1899,7 @@ static LLVMValueRef gen_expr_sa_shl(Node *node) {
     return bf_load(node->lhs->member, ptr);
   }
 
-  if (node->lhs->ty->is_atomic) {
+  if (is_atomic_type(node->lhs->ty)) {
     return build_sa_atomic_rmw(LLVMShl, node->lhs->ty, ptr, rhs);
   }
   LLVMValueRef tmp_v = LLVMBuildShl(B, load(node->lhs->ty, ptr), rhs, "sa_shl");
@@ -1894,7 +1921,7 @@ static LLVMValueRef gen_expr_sa_shr(Node *node) {
     return bf_load(node->lhs->member, ptr);
   }
 
-  if (node->lhs->ty->is_atomic) {
+  if (is_atomic_type(node->lhs->ty)) {
     if (is_unsigned(node->lhs->ty)) {
       return build_sa_atomic_rmw(LLVMLShr, node->lhs->ty, ptr, rhs);
     } else {
@@ -1930,16 +1957,18 @@ static LLVMValueRef gen_expr_neg(Node *node) {
 }
 
 static LLVMValueRef gen_expr_var(Node *node) {
-  if (node->var->ty->kind == TY_VLA)
-    return load(pointer_to(node->var->ty->base), gen_addr(node));
+  Type *var_ty = unwrap_atomic(node->var->ty);
+  if (var_ty->kind == TY_VLA)
+    return load(pointer_to(var_ty->base), gen_addr(node));
   if (node->var->ty->kind == TY_FUNC || node->var->ty->kind == TY_ARRAY)
     return gen_addr(node);
   return load(node->ty, gen_addr(node));
 }
 
 static LLVMValueRef gen_expr_deref(Node *node) {
-  if (node->lhs->ty->base && (node->lhs->ty->base->kind == TY_FUNC ||
-                              node->lhs->ty->base->kind == TY_ARRAY))
+  Type *base = type_base(node->lhs->ty);
+  if (base && (unwrap_atomic(base)->kind == TY_FUNC ||
+               unwrap_atomic(base)->kind == TY_ARRAY))
     return gen_expr(node->lhs);
   return load(node->ty, gen_expr(node->lhs));
 }
@@ -1975,6 +2004,10 @@ static LLVMValueRef gen_expr_assign(Node *node) {
     return v;
   }
   store(node->ty, ptr, v);
+  // Avoid an extra observable read after storing to atomic or volatile scalars.
+  if (is_atomic_type(node->lhs->ty) ||
+      ((node->lhs->ty->quals & QUAL_VOLATILE) && !is_agg_type(node->lhs->ty)))
+    return v;
   return load(node->lhs->ty, ptr);
 }
 
@@ -1998,13 +2031,14 @@ static LLVMValueRef gen_expr_cas(Node *node) {
   LLVMValueRef ptr = gen_expr(node->cas_addr);
   LLVMValueRef old_ptr = gen_expr(node->cas_old);
   LLVMValueRef new_val = gen_expr(node->cas_new);
-  LLVMValueRef old_val = load(node->cas_old->ty->base, old_ptr);
+  Type *old_ty = type_base(node->cas_old->ty);
+  LLVMValueRef old_val = load(old_ty, old_ptr);
   LLVMValueRef result = LLVMBuildAtomicCmpXchg(
       B, ptr, old_val, new_val, LLVMAtomicOrderingSequentiallyConsistent,
       LLVMAtomicOrderingSequentiallyConsistent, false);
   LLVMValueRef actual_old_val =
       LLVMBuildExtractValue(B, result, 0, "cas_actual_old");
-  store(node->cas_old->ty->base, old_ptr, actual_old_val);
+  store(old_ty, old_ptr, actual_old_val);
   LLVMValueRef success = LLVMBuildExtractValue(B, result, 1, "cas_success");
   return LLVMBuildZExt(B, success, LLVMInt8TypeInContext(C), "cas_success_ext");
 }
@@ -2122,7 +2156,7 @@ static LLVMValueRef gen_expr(Node *node) {
                                 "builtin_alloca");
   }
   case ND_FUNCALL: {
-    assert(node->lhs->ty->kind == TY_PTR);
+    assert(unwrap_atomic(node->lhs->ty)->kind == TY_PTR);
     return gen_expr_funcall(node);
   }
   case ND_LABEL_VAL: {

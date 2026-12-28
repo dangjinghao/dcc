@@ -53,8 +53,19 @@ static char *TypeKind_string[] = {
     array_string_item(TY_ENUM),   array_string_item(TY_PTR),
     array_string_item(TY_FUNC),   array_string_item(TY_ARRAY),
     array_string_item(TY_VLA),    array_string_item(TY_STRUCT),
-    array_string_item(TY_UNION),
+    array_string_item(TY_UNION),  array_string_item(TY_ATOMIC),
 };
+
+static char *quals_string(int quals) {
+  if (!quals)
+    return "";
+  char *buf = format("%s%s%s", quals & QUAL_CONST ? "const" : "",
+                     quals & QUAL_VOLATILE ? " volatile" : "",
+                     quals & QUAL_RESTRICT ? " restrict" : "");
+  while (*buf == ' ')
+    buf++;
+  return buf;
+}
 
 #undef array_string_item
 
@@ -426,17 +437,22 @@ static void write_type(ReprCtx *ctx, Type *ty) {
     fprintf(ctx->out, "{\"name\":\"Type(null)\"}");
     return;
   }
+  const char *quals = quals_string(ty->quals);
   if (seen_put(&ctx->seen_type, ty)) {
     const char *k = TypeKind_string[ty->kind];
-    char *summary = format("Type(ref) %s size=%d align=%d", k, type_size(ty),
-                           type_align(ty));
+    char *summary = *quals ? format("Type(ref) %s size=%d align=%d quals=%s", k,
+                                    type_size(ty), type_align(ty), quals)
+                           : format("Type(ref) %s size=%d align=%d", k,
+                                    type_size(ty), type_align(ty));
     write_ref(ctx->out, summary);
     return;
   }
 
   const char *k = TypeKind_string[ty->kind];
-  char *name =
-      format("Type %s size=%d align=%d", k, type_size(ty), type_align(ty));
+  char *name = *quals ? format("Type %s size=%d align=%d quals=%s", k,
+                               type_size(ty), type_align(ty), quals)
+                      : format("Type %s size=%d align=%d", k, type_size(ty),
+                               type_align(ty));
 
   fprintf(ctx->out, "{\"name\":");
   json_write_string(ctx->out, name);
@@ -445,7 +461,8 @@ static void write_type(ReprCtx *ctx, Type *ty) {
   childlist_init(&cl, ctx->out);
 
   // The declaration fields are overlaid in a union; read only by kind.
-  if ((ty->kind == TY_PTR || ty->kind == TY_ARRAY || ty->kind == TY_VLA) &&
+  if ((ty->kind == TY_PTR || ty->kind == TY_ARRAY || ty->kind == TY_VLA ||
+       ty->kind == TY_ATOMIC) &&
       ty->base) {
     childlist_add_start(&cl);
     write_type(ctx, ty->base);
