@@ -2754,7 +2754,7 @@ static Node *parse_prefix(Parser *p, bool allow_cast) {
 
   if (tok->kind == TK_PLUS) {
     advance(p);
-    return integer_promotion(sema_value(parse_expr(p, BP_PREFIX)));
+    return sema_unary_plus(parse_expr(p, BP_PREFIX));
   }
 
   if (tok->kind == TK_MINUS) {

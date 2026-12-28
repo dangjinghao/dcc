@@ -40,3 +40,14 @@ void sem_explicit(int x) { (long)x; }
 long sem_implicit_int(int x) { return x; }
 double sem_implicit_float(float x) { return x; }
 void *sem_implicit_ptr(int *p) { return p; }
+
+/* Arithmetic conversion probes. */
+struct SemBitfields {
+  unsigned int narrow : 3;
+  unsigned int wide : 32;
+};
+
+void sem_shift(unsigned short x, unsigned long y) { x << y; }
+void sem_add_int(int x, int y) { x + y; }
+void sem_narrow_bitfield(struct SemBitfields *s) { +s->narrow; }
+void sem_wide_bitfield(struct SemBitfields *s) { +s->wide; }

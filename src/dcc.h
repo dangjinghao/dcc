@@ -265,7 +265,8 @@ Type *struct_full_type(size_t nmem, Type **members);
 Type *struct_full_type2(size_t nmem, Type **members, int *members_attr_align);
 void add_type(Node *node);
 Type *type_decay(Type *ty);
-Node *integer_promotion(Node *n);
+Type *type_integer_promotion(Type *ty);
+Type *type_usual_arithmetic_conversion(Type *t1, Type *t2);
 
 //
 /// parser.c
@@ -517,6 +518,10 @@ Node *new_cast(Node *expr, Type *ty);
 Node *new_explicit_cast(Node *expr, Type *ty);
 Node *sema_value(Node *node);
 ValueCategory sema_value_category(Node *node);
+Node *integer_promotion(Node *node);
+Node *sema_unary_plus(Node *node);
+Type *sema_usual_arith_conv(Node **lhs, Node **rhs);
+void sema_arithmetic(Node *node);
 
 //
 /// parser.c

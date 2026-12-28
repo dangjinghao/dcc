@@ -313,5 +313,31 @@ int main(int argc, char **argv) {
   check_expr(tu1.globals, "sem_implicit_float", ND_CAST, VC_RVALUE,
              CAST_FLOATING);
   check_expr(tu1.globals, "sem_implicit_ptr", ND_CAST, VC_RVALUE, CAST_POINTER);
+
+  Node *shift = check_probe(tu1.globals, "sem_shift");
+  check(shift->kind == ND_SHL && shift->category == VC_RVALUE && shift->ty &&
+            shift->ty->kind == TY_INT,
+        "shift result type mismatch");
+  check(shift->lhs && shift->lhs->ty && shift->lhs->ty->kind == TY_INT &&
+            shift->rhs && shift->rhs->ty && shift->rhs->ty->kind == TY_ULONG,
+        "shift operand promotion mismatch");
+
+  Node *add = check_probe(tu1.globals, "sem_add_int");
+  check(add->kind == ND_ADD && add->category == VC_RVALUE && add->ty &&
+            add->ty->kind == TY_INT,
+        "int addition type mismatch");
+  Node *add_lhs = check_int_lvalue_conversion(add->lhs, "int add lhs mismatch");
+  Node *add_rhs = check_int_lvalue_conversion(add->rhs, "int add rhs mismatch");
+  check(add_lhs->var && strcmp(add_lhs->var->name, "x") == 0 && add_rhs->var &&
+            strcmp(add_rhs->var->name, "y") == 0,
+        "int add operands mismatch");
+
+  Node *narrow = check_probe(tu1.globals, "sem_narrow_bitfield");
+  check(narrow->category == VC_RVALUE && narrow->ty &&
+            narrow->ty->kind == TY_INT,
+        "narrow unsigned bitfield should promote to int");
+  Node *wide = check_probe(tu1.globals, "sem_wide_bitfield");
+  check(wide->category == VC_RVALUE && wide->ty && wide->ty->kind == TY_UINT,
+        "32-bit unsigned bitfield should stay unsigned int");
   return 0;
 }

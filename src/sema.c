@@ -68,6 +68,111 @@ Node *new_explicit_cast(Node *expr, Type *ty) {
   return new_cast_impl(expr, ty, true);
 }
 
+// Integer promotion and usual arithmetic conversions (C11 6.3.1.8).
+
+static Member *bitfield_member(Node *node) {
+  if (node && node->kind == ND_CAST && node->cast_kind == CAST_LVALUE_TO_RVALUE)
+    node = node->lhs;
+  if (node && node->kind == ND_MEMBER && node->member &&
+      node->member->is_bitfield)
+    return node->member;
+  return NULL;
+}
+
+Node *integer_promotion(Node *node) {
+  if (!node || !node->ty || !is_integer(node->ty))
+    return node;
+
+  Member *mem = bitfield_member(node);
+  Type *promoted = NULL;
+  if (mem && unwrap_atomic(mem->ty)->kind == TY_UINT &&
+      mem->bit_width < type_size(ty_int) * 8)
+    // Narrow unsigned bit-fields fit in int; 32-bit ones stay unsigned.
+    promoted = ty_int;
+  else
+    promoted = type_integer_promotion(node->ty);
+
+  if (!promoted || is_same_type(promoted, node->ty))
+    return node;
+  return new_cast(node, promoted);
+}
+
+Type *sema_usual_arith_conv(Node **lhs, Node **rhs) {
+  if (!is_flonum((*lhs)->ty) && !is_flonum((*rhs)->ty)) {
+    *lhs = integer_promotion(*lhs);
+    *rhs = integer_promotion(*rhs);
+  }
+  Type *ty = type_usual_arithmetic_conversion((*lhs)->ty, (*rhs)->ty);
+  if (!is_same_type((*lhs)->ty, ty))
+    *lhs = new_cast(*lhs, ty);
+  if (!is_same_type((*rhs)->ty, ty))
+    *rhs = new_cast(*rhs, ty);
+  return ty;
+}
+
+Node *sema_unary_plus(Node *node) {
+  node = sema_value(node);
+  if (!is_numeric(node->ty))
+    error_tok(node->tok, "invalid operand to unary +");
+  return integer_promotion(node);
+}
+
+static void sema_integer_binary_check(Node *lhs, Node *rhs) {
+  if (!is_integer(rhs->ty) || !is_integer(lhs->ty))
+    error_tok((!is_integer(rhs->ty)) ? rhs->tok : lhs->tok,
+              "invalid operands to binary operator");
+}
+
+void sema_arithmetic(Node *node) {
+  node->lhs = sema_value(node->lhs);
+  node->rhs = sema_value(node->rhs);
+  switch (node->kind) {
+  case ND_ADD:
+  case ND_SUB:
+    if (type_base(node->lhs->ty)) {
+      node->rhs = integer_promotion(node->rhs);
+      node->ty = node->lhs->ty;
+      return;
+    }
+    // fallthrough
+  case ND_MUL:
+  case ND_DIV:
+    if (!is_numeric(node->lhs->ty) || !is_numeric(node->rhs->ty))
+      error_tok(node->tok, "invalid operands");
+    node->ty = sema_usual_arith_conv(&node->lhs, &node->rhs);
+    return;
+  case ND_MOD:
+  case ND_BITAND:
+  case ND_BITOR:
+  case ND_BITXOR:
+    sema_integer_binary_check(node->lhs, node->rhs);
+    node->ty = sema_usual_arith_conv(&node->lhs, &node->rhs);
+    return;
+  case ND_BITNOT:
+    if (!is_integer(node->lhs->ty))
+      error_tok(node->lhs->tok,
+                "invalid argument type (non-integer) for ~ operation");
+    node->lhs = integer_promotion(node->lhs);
+    node->ty = node->lhs->ty;
+    return;
+  case ND_SHL:
+  case ND_SHR:
+    sema_integer_binary_check(node->lhs, node->rhs);
+    node->lhs = integer_promotion(node->lhs);
+    node->rhs = integer_promotion(node->rhs);
+    node->ty = node->lhs->ty;
+    return;
+  case ND_NEG:
+    if (!is_numeric(node->lhs->ty))
+      error_tok(node->lhs->tok, "invalid operand to unary -");
+    node->lhs = integer_promotion(node->lhs);
+    node->ty = node->lhs->ty;
+    return;
+  default:
+    unreachable();
+  }
+}
+
 ValueCategory sema_value_category(Node *node) {
   switch (node->kind) {
   case ND_VAR:

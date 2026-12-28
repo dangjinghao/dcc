@@ -215,7 +215,7 @@ static int type_rank(Type *ty) {
   return basic_types[unwrap_atomic(ty)->kind].rank;
 }
 
-static Type *type_integer_promotion(Type *ty) {
+Type *type_integer_promotion(Type *ty) {
   ty = unqualified_type(ty);
   if (ty->kind == TY_ENUM)
     return enum_integer_type(ty);
@@ -637,20 +637,11 @@ static Type *unsigned_type_for(Type *ty) {
   }
 }
 
-static Type *type_usual_arithmetic_conversion(Type *t1, Type *t2) {
+// Arithmetic types only. The caller promotes integer operands; floating
+// operands are converted directly per C11 6.3.1.8.
+Type *type_usual_arithmetic_conversion(Type *t1, Type *t2) {
   t1 = unqualified_type(t1);
   t2 = unqualified_type(t2);
-
-  if (t1->kind == TY_PTR || t2->kind == TY_PTR) {
-    return ty_ulong;
-  }
-  assert(t1->kind != TY_FUNC && t2->kind != TY_FUNC);
-
-  t1 = type_integer_promotion(t1);
-  t2 = type_integer_promotion(t2);
-
-  if (t1 == t2)
-    return t1;
 
   // If either operand is floating-point
   if (is_flonum(t1) || is_flonum(t2)) {
@@ -661,7 +652,12 @@ static Type *type_usual_arithmetic_conversion(Type *t1, Type *t2) {
     return ty_float;
   }
 
-  // Both operands are now integers.
+  assert(t1->kind != TY_FUNC && t2->kind != TY_FUNC);
+
+  // Both operands are integers and have already been promoted.
+  if (t1 == t2)
+    return t1;
+
   int r1 = type_rank(t1), r2 = type_rank(t2);
   bool u1 = is_unsigned(t1), u2 = is_unsigned(t2);
 
@@ -679,28 +675,6 @@ static Type *type_usual_arithmetic_conversion(Type *t1, Type *t2) {
   if (basic_types[signed_ty->kind].size > basic_types[unsigned_ty->kind].size)
     return signed_ty;
   return unsigned_type_for(signed_ty);
-}
-
-Node *integer_promotion(Node *n) {
-  Type *promoted = type_integer_promotion(n->ty);
-  if (promoted != n->ty)
-    return new_cast(n, promoted);
-  return n;
-}
-
-static Type *usual_arith_conv(Node **lhs, Node **rhs) {
-  Type *ty = type_usual_arithmetic_conversion((*lhs)->ty, (*rhs)->ty);
-  *lhs = new_cast(*lhs, ty);
-  *rhs = new_cast(*rhs, ty);
-  return ty;
-}
-
-static void integer_binary_operator_type_check(Node *lhs, Node *rhs) {
-  if (!is_integer(rhs->ty) || !is_integer(lhs->ty)) {
-    // is it possible to use their parent node to locate?
-    error_tok((!is_integer(rhs->ty)) ? rhs->tok : lhs->tok,
-              "invalid operands to this operand");
-  }
 }
 
 Type *type_decay(Type *ty) {
@@ -801,66 +775,19 @@ static void add_type2(Node *node) {
     unreachable();
     return;
   case ND_ADD:
-  case ND_SUB: {
-    node->lhs = sema_value(node->lhs);
-    node->rhs = sema_value(node->rhs);
-    // operation has been canonicalized and pointer will always in the lhs
-    // ptr - ptr has been extracted in frontend
-    if (type_base(node->lhs->ty)) {
-      node->rhs = new_cast(node->rhs, type_integer_promotion(node->rhs->ty));
-      node->ty = node->lhs->ty;
-      return;
-    }
-    node->ty = usual_arith_conv(&node->lhs, &node->rhs);
-    return;
-  }
+  case ND_SUB:
   case ND_MUL:
-  case ND_DIV: {
-    node->lhs = sema_value(node->lhs);
-    node->rhs = sema_value(node->rhs);
-    node->ty = usual_arith_conv(&node->lhs, &node->rhs);
-    return;
-  }
-  // integer-only binary operation
+  case ND_DIV:
   case ND_MOD:
   case ND_BITAND:
   case ND_BITOR:
-  case ND_BITXOR: {
-    node->lhs = sema_value(node->lhs);
-    node->rhs = sema_value(node->rhs);
-    integer_binary_operator_type_check(node->lhs, node->rhs);
-    node->ty = usual_arith_conv(&node->lhs, &node->rhs);
-    return;
-  }
-  // integer-only unary operation
-  case ND_BITNOT: {
-    node->lhs = sema_value(node->lhs);
-    if (!is_integer(node->lhs->ty)) {
-      error_tok(node->lhs->tok,
-                "Invalid argument type (non-interger) for ~ operation");
-    }
-    node->lhs = integer_promotion(node->lhs);
-    node->ty = node->lhs->ty;
-    return;
-  }
-  // based on lhs type
+  case ND_BITXOR:
+  case ND_BITNOT:
   case ND_SHL:
-  case ND_SHR: {
-    node->lhs = sema_value(node->lhs);
-    node->rhs = sema_value(node->rhs);
-    integer_binary_operator_type_check(node->lhs, node->rhs);
-    node->lhs = integer_promotion(node->lhs);
-    node->rhs = integer_promotion(node->rhs);
-    node->ty = node->lhs->ty;
+  case ND_SHR:
+  case ND_NEG:
+    sema_arithmetic(node);
     return;
-  }
-  // arithmetic unary operation
-  case ND_NEG: {
-    node->lhs = sema_value(node->lhs);
-    node->lhs = integer_promotion(node->lhs);
-    node->ty = node->lhs->ty;
-    return;
-  }
   case ND_SWITCH:
     // now we just use long
     // because now the case value is stored in long type
@@ -909,7 +836,14 @@ static void add_type2(Node *node) {
   case ND_LE: {
     node->lhs = sema_value(node->lhs);
     node->rhs = sema_value(node->rhs);
-    usual_arith_conv(&node->lhs, &node->rhs);
+    if (is_pointer_type(node->lhs->ty) || is_pointer_type(node->rhs->ty)) {
+      node->lhs = new_cast(node->lhs, ty_ulong);
+      node->rhs = new_cast(node->rhs, ty_ulong);
+    } else {
+      if (!is_numeric(node->lhs->ty) || !is_numeric(node->rhs->ty))
+        error_tok(node->tok, "invalid operands");
+      sema_usual_arith_conv(&node->lhs, &node->rhs);
+    }
     node->ty = ty_int;
     return;
   }
@@ -989,7 +923,7 @@ static void add_type2(Node *node) {
     }
     // C11 6.5.15p5: both have arithmetic type -> usual arithmetic conversions
     else if (is_arithmetic(node->then->ty) && is_arithmetic(node->_else->ty)) {
-      node->ty = usual_arith_conv(&node->then, &node->_else);
+      node->ty = sema_usual_arith_conv(&node->then, &node->_else);
     } else {
       // Constraint violation: incompatible or unsupported type combination.
       error_tok(node->tok, "incompatible types in conditional expression");
