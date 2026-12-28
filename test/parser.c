@@ -26,21 +26,57 @@ static Obj *find_function(Obj *globals, const char *name) {
   return NULL;
 }
 
-static void check_expr(Obj *globals, const char *name, NodeKind kind,
-                       ValueCategory category, CastKind cast_kind) {
+static Node *check_probe(Obj *globals, const char *name) {
   Obj *fn = find_function(globals, name);
   check(fn && fn->fn && fn->fn->body, "missing expression probe");
   Node *block = fn->fn->body;
   check(block->kind == ND_BLOCK && block->category == VC_NONE,
         "block should have no value category");
   Node *stmt = block->body;
+  while (stmt && stmt->next)
+    stmt = stmt->next;
   check(stmt && (stmt->kind == ND_EXPR_STMT || stmt->kind == ND_RETURN) &&
             stmt->category == VC_NONE,
         "statement should have no value category");
-  check(stmt->lhs && stmt->lhs->kind == kind &&
-            stmt->lhs->category == category &&
-            stmt->lhs->cast_kind == cast_kind,
+  check(stmt->lhs, "probe missing expression");
+  return stmt->lhs;
+}
+
+static void check_expr(Obj *globals, const char *name, NodeKind kind,
+                       ValueCategory category, CastKind cast_kind) {
+  Node *expr = check_probe(globals, name);
+  check(expr->kind == kind && expr->category == category &&
+            expr->cast_kind == cast_kind,
         "expression metadata mismatch");
+}
+
+static Node *check_value_probe(Obj *globals, const char *name,
+                               CastKind cast_kind, NodeKind child_kind,
+                               ValueCategory child_category,
+                               TypeKind child_type, TypeKind value_type) {
+  Node *expr = check_probe(globals, name);
+  check(expr->kind == ND_CAST && expr->category == VC_RVALUE &&
+            expr->cast_kind == cast_kind && expr->ty &&
+            expr->ty->kind == value_type,
+        "value conversion wrapper mismatch");
+  Node *child = expr->lhs;
+  check(child && child->kind == child_kind &&
+            child->category == child_category && child->ty &&
+            child->ty->kind == child_type,
+        "value conversion child mismatch");
+  return expr;
+}
+
+static Node *check_int_lvalue_conversion(Node *expr, const char *msg) {
+  check(expr && expr->kind == ND_CAST && expr->category == VC_RVALUE &&
+            expr->cast_kind == CAST_LVALUE_TO_RVALUE && expr->ty &&
+            expr->ty->kind == TY_INT,
+        msg);
+  Node *child = expr->lhs;
+  check(child && child->kind == ND_VAR && child->category == VC_LVALUE &&
+            child->ty && child->ty->kind == TY_INT,
+        msg);
+  return child;
 }
 
 static void check_type_api(void) {
@@ -202,12 +238,27 @@ int main(int argc, char **argv) {
   check(stmt, "comma missing first statement");
   check(stmt->kind == ND_EXPR_STMT, "comma first statement kind mismatch");
   check(stmt->lhs, "comma missing expression");
-  check(stmt->lhs->kind == ND_COMMA, "comma expression kind mismatch");
-  check(stmt->lhs->lhs && stmt->lhs->rhs, "comma expression missing operands");
-  check(stmt->lhs->lhs->kind == ND_COMMA,
+  Node *comma_expr = stmt->lhs;
+  check(comma_expr->kind == ND_COMMA && comma_expr->category == VC_RVALUE &&
+            comma_expr->cast_kind == CAST_NONE && comma_expr->ty &&
+            comma_expr->ty->kind == TY_INT,
+        "comma expression kind mismatch");
+  Node *comma_left = comma_expr->lhs;
+  Node *comma_right = comma_expr->rhs;
+  check(comma_left && comma_right, "comma expression missing operands");
+  check(comma_left->kind == ND_COMMA && comma_left->category == VC_RVALUE &&
+            comma_left->ty && comma_left->ty->kind == TY_INT,
         "comma expression not left associative");
-  check(stmt->lhs->rhs->kind == ND_VAR,
-        "comma expression right operand kind mismatch");
+  Node *a_var = check_int_lvalue_conversion(comma_left->lhs,
+                                            "comma left operand mismatch");
+  Node *b_var = check_int_lvalue_conversion(comma_left->rhs,
+                                            "comma left operand mismatch");
+  Node *c_var =
+      check_int_lvalue_conversion(comma_right, "comma right operand mismatch");
+  check(a_var->var && strcmp(a_var->var->name, "a") == 0 && b_var->var &&
+            strcmp(b_var->var->name, "b") == 0 && c_var->var &&
+            strcmp(c_var->var->name, "c") == 0,
+        "comma operand variable mismatch");
 
   check(no_proto && no_proto->kind == OBJ_FUNCTION, "missing no_proto");
   check(no_proto->ty->kind == TY_FUNC, "no_proto type kind mismatch");
@@ -234,11 +285,28 @@ int main(int argc, char **argv) {
   check(ellipsis_only->ty->func.count == 0,
         "ellipsis_only param count mismatch");
 
-  check_expr(tu1.globals, "sem_var", ND_VAR, VC_LVALUE, CAST_NONE);
-  check_expr(tu1.globals, "sem_deref", ND_DEREF, VC_LVALUE, CAST_NONE);
-  check_expr(tu1.globals, "sem_func_designator", ND_VAR, VC_FUNCTION,
-             CAST_NONE);
-  check_expr(tu1.globals, "sem_func_deref", ND_DEREF, VC_FUNCTION, CAST_NONE);
+  check_value_probe(tu1.globals, "sem_var", CAST_LVALUE_TO_RVALUE, ND_VAR,
+                    VC_LVALUE, TY_INT, TY_INT);
+  check_value_probe(tu1.globals, "sem_deref", CAST_LVALUE_TO_RVALUE, ND_DEREF,
+                    VC_LVALUE, TY_INT, TY_INT);
+  check_value_probe(tu1.globals, "sem_func_designator",
+                    CAST_FUNCTION_TO_POINTER, ND_VAR, VC_FUNCTION, TY_FUNC,
+                    TY_PTR);
+  check_value_probe(tu1.globals, "sem_func_deref", CAST_FUNCTION_TO_POINTER,
+                    ND_DEREF, VC_FUNCTION, TY_FUNC, TY_PTR);
+  check_value_probe(tu1.globals, "sem_array", CAST_ARRAY_TO_POINTER, ND_VAR,
+                    VC_LVALUE, TY_ARRAY, TY_PTR);
+  check_value_probe(tu1.globals, "sem_vla", CAST_ARRAY_TO_POINTER, ND_VAR,
+                    VC_LVALUE, TY_VLA, TY_PTR);
+  Node *vol =
+      check_value_probe(tu1.globals, "sem_volatile", CAST_LVALUE_TO_RVALUE,
+                        ND_VAR, VC_LVALUE, TY_INT, TY_INT);
+  check((vol->lhs->ty->quals & QUAL_VOLATILE) && !vol->ty->quals,
+        "volatile read should strip top-level qualifiers");
+  Node *atom =
+      check_value_probe(tu1.globals, "sem_atomic", CAST_LVALUE_TO_RVALUE,
+                        ND_VAR, VC_LVALUE, TY_ATOMIC, TY_INT);
+  check(!atom->ty->quals, "atomic read should strip atomic");
   check_expr(tu1.globals, "sem_explicit", ND_CAST, VC_RVALUE, CAST_EXPLICIT);
   check_expr(tu1.globals, "sem_implicit_int", ND_CAST, VC_RVALUE,
              CAST_INTEGRAL);

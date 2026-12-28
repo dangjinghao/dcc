@@ -1031,13 +1031,23 @@ static void bf_store(Member *mem, LLVMValueRef ptr, LLVMValueRef val) {
 
 static LLVMValueRef gen_addr(Node *node) {
   switch (node->kind) {
-  case ND_VAR:
+  case ND_VAR: {
     // the variable ptr has been stored in codegen_data
+    Type *ty = unwrap_atomic(node->var->ty);
+    if (ty->kind == TY_VLA)
+      // VLA objects store their actual base address in a pointer slot.
+      return load(pointer_to(ty->vla.elem),
+                  (LLVMValueRef)node->var->codegen_data);
     return (LLVMValueRef)node->var->codegen_data;
+  }
   case ND_DEREF:
     return gen_expr(node->lhs);
   case ND_COMMA:
     gen_expr(node->lhs);
+    // Legacy comma lvalue extension: the result designates the rhs lvalue.
+    if (node->rhs->kind == ND_CAST &&
+        node->rhs->cast_kind == CAST_LVALUE_TO_RVALUE)
+      return gen_addr(node->rhs->lhs);
     return gen_addr(node->rhs);
   case ND_MEMBER: {
     LLVMValueRef ptr = gen_addr(node->lhs);
@@ -1967,9 +1977,8 @@ static LLVMValueRef gen_expr_neg(Node *node) {
 
 static LLVMValueRef gen_expr_var(Node *node) {
   Type *var_ty = unwrap_atomic(node->var->ty);
-  if (var_ty->kind == TY_VLA)
-    return load(pointer_to(var_ty->vla.elem), gen_addr(node));
-  if (node->var->ty->kind == TY_FUNC || node->var->ty->kind == TY_ARRAY)
+  if (var_ty->kind == TY_FUNC || var_ty->kind == TY_ARRAY ||
+      var_ty->kind == TY_VLA)
     return gen_addr(node);
   return load(node->ty, gen_addr(node));
 }
@@ -1977,13 +1986,16 @@ static LLVMValueRef gen_expr_var(Node *node) {
 static LLVMValueRef gen_expr_deref(Node *node) {
   Type *base = type_base(node->lhs->ty);
   if (base && (unwrap_atomic(base)->kind == TY_FUNC ||
-               unwrap_atomic(base)->kind == TY_ARRAY))
+               unwrap_atomic(base)->kind == TY_ARRAY ||
+               unwrap_atomic(base)->kind == TY_VLA))
     return gen_expr(node->lhs);
   return load(node->ty, gen_expr(node->lhs));
 }
 
 static LLVMValueRef gen_expr_member(Node *node) {
-  if (node->member->ty->kind == TY_FUNC || node->member->ty->kind == TY_ARRAY)
+  Type *mem_ty = unwrap_atomic(node->member->ty);
+  if (mem_ty->kind == TY_FUNC || mem_ty->kind == TY_ARRAY ||
+      mem_ty->kind == TY_VLA)
     return gen_addr(node);
   if (node->member->is_bitfield) {
     LLVMValueRef ptr = gen_addr(node);
@@ -2114,7 +2126,15 @@ static LLVMValueRef gen_expr(Node *node) {
     return gen_expr_neg(node);
   }
   case ND_CAST: {
-    return cast(gen_expr(node->lhs), node->lhs->ty, node->ty, node->tok);
+    // Lvalue reads and array/function decays reuse the operand's own path.
+    switch (node->cast_kind) {
+    case CAST_ARRAY_TO_POINTER:
+    case CAST_FUNCTION_TO_POINTER:
+    case CAST_LVALUE_TO_RVALUE:
+      return gen_expr(node->lhs);
+    default:
+      return cast(gen_expr(node->lhs), node->lhs->ty, node->ty, node->tok);
+    }
   }
   case ND_VAR: {
     return gen_expr_var(node);

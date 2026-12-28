@@ -1074,7 +1074,7 @@ static Type *typeof_specifier(Parser *p) {
     ty = typename(p);
   } else {
     Node *node = expr(p);
-    add_type(node, true);
+    add_type(node);
     ty = node->ty;
   }
   expect(p, TK_RPAREN);
@@ -1129,9 +1129,8 @@ static Node *sizeof_type(Parser *p, Type *ty, Token *tok) {
 }
 
 static Node *new_alloca(Node *sz) {
-  add_type(sz, false);
-  Node *node = new_unary(ND_ALLOCA, sz, sz->tok);
-  return node;
+  add_type(sz);
+  return new_unary(ND_ALLOCA, sz, sz->tok);
 }
 
 // (asm-labels | attribute)*
@@ -1619,7 +1618,7 @@ static void initializer2(Parser *p, Initializer *init) {
     // Handle that case first.
     Token *start = peek(p);
     Node *expr = assign(p);
-    add_type(expr, false);
+    expr = sema_value(expr);
     if (expr->ty->kind == TY_STRUCT) {
       init->expr = expr;
       return;
@@ -1644,7 +1643,7 @@ static void initializer2(Parser *p, Initializer *init) {
     return;
   }
 
-  init->expr = assign(p);
+  init->expr = sema_value(assign(p));
 }
 
 static bool is_char_type(Type *ty) {
@@ -1904,7 +1903,7 @@ static Node *stmt(Parser *p) {
     Node *exp = expr(p);
     expect(p, TK_SEMICOLON);
 
-    add_type(exp, false);
+    exp = sema_value(exp);
     Type *ty = p->fn->obj->ty->func.ret;
     if (ty->kind != TY_STRUCT && ty->kind != TY_UNION)
       exp = new_cast(exp, ty);
@@ -2144,7 +2143,7 @@ static Node *compound_stmt(Parser *p) {
     } else {
       cur = cur->next = stmt(p);
     }
-    add_type(cur, false);
+    add_type(cur);
   }
 
   leave_scope(p);
@@ -2180,7 +2179,7 @@ int64_t eval(Node *node) { return eval2(node, NULL); }
 // number. The latter form is accepted only as an initialization
 // expression for a global variable.
 int64_t eval2(Node *node, Node **label_node) {
-  add_type(node, true);
+  add_type(node);
 
   if (is_flonum(node->ty))
     return eval_double(node);
@@ -2251,6 +2250,11 @@ int64_t eval2(Node *node, Node **label_node) {
   case ND_LOGOR:
     return eval(node->lhs) || eval(node->rhs);
   case ND_CAST: {
+    if (node->cast_kind == CAST_ARRAY_TO_POINTER ||
+        node->cast_kind == CAST_FUNCTION_TO_POINTER)
+      return eval_lval_addr_offset(node->lhs, label_node);
+    if (node->cast_kind == CAST_LVALUE_TO_RVALUE)
+      error_tok(node->tok, "not a compile-time constant");
     int64_t val = eval2(node->lhs, label_node);
     if (is_integer(node->ty)) {
       switch (type_size(node->ty)) {
@@ -2301,6 +2305,8 @@ static int64_t eval_lval_addr_offset(Node *node, Node **label_node) {
   case ND_VAR:
     if (node->var->kind == OBJ_LOCAL)
       error_tok(node->tok, "not a compile-time constant");
+    if (!label_node)
+      error_tok(node->tok, "not a compile-time constant");
     node->var->is_live = true;
     *label_node = node;
     return 0;
@@ -2334,7 +2340,7 @@ static int64_t eval_lval_addr_offset(Node *node, Node **label_node) {
 }
 
 static bool is_const_expr(Node *node) {
-  add_type(node, false);
+  add_type(node);
 
   switch (node->kind) {
   case ND_ADD:
@@ -2379,7 +2385,7 @@ static int64_t const_expr(Parser *p) {
 }
 
 double eval_double(Node *node) {
-  add_type(node, false);
+  add_type(node);
 
   if (is_integer(node->ty)) {
     if (is_unsigned(node->ty))
@@ -2427,14 +2433,13 @@ static Node *parse_conditional_rhs(Parser *p, Node *cond, Token *tok,
                                    int min_bp) {
   if (consume(p, TK_COLON)) {
     // [GNU] Compile `a ?: b` as `tmp = a, (tmp ? tmp : b)`.
-    add_type(cond, false);
+    cond = sema_value(cond);
     Obj *var = new_lvar(p, "", cond->ty);
     Node *lhs = new_binary(ND_ASSIGN, new_var_node(var, tok), cond, tok);
     Node *rhs = new_node(ND_COND, tok);
     rhs->cond = new_var_node(var, tok);
     rhs->then = new_var_node(var, tok);
     rhs->_else = parse_expr(p, min_bp);
-    add_type(rhs->_else, false);
     // Use ND_COMMA to preserve constant evaluation support.
     return new_binary(ND_COMMA, lhs, rhs, tok);
   }
@@ -2453,8 +2458,11 @@ static Node *parse_conditional_rhs(Parser *p, Node *cond, Token *tok,
 // In other words, we need to scale an integer value before adding to a
 // pointer value. This function takes care of the scaling.
 static Node *new_add(Node *lhs, Node *rhs, Token *tok, bool self_assign) {
-  add_type(lhs, false);
-  add_type(rhs, false);
+  if (self_assign)
+    add_type(lhs);
+  else
+    lhs = sema_value(lhs);
+  rhs = sema_value(rhs);
 
   // num + num
   if (is_numeric(lhs->ty) && is_numeric(rhs->ty)) {
@@ -2492,8 +2500,11 @@ static Node *new_add(Node *lhs, Node *rhs, Token *tok, bool self_assign) {
 // Like `+`, `-` is overloaded for the pointer type.
 static Node *new_sub(Parser *p, Node *lhs, Node *rhs, Token *tok,
                      bool self_assign) {
-  add_type(lhs, false);
-  add_type(rhs, false);
+  if (self_assign)
+    add_type(lhs);
+  else
+    lhs = sema_value(lhs);
+  rhs = sema_value(rhs);
 
   // num - num
   if (is_numeric(lhs->ty) && is_numeric(rhs->ty)) {
@@ -2692,11 +2703,11 @@ static Node *parse_compound_literal(Parser *p, Type *ty, Token *start) {
 
   Obj *var = new_lvar(p, "", ty);
   Node *lhs = lvar_initializer(p, var);
-  add_type(lhs, false);
+  add_type(lhs);
   Node *rhs = new_var_node(var, init_tok);
   // Keep the original type so outer contexts such as sizeof/_Alignof
   // can decide whether to decay it.
-  add_type(rhs, true);
+  add_type(rhs);
   // Keep using comma, it's not seq format
   Node *node = new_binary(ND_COMMA, lhs, rhs, start);
   node->ty = rhs->ty;
@@ -2704,7 +2715,7 @@ static Node *parse_compound_literal(Parser *p, Type *ty, Token *start) {
 }
 
 static Node *size_or_align_of_node(Node *node, bool is_sizeof, Token *tok) {
-  add_type(node, true);
+  add_type(node);
   if (is_sizeof) {
     if (node->ty->kind == TY_VLA)
       return new_var_node(node->ty->vla.size, tok);
@@ -2743,7 +2754,7 @@ static Node *parse_prefix(Parser *p, bool allow_cast) {
 
   if (tok->kind == TK_PLUS) {
     advance(p);
-    return parse_expr(p, BP_PREFIX);
+    return integer_promotion(sema_value(parse_expr(p, BP_PREFIX)));
   }
 
   if (tok->kind == TK_MINUS) {
@@ -2755,7 +2766,7 @@ static Node *parse_prefix(Parser *p, bool allow_cast) {
     advance(p);
     Node *lhs = parse_expr(p, BP_PREFIX);
     // NO TYPE DECAY
-    add_type(lhs, true);
+    add_type(lhs);
     if (lhs->kind == ND_MEMBER && lhs->member->is_bitfield)
       error_tok(tok, "cannot take address of bitfield");
     return new_unary(ND_ADDR, lhs, tok);
@@ -2765,7 +2776,7 @@ static Node *parse_prefix(Parser *p, bool allow_cast) {
     advance(p);
     Node *node = parse_expr(p, BP_PREFIX);
 
-    add_type(node, false);
+    add_type(node);
 
     return new_unary(ND_DEREF, node, tok);
   }
@@ -3200,7 +3211,7 @@ static Member *get_struct_member(Type *ty, Token *tok) {
 //
 // This function takes care of anonymous structs.
 static Node *struct_ref(Node *node, Token *tok) {
-  add_type(node, true); // unused supress_decay
+  add_type(node);
   if (node->ty->kind != TY_STRUCT && node->ty->kind != TY_UNION)
     error_tok(node->tok, "not a struct nor a union");
 
@@ -3220,7 +3231,7 @@ static Node *struct_ref(Node *node, Token *tok) {
 }
 
 static Node *new_post_inc_dec(Node *node, Token *tok, bool is_inc) {
-  add_type(node, false);
+  add_type(node);
   Node *r = new_node(is_inc ? ND_POST_INC : ND_POST_DEC, tok);
   r->lhs = node;
   return r;
@@ -3265,7 +3276,7 @@ static Node *parse_postfix(Parser *p, Node *node, Token *tok) {
 
 // funcall = (assign ("," assign)*)? ")"
 static Node *funcall(Parser *p, Node *fn) {
-  add_type(fn, false);
+  fn = sema_value(fn);
 
   Type *fn_ty = unwrap_atomic(fn->ty);
   assert(fn_ty->kind != TY_FUNC);
@@ -3283,7 +3294,7 @@ static Node *funcall(Parser *p, Node *fn) {
       expect(p, TK_COMMA);
 
     Node *arg = assign(p);
-    add_type(arg, false);
+    arg = sema_value(arg);
 
     if (arg_idx >= ty->func.count && ty->func.kind == FUNC_FIXED)
       error_tok(peek(p), "too many arguments");
@@ -3328,7 +3339,7 @@ static Node *generic_selection(Parser *p) {
   Token *start = expect(p, TK_LPAREN);
 
   Node *ctrl = assign(p);
-  add_type(ctrl, false);
+  ctrl = sema_value(ctrl);
 
   Type *t1 = unqualified_type(ctrl->ty);
   Node *ret = NULL;
@@ -3462,9 +3473,9 @@ static Node *primary(Parser *p) {
     Node *node = new_node(ND_VA_START, tok);
     advance(p);
     expect(p, TK_LPAREN);
-    node->lhs = assign(p);
+    node->lhs = sema_value(assign(p));
     expect(p, TK_COMMA);
-    node->rhs = assign(p); // unused in LLVM backend
+    node->rhs = sema_value(assign(p)); // unused in LLVM backend
     expect(p, TK_RPAREN);
     return node;
   }
@@ -3473,7 +3484,7 @@ static Node *primary(Parser *p) {
     Node *node = new_node(ND_VA_END, tok);
     advance(p);
     expect(p, TK_LPAREN);
-    node->lhs = assign(p);
+    node->lhs = sema_value(assign(p));
     expect(p, TK_RPAREN);
     return node;
   }
@@ -3482,9 +3493,9 @@ static Node *primary(Parser *p) {
     Node *node = new_node(ND_VA_COPY, tok);
     advance(p);
     expect(p, TK_LPAREN);
-    node->lhs = assign(p);
+    node->lhs = sema_value(assign(p));
     expect(p, TK_COMMA);
-    node->rhs = assign(p);
+    node->rhs = sema_value(assign(p));
     expect(p, TK_RPAREN);
     return node;
   }

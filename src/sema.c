@@ -20,18 +20,44 @@ static CastKind classify_implicit_cast(Type *src, Type *dst) {
   return CAST_NOOP;
 }
 
-static Node *new_cast_impl(Node *expr, Type *ty, bool explicit) {
-  add_type(expr, false);
-
+static Node *new_cast_node(Node *expr, Type *ty, CastKind kind) {
   Node *node = calloc(1, sizeof(Node));
   node->kind = ND_CAST;
   node->tok = expr->tok;
   node->lhs = expr;
   node->ty = copy_type(ty);
   node->category = VC_RVALUE;
-  node->cast_kind =
-      explicit ? CAST_EXPLICIT : classify_implicit_cast(expr->ty, ty);
+  node->cast_kind = kind;
+  node->next = expr->next;
   return node;
+}
+
+// Apply array/function decay and lvalue conversion as value casts.
+Node *sema_value(Node *node) {
+  if (!node)
+    return NULL;
+  add_type(node);
+  if (!node->ty)
+    return node;
+
+  Type *ty = node->ty;
+  if (ty->kind == TY_ARRAY || ty->kind == TY_VLA)
+    return new_cast_node(node, type_decay(ty), CAST_ARRAY_TO_POINTER);
+  if (ty->kind == TY_FUNC)
+    return new_cast_node(node, type_decay(ty), CAST_FUNCTION_TO_POINTER);
+  if (node->category == VC_LVALUE)
+    return new_cast_node(node, unqualified_type(ty), CAST_LVALUE_TO_RVALUE);
+  return node;
+}
+
+static Node *new_cast_impl(Node *expr, Type *ty, bool explicit) {
+  expr = sema_value(expr);
+  if (!expr)
+    return NULL;
+
+  CastKind kind =
+      explicit ? CAST_EXPLICIT : classify_implicit_cast(expr->ty, ty);
+  return new_cast_node(expr, ty, kind);
 }
 
 // Implicit conversion inserted by semantic analysis.
@@ -51,12 +77,10 @@ ValueCategory sema_value_category(Node *node) {
     return VC_LVALUE;
   case ND_VLA_PTR:
     return VC_LVALUE;
-  case ND_DEREF: {
-    Type *base = node->lhs ? type_base(node->lhs->ty) : NULL;
-    if (base && unwrap_atomic(base)->kind == TY_FUNC)
+  case ND_DEREF:
+    if (node->ty && unwrap_atomic(node->ty)->kind == TY_FUNC)
       return VC_FUNCTION;
     return VC_LVALUE;
-  }
   case ND_MEMBER:
     if (node->lhs && node->lhs->category == VC_LVALUE)
       return VC_LVALUE;

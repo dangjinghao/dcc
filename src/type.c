@@ -706,18 +706,15 @@ static void integer_binary_operator_type_check(Node *lhs, Node *rhs) {
 Type *type_decay(Type *ty) {
   if (!ty)
     return NULL;
-  // it's not good to decay VLA because there are some code
-  // need VLA node data, e.g. sizeof(<VLA>)
-  if (ty->kind == TY_ARRAY) {
-    Type *nt = pointer_to(ty->array.elem);
+  if (ty->kind == TY_ARRAY || ty->kind == TY_VLA) {
+    Type *elem = ty->kind == TY_ARRAY ? ty->array.elem : ty->vla.elem;
+    Type *nt = pointer_to(elem);
     if (ty->quals)
       nt = qualify_type(nt, ty->quals);
     return nt;
   }
-  if (ty->kind == TY_FUNC) {
-    Type *nt = pointer_to(ty);
-    return nt;
-  }
+  if (ty->kind == TY_FUNC)
+    return pointer_to(ty);
   return ty;
 }
 
@@ -783,32 +780,30 @@ static Type *strip_top_cvr(Type *ty) {
 }
 
 static void add_type2(Node *node) {
-  if (!node || node->ty) {
+  if (!node || node->ty)
     return;
-  }
-  add_type(node->lhs, false);
-  add_type(node->rhs, false);
-  add_type(node->cond, false);
-  add_type(node->then, false);
-  add_type(node->_else, false);
-  add_type(node->init, false);
-  add_type(node->inc, false);
 
-  for (Node *n = node->body; n; n = n->next) {
-    add_type(n, false);
-  }
-  for (Node *n = node->args; n; n = n->next) {
-    add_type(n, false);
-  }
+  add_type(node->lhs);
+  add_type(node->rhs);
+  add_type(node->cond);
+  add_type(node->then);
+  add_type(node->_else);
+  add_type(node->init);
+  add_type(node->inc);
+
+  for (Node *n = node->body; n; n = n->next)
+    add_type(n);
+  for (Node *n = node->args; n; n = n->next)
+    add_type(n);
 
   switch (node->kind) {
   case ND_NUM:
-    // I think num node should has the int type when created.
-    // node->ty = ty_int;
     unreachable();
     return;
   case ND_ADD:
   case ND_SUB: {
+    node->lhs = sema_value(node->lhs);
+    node->rhs = sema_value(node->rhs);
     // operation has been canonicalized and pointer will always in the lhs
     // ptr - ptr has been extracted in frontend
     if (type_base(node->lhs->ty)) {
@@ -816,10 +811,13 @@ static void add_type2(Node *node) {
       node->ty = node->lhs->ty;
       return;
     }
-    // fallthrough for normal type
+    node->ty = usual_arith_conv(&node->lhs, &node->rhs);
+    return;
   }
   case ND_MUL:
   case ND_DIV: {
+    node->lhs = sema_value(node->lhs);
+    node->rhs = sema_value(node->rhs);
     node->ty = usual_arith_conv(&node->lhs, &node->rhs);
     return;
   }
@@ -828,12 +826,15 @@ static void add_type2(Node *node) {
   case ND_BITAND:
   case ND_BITOR:
   case ND_BITXOR: {
+    node->lhs = sema_value(node->lhs);
+    node->rhs = sema_value(node->rhs);
     integer_binary_operator_type_check(node->lhs, node->rhs);
     node->ty = usual_arith_conv(&node->lhs, &node->rhs);
     return;
   }
   // integer-only unary operation
   case ND_BITNOT: {
+    node->lhs = sema_value(node->lhs);
     if (!is_integer(node->lhs->ty)) {
       error_tok(node->lhs->tok,
                 "Invalid argument type (non-interger) for ~ operation");
@@ -845,6 +846,8 @@ static void add_type2(Node *node) {
   // based on lhs type
   case ND_SHL:
   case ND_SHR: {
+    node->lhs = sema_value(node->lhs);
+    node->rhs = sema_value(node->rhs);
     integer_binary_operator_type_check(node->lhs, node->rhs);
     node->lhs = integer_promotion(node->lhs);
     node->rhs = integer_promotion(node->rhs);
@@ -853,21 +856,22 @@ static void add_type2(Node *node) {
   }
   // arithmetic unary operation
   case ND_NEG: {
+    node->lhs = sema_value(node->lhs);
     node->lhs = integer_promotion(node->lhs);
     node->ty = node->lhs->ty;
     return;
   }
-  case ND_SWITCH: {
+  case ND_SWITCH:
     // now we just use long
     // because now the case value is stored in long type
     node->cond = new_cast(node->cond, ty_long);
     return;
-  }
   case ND_SA_ADD:
   case ND_SA_SUB: {
     if (type_base(node->lhs->ty)) {
       if (unwrap_atomic(node->lhs->ty)->kind == TY_ARRAY)
         error_tok(node->lhs->tok, "not an lvalue");
+      node->rhs = sema_value(node->rhs);
       node->ty = node->lhs->ty;
       return;
     }
@@ -894,6 +898,8 @@ static void add_type2(Node *node) {
     // for non-struct types.
     if (unwrap_atomic(node->lhs->ty)->kind != TY_STRUCT)
       node->rhs = new_cast(node->rhs, node->lhs->ty);
+    else
+      node->rhs = sema_value(node->rhs);
     node->ty = node->lhs->ty;
     return;
   // compare binary operation (always return int)
@@ -901,17 +907,18 @@ static void add_type2(Node *node) {
   case ND_NE:
   case ND_LT:
   case ND_LE: {
+    node->lhs = sema_value(node->lhs);
+    node->rhs = sema_value(node->rhs);
     usual_arith_conv(&node->lhs, &node->rhs);
     node->ty = ty_int;
     return;
   }
-  case ND_FUNCALL:
-    node->ty = node->func_ty->func.ret;
-    return;
   // logic operation (always return int)
   case ND_NOT:
   case ND_LOGOR:
   case ND_LOGAND:
+    node->lhs = sema_value(node->lhs);
+    node->rhs = sema_value(node->rhs);
     node->ty = ty_int;
     return;
   case ND_VAR:
@@ -919,6 +926,9 @@ static void add_type2(Node *node) {
     node->ty = node->var->ty;
     return;
   case ND_COND: {
+    node->cond = sema_value(node->cond);
+    node->then = sema_value(node->then);
+    node->_else = sema_value(node->_else);
     // C11 6.5.15p2: the first operand shall have scalar type
     if (!is_scalar(node->cond->ty))
       error_tok(node->cond->tok, "used %s type where scalar is required",
@@ -935,7 +945,8 @@ static void add_type2(Node *node) {
       node->ty = ty_void;
     }
     // C11 6.5.15p5: both struct or union of the same type
-    else if (is_agg_type(node->then->ty) && node->then->ty == node->_else->ty) {
+    else if (is_agg_type(node->then->ty) &&
+             is_same_type(node->then->ty, node->_else->ty)) {
       node->ty = node->then->ty;
     }
     // C11 6.5.15p6: one operand is a pointer, the other is a null pointer
@@ -986,23 +997,18 @@ static void add_type2(Node *node) {
     return;
   }
   case ND_COMMA:
+    node->lhs = sema_value(node->lhs);
+    node->rhs = sema_value(node->rhs);
     node->ty = node->rhs->ty;
     return;
   case ND_MEMBER:
     node->ty = node->member->ty;
     return;
-  case ND_ADDR: {
-    Type *lhs_ty = unwrap_atomic(node->lhs->ty);
-    if (lhs_ty->kind == TY_PTR && lhs_ty->ptr.base->kind == TY_FUNC) {
-      // in previous, we decay the lhs,if there is a function , it will become a
-      // function pointer, we just need to return this
-      node->ty = node->lhs->ty;
-      return;
-    }
+  case ND_ADDR:
     node->ty = pointer_to(node->lhs->ty);
     return;
-  }
   case ND_DEREF: {
+    node->lhs = sema_value(node->lhs);
     Type *base = type_base(node->lhs->ty);
     if (!base)
       error_tok(node->tok, "invalid pointer dereference");
@@ -1028,9 +1034,9 @@ static void add_type2(Node *node) {
     node->ty = pointer_to(ty_void);
     return;
   case ND_CAS:
-    add_type(node->cas_addr, false);
-    add_type(node->cas_old, false);
-    add_type(node->cas_new, false);
+    node->cas_addr = sema_value(node->cas_addr);
+    node->cas_old = sema_value(node->cas_old);
+    node->cas_new = sema_value(node->cas_new);
     node->ty = ty_bool;
 
     if (!is_pointer_type(node->cas_addr->ty))
@@ -1039,11 +1045,14 @@ static void add_type2(Node *node) {
       error_tok(node->cas_old->tok, "pointer expected");
     return;
   case ND_EXCH:
+    node->lhs = sema_value(node->lhs);
+    node->rhs = sema_value(node->rhs);
     if (!is_pointer_type(node->lhs->ty))
       error_tok(node->lhs->tok, "pointer expected");
     node->ty = unwrap_atomic(node->lhs->ty)->ptr.base;
     return;
   case ND_ALLOCA:
+    node->lhs = sema_value(node->lhs);
     node->ty = pointer_to(ty_void);
     return;
   case ND_VA_START:
@@ -1055,11 +1064,28 @@ static void add_type2(Node *node) {
   case ND_POST_DEC:
     node->ty = node->lhs->ty;
     return;
+  case ND_EXPR_STMT:
+  case ND_RETURN:
+  case ND_GOTO_EXPR:
+    node->lhs = sema_value(node->lhs);
+    return;
+  case ND_IF:
+  case ND_DO:
+    node->cond = sema_value(node->cond);
+    return;
+  case ND_FOR:
+    node->cond = sema_value(node->cond);
+    node->inc = sema_value(node->inc);
+    return;
   case ND__SEQ: {
     node->ty = ty_void;
     for (size_t idx = 0; idx < node->_seq->len; idx++) {
       Node *n = node->_seq->data[idx];
-      add_type(n, false);
+      if (idx + 1 < node->_seq->len)
+        n = sema_value(n);
+      else
+        add_type(n);
+      node->_seq->data[idx] = n;
       node->ty = n->ty;
     }
     return;
@@ -1069,11 +1095,9 @@ static void add_type2(Node *node) {
   }
 }
 
-void add_type(Node *node, bool supress_decay) {
+void add_type(Node *node) {
   if (!node)
     return;
   add_type2(node);
   node->category = sema_value_category(node);
-  if (!supress_decay)
-    node->ty = type_decay(node->ty);
 }

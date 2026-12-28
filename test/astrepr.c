@@ -21,10 +21,21 @@ int variadic(int, ...);
 int ellipsis_only(...);
 
 /* Expression metadata probes. */
+int sem_array_data[3];
+volatile int sem_volatile_data;
+_Atomic int sem_atomic_data;
+
 void sem_var(int x) { x; }
 void sem_deref(int *p) { *p; }
 void sem_func_designator(void) { f; }
 void sem_func_deref(int (*fp)(int)) { *fp; }
+void sem_array(void) { sem_array_data; }
+void sem_vla(int n) {
+  int data[n];
+  data;
+}
+void sem_volatile(void) { sem_volatile_data; }
+void sem_atomic(void) { sem_atomic_data; }
 void sem_explicit(int x) { (long)x; }
 long sem_implicit_int(int x) { return x; }
 double sem_implicit_float(float x) { return x; }
