@@ -200,6 +200,8 @@ static Node *stmt(Parser *p);
 static Node *expr_stmt(Parser *p);
 static Node *expr(Parser *p);
 static int64_t eval_lval_addr_offset(Node *node, Node **label_node);
+static uint64_t convert_int_constant(Type *ty, uint64_t val);
+static bool convert_float_constant(long double val, Type *ty, uint64_t *out);
 static bool is_const_expr(Node *node);
 static int64_t const_expr(Parser *p);
 static Node *assign(Parser *p);
@@ -1271,19 +1273,22 @@ static void string_initializer(Parser *p, Initializer *init) {
   case 1: {
     char *str = tok->literal->str;
     for (int i = 0; i < len; i++)
-      init->children[i]->expr = new_num(str[i], tok);
+      init->children[i]->expr =
+          sema_assign_convert(init->ty->array.elem, new_num(str[i], tok));
     break;
   }
   case 2: {
     uint16_t *str = (uint16_t *)tok->literal->str;
     for (int i = 0; i < len; i++)
-      init->children[i]->expr = new_num(str[i], tok);
+      init->children[i]->expr =
+          sema_assign_convert(init->ty->array.elem, new_num(str[i], tok));
     break;
   }
   case 4: {
     uint32_t *str = (uint32_t *)tok->literal->str;
     for (int i = 0; i < len; i++)
-      init->children[i]->expr = new_num(str[i], tok);
+      init->children[i]->expr =
+          sema_assign_convert(init->ty->array.elem, new_num(str[i], tok));
     break;
   }
   default:
@@ -1604,26 +1609,26 @@ static void initializer2(Parser *p, Initializer *init) {
     return;
   }
 
-  if (init->ty->kind == TY_STRUCT) {
-    if (check(p, TK_LBRACE)) {
-      struct_initializer1(p, init);
-      return;
-    }
-
-    // A struct can be initialized with another struct. E.g.
-    // `struct T x = y;` where y is a variable of type `struct T`.
-    // Handle that case first.
+  if (is_agg_type(init->ty) && !check(p, TK_LBRACE)) {
+    // A struct or union can be initialized with an expression of a compatible
+    // type. E.g. `struct T x = y;` where y has type `struct T`.
     Token *start = peek(p);
-    Node *expr = assign(p);
-    expr = sema_value(expr);
-    if (expr->ty->kind == TY_STRUCT) {
-      init->expr = expr;
+    Node *expr = sema_value(assign(p));
+    if (is_compatible_unqualified(init->ty, expr->ty)) {
+      init->expr = sema_assign_convert(init->ty, expr);
       return;
     }
 
-    // Fall back to member-wise initialization; only position is rewound.
+    // Fall back to brace-elided member-wise initialization; only position is
+    // rewound.
     p->tok = start;
-    struct_initializer2(p, init, init->ty->record->members);
+  }
+
+  if (init->ty->kind == TY_STRUCT) {
+    if (check(p, TK_LBRACE))
+      struct_initializer1(p, init);
+    else
+      struct_initializer2(p, init, init->ty->record->members);
     return;
   }
 
@@ -1640,7 +1645,7 @@ static void initializer2(Parser *p, Initializer *init) {
     return;
   }
 
-  init->expr = sema_value(assign(p));
+  init->expr = sema_assign_convert(init->ty, assign(p));
 }
 
 static bool is_char_type(Type *ty) {
@@ -1680,7 +1685,10 @@ static Initializer *initializer(Parser *p, Type *ty, Type **new_ty) {
     return init;
   }
 
-  initializer2(p, init);
+  if (is_agg_type(ty) && !check(p, TK_LBRACE))
+    init->expr = sema_assign_convert(ty, assign(p));
+  else
+    initializer2(p, init);
 
   if (is_agg_type(ty) && ty->record->is_flexible) {
     ty = copy_struct_type(ty);
@@ -1732,7 +1740,7 @@ static void create_lvar_init(Node *seq, Initializer *init, Type *ty,
     return;
   }
 
-  if (ty->kind == TY_UNION) {
+  if (ty->kind == TY_UNION && !init->expr) {
     Member *mem = init->mem ? init->mem : ty->record->members;
     InitDesg desg2 = {desg, 0, mem};
     create_lvar_init(seq, init->children[mem->idx], mem->ty, &desg2, tok);
@@ -1744,7 +1752,10 @@ static void create_lvar_init(Node *seq, Initializer *init, Type *ty,
   }
 
   Node *lhs = init_desg_expr(desg, tok);
+  add_type(lhs);
   Node *assign_expr = new_binary(ND_ASSIGN, lhs, init->expr, tok);
+  // Initialization is already converted; mark it so sema skips conversion.
+  assign_expr->ty = unqualified_type(lhs->ty);
   seq_add_node(seq, assign_expr);
   return;
 }
@@ -1894,17 +1905,22 @@ static Node *stmt(Parser *p) {
   if (tok->kind == TK_RETURN) {
     Node *node = new_node(ND_RETURN, tok);
     advance(p);
-    if (consume(p, TK_SEMICOLON))
+    Type *ty = p->fn->obj->ty->func.ret;
+    if (consume(p, TK_SEMICOLON)) {
+      if (unwrap_atomic(ty)->kind != TY_VOID)
+        error_tok(tok, "return with no value in non-void function");
       return node;
+    }
 
     Node *exp = expr(p);
     expect(p, TK_SEMICOLON);
-
     exp = sema_value(exp);
-    Type *ty = p->fn->obj->ty->func.ret;
-    if (ty->kind != TY_STRUCT && ty->kind != TY_UNION)
-      exp = new_cast(exp, ty);
-
+    if (unwrap_atomic(ty)->kind == TY_VOID) {
+      if (unwrap_atomic(exp->ty)->kind != TY_VOID)
+        error_tok(tok, "return with a value in void function");
+    } else {
+      exp = sema_assign_convert(ty, exp);
+    }
     node->lhs = exp;
     return node;
   }
@@ -2271,17 +2287,25 @@ int64_t eval2(Node *node, Node **label_node) {
       return eval_lval_addr_offset(node->lhs, label_node);
     if (node->cast_kind == CAST_LVALUE_TO_RVALUE)
       error_tok(node->tok, "not a compile-time constant");
-    int64_t val = eval2(node->lhs, label_node);
-    if (is_integer(node->ty)) {
-      switch (type_size(node->ty)) {
-      case 1:
-        return is_unsigned(node->ty) ? (uint8_t)val : (int8_t)val;
-      case 2:
-        return is_unsigned(node->ty) ? (uint16_t)val : (int16_t)val;
-      case 4:
-        return is_unsigned(node->ty) ? (uint32_t)val : (int32_t)val;
-      }
+    if (is_flonum(node->lhs->ty) && is_integer(node->ty)) {
+      uint64_t out;
+      if (!convert_float_constant(eval_double(node->lhs), node->ty, &out))
+        error_tok(node->tok, "not a compile-time constant");
+      return out;
     }
+    // Converting a pointer constant to _Bool tests non-nullness instead of
+    // keeping a relocation that may have a zero byte offset.
+    if (unwrap_atomic(node->ty)->kind == TY_BOOL &&
+        is_pointer_type(node->lhs->ty)) {
+      Node *label = NULL;
+      int64_t val = eval2(node->lhs, &label);
+      if (label_node)
+        *label_node = NULL;
+      return label || val != 0;
+    }
+    int64_t val = eval2(node->lhs, label_node);
+    if (is_integer(node->ty))
+      return convert_int_constant(node->ty, (uint64_t)val);
     return val;
   }
   case ND_ADDR:
@@ -3459,9 +3483,7 @@ static Node *funcall(Parser *p, Node *fn) {
       error_tok(peek(p), "too many arguments");
 
     if (arg_idx < ty->func.count) {
-      Type *param_ty = ty->func.params[arg_idx];
-      if (param_ty->kind != TY_STRUCT && param_ty->kind != TY_UNION)
-        arg = new_cast(arg, param_ty);
+      arg = sema_assign_convert(ty->func.params[arg_idx], arg);
     } else if (arg->ty->kind == TY_FLOAT) {
       // If parameter type is omitted (e.g. in "...", it's va function), float
       // arguments are promoted to double.

@@ -525,6 +525,8 @@ Type *sema_usual_arith_conv(Node **lhs, Node **rhs);
 void sema_arithmetic(Node *node);
 bool sema_pointer_assign(Node *node);
 void sema_comparison(Node *node);
+Node *sema_assign_convert(Type *dst, Node *expr);
+void sema_modifiable_lvalue(Node *node);
 
 //
 /// parser.c

@@ -129,6 +129,30 @@ static bool is_object_type(Type *ty) {
   return ty && ty->kind != TY_FUNC && ty->kind != TY_VOID;
 }
 
+static bool type_has_const(Type *ty) {
+  ty = unwrap_atomic(ty);
+  if (!ty)
+    return false;
+  if (ty->quals & QUAL_CONST)
+    return true;
+  switch (ty->kind) {
+  case TY_ARRAY:
+    return type_has_const(ty->array.elem);
+  case TY_VLA:
+    return type_has_const(ty->vla.elem);
+  case TY_STRUCT:
+  case TY_UNION:
+    if (!ty->record || ty->record->state != RECORD_COMPLETE)
+      return false;
+    for (Member *m = ty->record->members; m; m = m->next)
+      if (type_has_const(m->ty))
+        return true;
+    return false;
+  default:
+    return false;
+  }
+}
+
 static bool is_complete_object_type(Type *ty) {
   ty = unwrap_atomic(ty);
   if (!ty)
@@ -147,6 +171,137 @@ static bool is_complete_object_type(Type *ty) {
   default:
     return true;
   }
+}
+
+static bool is_modifiable_lvalue_type(Type *ty) {
+  ty = unwrap_atomic(ty);
+  if (!ty || ty->kind == TY_ARRAY || ty->kind == TY_VLA)
+    return false;
+  return is_complete_object_type(ty) && !type_has_const(ty);
+}
+
+void sema_modifiable_lvalue(Node *node) {
+  if (!node || node->kind == ND_VLA_PTR)
+    return;
+  add_type(node);
+  bool lvalue = node->category == VC_LVALUE;
+  Type *ty = node->ty;
+  if (!lvalue && node->kind == ND_COMMA) {
+    // Legacy comma lvalue extension; inspect the actual rhs object so its
+    // qualifiers are not hidden by the comma's lvalue-to-rvalue conversion.
+    Node *rhs = node->rhs;
+    if (rhs && rhs->kind == ND_CAST && rhs->cast_kind == CAST_LVALUE_TO_RVALUE)
+      rhs = rhs->lhs;
+    lvalue = rhs && rhs->category == VC_LVALUE;
+    if (rhs)
+      ty = rhs->ty;
+  }
+  if (!lvalue || !is_modifiable_lvalue_type(ty))
+    error_tok(node->tok, "not a modifiable lvalue");
+}
+
+// Qualifiers relevant to pointer assignment; _Atomic is checked separately.
+static int qualifier_mask(Type *ty, bool *atomic) {
+  int quals = 0;
+  for (;;) {
+    if (!ty)
+      return quals;
+    quals |= ty->quals;
+    if (is_atomic_type(ty)) {
+      *atomic = true;
+      ty = unwrap_atomic(ty);
+      continue;
+    }
+    if (ty->kind == TY_ARRAY)
+      ty = ty->array.elem;
+    else if (ty->kind == TY_VLA)
+      ty = ty->vla.elem;
+    else
+      return quals;
+  }
+}
+
+static bool pointer_discards_qualifiers(Type *dst, Type *src) {
+  bool dst_atomic = false, src_atomic = false;
+  int dst_quals = qualifier_mask(dst, &dst_atomic);
+  int src_quals = qualifier_mask(src, &src_atomic);
+  return (src_quals & ~dst_quals) || (src_atomic && !dst_atomic);
+}
+
+Node *sema_assign_convert(Type *dst, Node *expr) {
+  expr = sema_value(expr);
+  if (!expr)
+    return NULL;
+  Type *target = unqualified_type(dst);
+  Type *src = expr->ty;
+  if (!src || !target || is_same_type(src, target))
+    return expr;
+
+  Type *usrc = unwrap_atomic(src);
+  Type *utarget = unwrap_atomic(target);
+  if (usrc->kind == TY_VOID || utarget->kind == TY_VOID) {
+    if (usrc->kind == TY_VOID && utarget->kind == TY_VOID)
+      return expr;
+    error_tok(expr->tok, usrc->kind == TY_VOID
+                             ? "incompatible assignment: void value"
+                             : "incompatible assignment: void destination");
+  }
+
+  if (is_agg_type(src) || is_agg_type(target)) {
+    if (is_agg_type(src) && is_agg_type(target) &&
+        is_compatible_unqualified(src, target))
+      return expr;
+    error_tok(expr->tok, "incompatible assignment: aggregate types");
+  }
+
+  bool src_ptr = is_pointer_type(src);
+  // C11 6.5.16.1: _Bool accepts any pointer.
+  if (utarget->kind == TY_BOOL && src_ptr)
+    return new_cast(expr, target);
+
+  if (is_pointer_type(target)) {
+    if (is_flonum(src))
+      error_tok(expr->tok, "incompatible assignment: floating to pointer");
+    if (is_null_pointer_constant(expr))
+      return new_cast(expr, target);
+    if (!src_ptr) {
+      warn_tok(expr->tok,
+               "incompatible pointer/integer conversion in assignment");
+      return new_cast(expr, target);
+    }
+    Type *db = type_base(target);
+    Type *sb = type_base(src);
+    bool dv = unwrap_atomic(db)->kind == TY_VOID;
+    bool sv = unwrap_atomic(sb)->kind == TY_VOID;
+    bool compat = is_compatible_unqualified(db, sb) ||
+                  (dv && is_object_type(sb)) || (sv && is_object_type(db));
+    bool discarded = pointer_discards_qualifiers(db, sb);
+    if (!compat)
+      warn_tok(expr->tok,
+               discarded ? "incompatible pointer types in assignment; discards "
+                           "qualifiers"
+                         : "incompatible pointer types in assignment");
+    else if (discarded)
+      warn_tok(expr->tok,
+               "assignment discards qualifiers from pointer target type");
+    return new_cast(expr, target);
+  }
+
+  if (src_ptr) {
+    if (is_flonum(target))
+      error_tok(expr->tok, "incompatible assignment: pointer to floating");
+    if (is_integer(target)) {
+      warn_tok(expr->tok,
+               "incompatible pointer/integer conversion in assignment");
+      return new_cast(expr, target);
+    }
+    error_tok(expr->tok, "incompatible assignment");
+  }
+
+  if (is_numeric(target) && is_numeric(src))
+    return new_cast(expr, target);
+
+  error_tok(expr->tok, "incompatible assignment");
 }
 
 // Preserve GNU void* and function-pointer byte-wise arithmetic extensions.
@@ -334,6 +489,8 @@ ValueCategory sema_value_category(Node *node) {
     if (node->lhs && node->lhs->category == VC_LVALUE)
       return VC_LVALUE;
     return VC_RVALUE;
+  case ND_COMMA:
+    return node->rhs ? node->rhs->category : VC_NONE;
   case ND_STMT_EXPR: {
     Node *stmt = node->body;
     if (!stmt)

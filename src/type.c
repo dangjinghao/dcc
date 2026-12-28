@@ -782,12 +782,19 @@ static void add_type2(Node *node) {
     // because now the case value is stored in long type
     node->cond = new_cast(node->cond, ty_long);
     return;
+  case ND_ASSIGN:
+    // Internal VLA slot stores the runtime base address, not a C assignment.
+    if (node->lhs->kind == ND_VLA_PTR) {
+      node->rhs = sema_value(node->rhs);
+      node->ty = unqualified_type(node->lhs->ty);
+      return;
+    }
+    sema_modifiable_lvalue(node->lhs);
+    node->rhs = sema_assign_convert(node->lhs->ty, node->rhs);
+    node->ty = unqualified_type(node->lhs->ty);
+    return;
   case ND_SA_ADD:
   case ND_SA_SUB:
-    if (sema_pointer_assign(node))
-      return;
-    // fallthrough for normal type
-  case ND_ASSIGN:
   case ND_SA_MUL:
   case ND_SA_DIV:
   case ND_SA_MOD:
@@ -796,13 +803,14 @@ static void add_type2(Node *node) {
   case ND_SA_BITXOR:
   case ND_SA_SHL:
   case ND_SA_SHR:
+    sema_modifiable_lvalue(node->lhs);
+    if ((node->kind == ND_SA_ADD || node->kind == ND_SA_SUB) &&
+        sema_pointer_assign(node))
+      return;
     if (unwrap_atomic(node->rhs->ty)->kind == TY_VOID)
-      error_tok(node->tok, "assign variable with incomplete type: void");
-    if (unwrap_atomic(node->lhs->ty)->kind == TY_ARRAY)
-      error_tok(node->lhs->tok, "not an lvalue");
-    // VLA declaration needs this so we should not check node->lhs->ty->kind ==
-    // TY_VLA
-    // TODO: but why TY_VLA need this?
+      error_tok(node->tok,
+                "incompatible assignment: assign variable with incomplete "
+                "type: void");
     // For struct assignment, we should eventually check type
     // compatibility and insert memcpy. For now we leave the cast insertion only
     // for non-struct types.
@@ -907,9 +915,13 @@ static void add_type2(Node *node) {
     node->rhs = sema_value(node->rhs);
     node->ty = node->rhs->ty;
     return;
-  case ND_MEMBER:
-    node->ty = node->member->ty;
+  case ND_MEMBER: {
+    Type *ty = node->member->ty;
+    Type *base = node->lhs ? unwrap_atomic(node->lhs->ty) : NULL;
+    int quals = base ? (base->quals & (QUAL_CONST | QUAL_VOLATILE)) : 0;
+    node->ty = qualify_type(ty, quals);
     return;
+  }
   case ND_ADDR:
     node->ty = pointer_to(node->lhs->ty);
     return;
@@ -968,6 +980,7 @@ static void add_type2(Node *node) {
     return;
   case ND_POST_INC:
   case ND_POST_DEC:
+    sema_modifiable_lvalue(node->lhs);
     node->ty = node->lhs->ty;
     return;
   case ND_EXPR_STMT:

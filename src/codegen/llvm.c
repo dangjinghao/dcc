@@ -1181,7 +1181,8 @@ static LLVMValueRef cmp_nz(LLVMValueRef v) {
   if (vk == LLVMIntegerTypeKind || vk == LLVMPointerTypeKind) {
     return LLVMBuildICmp(B, LLVMIntNE, v, zero, "cmp_nz_i");
   }
-  return LLVMBuildFCmp(B, LLVMRealONE, v, zero, "cmp_nz_f");
+  // Unordered not-equal makes NaN truthy, as required for C _Bool conversion.
+  return LLVMBuildFCmp(B, LLVMRealUNE, v, zero, "cmp_nz_f");
 }
 
 // Return i1, so do not use it as _Bool(i8) type directly
@@ -2049,10 +2050,10 @@ static LLVMValueRef gen_expr_assign(Node *node) {
     store(pointer_to(node->lhs->ty->vla.elem), ptr, v);
     return v;
   }
-  store(node->ty, ptr, v);
-  // Avoid an extra observable read after storing to atomic or volatile scalars.
-  if (is_atomic_type(node->lhs->ty) ||
-      ((node->lhs->ty->quals & QUAL_VOLATILE) && !is_agg_type(node->lhs->ty)))
+  store(node->lhs->ty, ptr, v);
+  // Scalar assignment already yields the converted value; avoid a redundant
+  // read.
+  if (!is_agg_type(node->lhs->ty))
     return v;
   return load(node->lhs->ty, ptr);
 }

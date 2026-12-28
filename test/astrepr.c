@@ -40,6 +40,9 @@ void sem_explicit(int x) { (long)x; }
 long sem_implicit_int(int x) { return x; }
 double sem_implicit_float(float x) { return x; }
 void *sem_implicit_ptr(int *p) { return p; }
+void sem_assign_volatile(void) { sem_volatile_data = 3.5; }
+void sem_fixed_param(int x);
+void sem_fixed_call(void) { sem_fixed_param(3.5); }
 
 /* Arithmetic conversion probes. */
 struct SemBitfields {

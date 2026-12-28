@@ -314,6 +314,23 @@ int main(int argc, char **argv) {
              CAST_FLOATING);
   check_expr(tu1.globals, "sem_implicit_ptr", ND_CAST, VC_RVALUE, CAST_POINTER);
 
+  Node *assign = check_probe(tu1.globals, "sem_assign_volatile");
+  check(assign->kind == ND_ASSIGN && assign->ty && assign->ty->kind == TY_INT &&
+            !assign->ty->quals,
+        "assignment result should strip top-level qualifiers");
+  check(assign->lhs && assign->lhs->ty &&
+            (assign->lhs->ty->quals & QUAL_VOLATILE),
+        "assignment lhs should keep volatile qualifier");
+  check(assign->rhs && assign->rhs->kind == ND_CAST &&
+            assign->rhs->cast_kind == CAST_FLOATING,
+        "assignment rhs should use floating conversion");
+
+  Node *call = check_probe(tu1.globals, "sem_fixed_call");
+  check(call->kind == ND_FUNCALL && call->args && call->args->kind == ND_CAST &&
+            call->args->cast_kind == CAST_FLOATING && call->args->ty &&
+            call->args->ty->kind == TY_INT,
+        "fixed parameter should be assignment-converted");
+
   Node *shift = check_probe(tu1.globals, "sem_shift");
   check(shift->kind == ND_SHL && shift->category == VC_RVALUE && shift->ty &&
             shift->ty->kind == TY_INT,
