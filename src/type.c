@@ -6,67 +6,60 @@
 
 // basic type
 
-// debug infomation
-static Type _ty_void = {
-    .kind = TY_VOID, .size = sizeof(void), .align = alignof(void)};
-Type *ty_void = &_ty_void;
+// Single source of truth for the x86-64 System V LP64 properties of basic
+// types. Derived kinds keep zero entries and are never queried here.
+typedef struct {
+  Type ty;
+  int rank;
+  bool is_unsigned;
+} BasicType;
 
-static Type _ty_bool = {
-    .kind = TY_BOOL, .size = sizeof(bool), .align = alignof(bool)};
-Type *ty_bool = &_ty_bool;
+#define BASIC_TYPE(k, sz, al, r, u)                                            \
+  [k] = {{.kind = k, .size = sz, .align = al}, r, u}
 
-static Type _ty_char = {
-    .kind = TY_CHAR, .size = sizeof(char), .align = alignof(char)};
-Type *ty_char = &_ty_char;
+static BasicType basic_types[TY_UNION + 1] = {
+    BASIC_TYPE(TY_VOID, 1, 1, 0, false),
+    BASIC_TYPE(TY_BOOL, 1, 1, 1, true),
+    BASIC_TYPE(TY_CHAR, 1, 1, 2, false),
+    BASIC_TYPE(TY_SCHAR, 1, 1, 2, false),
+    BASIC_TYPE(TY_UCHAR, 1, 1, 2, true),
+    BASIC_TYPE(TY_SHORT, 2, 2, 3, false),
+    BASIC_TYPE(TY_USHORT, 2, 2, 3, true),
+    BASIC_TYPE(TY_INT, 4, 4, 4, false),
+    BASIC_TYPE(TY_UINT, 4, 4, 4, true),
+    BASIC_TYPE(TY_LONG, 8, 8, 5, false),
+    BASIC_TYPE(TY_ULONG, 8, 8, 5, true),
+    BASIC_TYPE(TY_LLONG, 8, 8, 6, false),
+    BASIC_TYPE(TY_ULLONG, 8, 8, 6, true),
+    BASIC_TYPE(TY_FLOAT, 4, 4, 0, false),
+    BASIC_TYPE(TY_DOUBLE, 8, 8, 0, false),
+    BASIC_TYPE(TY_LDOUBLE, 16, 16, 0, false),
+    BASIC_TYPE(TY_ENUM, 4, 4, 4, false),
+};
 
-static Type _ty_short = {
-    .kind = TY_SHORT, .size = sizeof(short), .align = alignof(short)};
-Type *ty_short = &_ty_short;
+#undef BASIC_TYPE
 
-static Type _ty_int = {
-    .kind = TY_INT, .size = sizeof(int), .align = alignof(int)};
-Type *ty_int = &_ty_int;
+// Singleton storage for basic types; the exported ty_* pointers keep the
+// existing interface.
+Type *ty_void = &basic_types[TY_VOID].ty;
+Type *ty_bool = &basic_types[TY_BOOL].ty;
 
-static Type _ty_long = {
-    .kind = TY_LONG, .size = sizeof(long), .align = alignof(long)};
-Type *ty_long = &_ty_long;
+Type *ty_char = &basic_types[TY_CHAR].ty;
+Type *ty_schar = &basic_types[TY_SCHAR].ty;
+Type *ty_uchar = &basic_types[TY_UCHAR].ty;
 
-static Type _ty_uchar = {.kind = TY_CHAR,
-                         .size = sizeof(unsigned char),
-                         .align = alignof(unsigned char),
-                         .is_unsigned = true};
-Type *ty_uchar = &_ty_uchar;
+Type *ty_short = &basic_types[TY_SHORT].ty;
+Type *ty_ushort = &basic_types[TY_USHORT].ty;
+Type *ty_int = &basic_types[TY_INT].ty;
+Type *ty_uint = &basic_types[TY_UINT].ty;
+Type *ty_long = &basic_types[TY_LONG].ty;
+Type *ty_ulong = &basic_types[TY_ULONG].ty;
+Type *ty_llong = &basic_types[TY_LLONG].ty;
+Type *ty_ullong = &basic_types[TY_ULLONG].ty;
 
-static Type _ty_ushort = {.kind = TY_SHORT,
-                          .size = sizeof(unsigned short),
-                          .align = alignof(unsigned short),
-                          .is_unsigned = true};
-Type *ty_ushort = &_ty_ushort;
-
-static Type _ty_uint = {.kind = TY_INT,
-                        .size = sizeof(unsigned int),
-                        .align = alignof(unsigned int),
-                        .is_unsigned = true};
-Type *ty_uint = &_ty_uint;
-
-static Type _ty_ulong = {.kind = TY_LONG,
-                         .size = sizeof(unsigned long),
-                         .align = alignof(unsigned long),
-                         .is_unsigned = true};
-Type *ty_ulong = &_ty_ulong;
-
-static Type _ty_float = {
-    .kind = TY_FLOAT, .size = sizeof(float), .align = alignof(float)};
-Type *ty_float = &_ty_float;
-
-static Type _ty_double = {
-    .kind = TY_DOUBLE, .size = sizeof(double), .align = alignof(double)};
-Type *ty_double = &_ty_double;
-
-static Type _ty_ldouble = {.kind = TY_LDOUBLE,
-                           .size = sizeof(long double),
-                           .align = alignof(long double)};
-Type *ty_ldouble = &_ty_ldouble;
+Type *ty_float = &basic_types[TY_FLOAT].ty;
+Type *ty_double = &basic_types[TY_DOUBLE].ty;
+Type *ty_ldouble = &basic_types[TY_LDOUBLE].ty;
 
 static Type *new_type(TypeKind kind, int size, int align) {
   Type *ty = calloc(1, sizeof(Type));
@@ -76,10 +69,12 @@ static Type *new_type(TypeKind kind, int size, int align) {
   return ty;
 }
 
-bool is_integer(Type *ty) {
-  TypeKind k = ty->kind;
-  return k == TY_BOOL || k == TY_CHAR || k == TY_SHORT || k == TY_INT ||
-         k == TY_LONG || k == TY_ENUM;
+bool is_integer(Type *ty) { return basic_types[ty->kind].rank > 0; }
+
+bool is_unsigned(Type *ty) {
+  if (ty->kind == TY_PTR)
+    return true; // preserve the previous unsigned pointer backend behavior
+  return basic_types[ty->kind].is_unsigned;
 }
 
 bool is_flonum(Type *ty) {
@@ -103,6 +98,17 @@ bool is_large_agg_type(Type *ty) {
   return ty->size > 16;
 }
 
+/* Integer promotion and conversion rank helpers (C11 6.3.1.1). */
+static int type_rank(Type *ty) { return basic_types[ty->kind].rank; }
+
+static Type *type_integer_promotion(Type *ty) {
+  if (ty->kind == TY_ENUM)
+    return ty_int;
+  if (is_integer(ty) && type_rank(ty) < type_rank(ty_int))
+    return ty_int;
+  return ty;
+}
+
 // used in generic_selection and __builtin_types_compatible_p
 bool is_compatible(Type *t1, Type *t2) {
   if (t1 == t2)
@@ -118,11 +124,19 @@ bool is_compatible(Type *t1, Type *t2) {
     return false;
 
   switch (t1->kind) {
+  case TY_VOID:
+  case TY_BOOL:
   case TY_CHAR:
+  case TY_SCHAR:
+  case TY_UCHAR:
   case TY_SHORT:
+  case TY_USHORT:
   case TY_INT:
+  case TY_UINT:
   case TY_LONG:
-    return t1->is_unsigned == t2->is_unsigned;
+  case TY_ULONG:
+  case TY_LLONG:
+  case TY_ULLONG:
   case TY_FLOAT:
   case TY_DOUBLE:
   case TY_LDOUBLE:
@@ -142,8 +156,7 @@ bool is_compatible(Type *t1, Type *t2) {
         return false;
       for (int i = 0; i < proto->param_count; i++) {
         Type *param = proto->params[i];
-        if (param->kind == TY_CHAR || param->kind == TY_SHORT ||
-            param->kind == TY_BOOL || param->kind == TY_FLOAT)
+        if (param->kind == TY_FLOAT || type_integer_promotion(param) != param)
           return false;
       }
       return true;
@@ -178,7 +191,6 @@ Type *copy_type(Type *ty) {
 Type *pointer_to(Type *base) {
   Type *ty = new_type(TY_PTR, sizeof(void *), alignof(void *));
   ty->base = base;
-  ty->is_unsigned = true;
   return ty;
 }
 
@@ -211,7 +223,8 @@ Type *vla_of(Type *base, Node *len) {
 
 Type *enum_type(void) {
   // Treat enum as int (simplified; standard allows larger underlying types)
-  return new_type(TY_ENUM, sizeof(int), sizeof(int));
+  return new_type(TY_ENUM, basic_types[TY_ENUM].ty.size,
+                  basic_types[TY_ENUM].ty.align);
 }
 
 Type *struct_type(void) { return new_type(TY_STRUCT, 0, alignof(struct {})); }
@@ -244,34 +257,29 @@ Type *struct_full_type(size_t nmem, Type **members) {
    Integer promotions and usual arithmetic conversions (C11 6.3.1.8)
    -------------------------------------------------------------------------- */
 
-/* Return the integer rank of a type. Higher rank means larger.
-   Only call this for integer types (including enum). */
-static int type_rank(Type *ty) {
+static Type *unsigned_type_for(Type *ty) {
   switch (ty->kind) {
-  case TY_BOOL:
-    return 1;
   case TY_CHAR:
-    return 2;
+  case TY_SCHAR:
+  case TY_UCHAR:
+    return ty_uchar;
   case TY_SHORT:
-    return 3;
+  case TY_USHORT:
+    return ty_ushort;
   case TY_INT:
+  case TY_UINT:
   case TY_ENUM:
-    return 4;
+    return ty_uint;
   case TY_LONG:
-    return 5;
+  case TY_ULONG:
+    return ty_ulong;
+  case TY_LLONG:
+  case TY_ULLONG:
+    return ty_ullong;
   default:
     unreachable();
-    return 0;
+    return ty_uint;
   }
-}
-
-static Type *type_integer_promotion(Type *ty) {
-  if (ty->kind == TY_ENUM)
-    return ty_int;
-  if (is_integer(ty) && ty->size < sizeof(int)) {
-    return ty_int;
-  }
-  return ty;
 }
 
 static Type *type_usual_arithmetic_conversion(Type *t1, Type *t2) {
@@ -287,7 +295,7 @@ static Type *type_usual_arithmetic_conversion(Type *t1, Type *t2) {
   if (t1 == t2)
     return t1;
 
-  //  If either operand is floating-point
+  // If either operand is floating-point
   if (is_flonum(t1) || is_flonum(t2)) {
     if (t1->kind == TY_LDOUBLE || t2->kind == TY_LDOUBLE)
       return ty_ldouble;
@@ -296,40 +304,25 @@ static Type *type_usual_arithmetic_conversion(Type *t1, Type *t2) {
     return ty_float;
   }
 
-  // Both operands are now integers
+  // Both operands are now integers.
   int r1 = type_rank(t1), r2 = type_rank(t2);
-  bool u1 = t1->is_unsigned, u2 = t2->is_unsigned;
+  bool u1 = is_unsigned(t1), u2 = is_unsigned(t2);
 
-  if (r1 > r2) {
-    /* t1 has higher rank */
-    if (u1)
-      return t1; /* if t1 is unsigned, use it */
-    /* t1 is signed. If t2 is unsigned and t1 can represent all values
-       of t2, pick t1; otherwise pick the unsigned version of t1. */
-    if (u2 && t1->size > t2->size)
-      return t1; /* signed large enough */
-    else if (u2)
-      return (t1->kind == TY_LONG) ? ty_ulong : ty_uint;
-    else
-      return t1;
-  } else if (r2 > r1) {
-    /* symmetric case */
-    if (u2)
-      return t2;
-    if (u1 && t2->size > t1->size)
-      return t2;
-    else if (u1)
-      return (t2->kind == TY_LONG) ? ty_ulong : ty_uint;
-    else
-      return t2;
-  } else {
-    /* Same rank – if signedness differs, pick unsigned */
-    if (u1 == u2)
-      return t1;
-    if (u2)
-      return t2;
-    return t1;
-  }
+  if (u1 == u2)
+    return r1 >= r2 ? t1 : t2;
+
+  Type *unsigned_ty = u1 ? t1 : t2;
+  Type *signed_ty = u1 ? t2 : t1;
+  if (type_rank(unsigned_ty) >= type_rank(signed_ty))
+    return unsigned_ty;
+
+  // The signed type has higher rank. It wins only when it can represent all
+  // values of the unsigned type; on LP64 long long and unsigned long have
+  // equal width, so their mixed result is unsigned long long.
+  if (basic_types[signed_ty->kind].ty.size >
+      basic_types[unsigned_ty->kind].ty.size)
+    return signed_ty;
+  return unsigned_type_for(signed_ty);
 }
 
 Node *integer_promotion(Node *n) {

@@ -744,8 +744,10 @@ static Type *declspec(Parser *p, VarAttr *attr) {
       ty = ty_bool;
       break;
     case CHAR:
-    case SIGNED + CHAR:
       ty = ty_char;
+      break;
+    case SIGNED + CHAR:
+      ty = ty_schar;
       break;
     case UNSIGNED + CHAR:
       ty = ty_uchar;
@@ -771,19 +773,23 @@ static Type *declspec(Parser *p, VarAttr *attr) {
       break;
     case LONG:
     case LONG + INT:
-    case LONG + LONG:
-    case LONG + LONG + INT:
     case SIGNED + LONG:
     case SIGNED + LONG + INT:
+      ty = ty_long;
+      break;
+    case LONG + LONG:
+    case LONG + LONG + INT:
     case SIGNED + LONG + LONG:
     case SIGNED + LONG + LONG + INT:
-      ty = ty_long;
+      ty = ty_llong;
       break;
     case UNSIGNED + LONG:
     case UNSIGNED + LONG + INT:
+      ty = ty_ulong;
+      break;
     case UNSIGNED + LONG + LONG:
     case UNSIGNED + LONG + LONG + INT:
-      ty = ty_ulong;
+      ty = ty_ullong;
       break;
     case FLOAT:
       ty = ty_float;
@@ -1583,6 +1589,10 @@ static void initializer2(Parser *p, Initializer *init) {
   init->expr = assign(p);
 }
 
+static bool is_char_type(Type *ty) {
+  return ty->kind == TY_CHAR || ty->kind == TY_SCHAR || ty->kind == TY_UCHAR;
+}
+
 static Type *copy_struct_type(Type *ty) {
   ty = copy_type(ty);
 
@@ -1601,8 +1611,8 @@ static Type *copy_struct_type(Type *ty) {
 static Initializer *initializer(Parser *p, Type *ty, Type **new_ty) {
   Initializer *init = new_initializer(ty, true);
 
-  if (ty->kind == TY_ARRAY && ty->base->kind == TY_CHAR &&
-      check(p, TK_LBRACE) && lookahead(p, 1)->kind == TK_STR) {
+  if (ty->kind == TY_ARRAY && is_char_type(ty->base) && check(p, TK_LBRACE) &&
+      lookahead(p, 1)->kind == TK_STR) {
     // special string initializer: char v[] = { "str" }; -> char v[] = "str";
     advance(p);
     string_initializer(p, init);
@@ -1695,19 +1705,14 @@ static Node *lvar_initializer(Parser *p, Obj *var) {
   Initializer *init = initializer(p, var->ty, &var->ty);
   InitDesg desg = {NULL, 0, NULL, var};
   Node *lhs = NULL;
-  switch (var->ty->kind) {
-  case TY_ARRAY:
-  case TY_VLA:
-  case TY_STRUCT:
-  case TY_UNION: {
+  if (var->ty->kind == TY_ARRAY || var->ty->kind == TY_VLA ||
+      is_agg_type(var->ty)) {
     // If a partial initializer list is given, the standard requires
     // that unspecified elements are set to 0. Here, we simply
     // zero-initialize the entire memory region of a variable before
     // initializing it with user-supplied values.
     lhs = new_node(ND_MEMZERO, tok);
     lhs->var = var;
-    break;
-  }
   }
   Node *seq = new_seq(tok);
   if (lhs) {
@@ -1772,7 +1777,7 @@ static Node *asm_stmt(Parser *p) {
 
   expect(p, TK_LPAREN);
   Token *str = peek(p);
-  if (!check(p, TK_STR) || str->literal->ty->base->kind != TY_CHAR)
+  if (!check(p, TK_STR) || !is_char_type(str->literal->ty->base))
     error_tok(str, "expected string literal");
   node->asm_str = str->literal->str;
   advance(p);
@@ -2136,13 +2141,13 @@ int64_t eval2(Node *node, Node **label_node) {
   case ND_MUL:
     return eval(node->lhs) * eval(node->rhs);
   case ND_DIV:
-    if (node->ty->is_unsigned)
+    if (is_unsigned(node->ty))
       return (uint64_t)eval(node->lhs) / eval(node->rhs);
     return eval(node->lhs) / eval(node->rhs);
   case ND_NEG:
     return -eval(node->lhs);
   case ND_MOD:
-    if (node->ty->is_unsigned)
+    if (is_unsigned(node->ty))
       return (uint64_t)eval(node->lhs) % eval(node->rhs);
     return eval(node->lhs) % eval(node->rhs);
   case ND_BITAND:
@@ -2154,7 +2159,7 @@ int64_t eval2(Node *node, Node **label_node) {
   case ND_SHL:
     return eval(node->lhs) << eval(node->rhs);
   case ND_SHR:
-    if (node->ty->is_unsigned && node->ty->size == 8)
+    if (is_unsigned(node->ty) && node->ty->size == 8)
       return (uint64_t)eval(node->lhs) >> eval(node->rhs);
     return eval(node->lhs) >> eval(node->rhs);
   case ND_EQ:
@@ -2162,11 +2167,11 @@ int64_t eval2(Node *node, Node **label_node) {
   case ND_NE:
     return eval(node->lhs) != eval(node->rhs);
   case ND_LT:
-    if (node->lhs->ty->is_unsigned)
+    if (is_unsigned(node->lhs->ty))
       return (uint64_t)eval(node->lhs) < eval(node->rhs);
     return eval(node->lhs) < eval(node->rhs);
   case ND_LE:
-    if (node->lhs->ty->is_unsigned)
+    if (is_unsigned(node->lhs->ty))
       return (uint64_t)eval(node->lhs) <= eval(node->rhs);
     return eval(node->lhs) <= eval(node->rhs);
   case ND_COND:
@@ -2187,11 +2192,11 @@ int64_t eval2(Node *node, Node **label_node) {
     if (is_integer(node->ty)) {
       switch (node->ty->size) {
       case 1:
-        return node->ty->is_unsigned ? (uint8_t)val : (int8_t)val;
+        return is_unsigned(node->ty) ? (uint8_t)val : (int8_t)val;
       case 2:
-        return node->ty->is_unsigned ? (uint16_t)val : (int16_t)val;
+        return is_unsigned(node->ty) ? (uint16_t)val : (int16_t)val;
       case 4:
-        return node->ty->is_unsigned ? (uint32_t)val : (int32_t)val;
+        return is_unsigned(node->ty) ? (uint32_t)val : (int32_t)val;
       }
     }
     return val;
@@ -2311,7 +2316,7 @@ double eval_double(Node *node) {
   add_type(node, false);
 
   if (is_integer(node->ty)) {
-    if (node->ty->is_unsigned)
+    if (is_unsigned(node->ty))
       return (unsigned long)eval(node);
     return eval(node);
   }

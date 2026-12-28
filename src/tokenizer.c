@@ -444,8 +444,34 @@ static void convert_universal_chars(char *p) {
   *q = '\0';
 }
 
+// Parse integer suffixes: [uU] ([lL] | ll | LL)? or ([lL] | ll | LL) [uU]?
+static bool parse_int_suffix(char *p, char *end, int *long_count,
+                             bool *is_unsigned_suffix) {
+  *long_count = 0;
+  *is_unsigned_suffix = false;
+  if (p < end && (*p == 'u' || *p == 'U')) {
+    *is_unsigned_suffix = true;
+    p++;
+  }
+  if (p < end && (*p == 'l' || *p == 'L')) {
+    char l = *p++;
+    if (p < end && *p == l) {
+      *long_count = 2;
+      p++;
+    } else {
+      *long_count = 1;
+    }
+  }
+  if (!*is_unsigned_suffix && p < end && (*p == 'u' || *p == 'U')) {
+    *is_unsigned_suffix = true;
+    p++;
+  }
+  return p == end;
+}
+
 static bool convert_number_integer_type(Token *tok) {
   char *p = tok->loc;
+  char *end = tok->loc + tok->len;
   // Read a binary, octal, decimal or hexadecimal number.
   int base = 10;
   if (!strncasecmp(p, "0x", 2) && isxdigit(p[2])) {
@@ -459,65 +485,54 @@ static bool convert_number_integer_type(Token *tok) {
   }
 
   uint64_t val = strtoul(p, &p, base);
-
-  // Read U, L or LL suffixes.
-  bool l = false;
-  bool u = false;
-  if (str_startswith(p, "LLU") || str_startswith(p, "LLu") ||
-      str_startswith(p, "llU") || str_startswith(p, "llu") ||
-      str_startswith(p, "ULL") || str_startswith(p, "Ull") ||
-      str_startswith(p, "uLL") || str_startswith(p, "ull")) {
-    p += 3;
-    l = u = true;
-  } else if (str_startswithcase(p, "lu") || str_startswithcase(p, "ul")) {
-    p += 2;
-    l = u = true;
-  } else if (str_startswith(p, "LL") || str_startswith(p, "ll")) {
-    p += 2;
-    l = true;
-  } else if (str_startswithcase(p, "l")) {
-    p++;
-    l = true;
-  } else if (str_startswithcase(p, "u")) {
-    p++;
-    u = true;
-  }
-
-  if (p != tok->loc + tok->len) {
+  int long_count;
+  bool u;
+  if (!parse_int_suffix(p, end, &long_count, &u))
     return false;
-  }
 
-  // in fact we will reuse the basic type which declared in type.c
-  // so we don't worry about this stack pointer.
+  // Select the first type in the C11 6.4.4.1 list that fits the value.
+  // On x86-64 LP64, long and long long both have 64 bits.
   Type *ty;
   if (base == 10) {
-    if (l && u)
-      ty = ty_ulong;
-    else if (l)
-      ty = ty_long;
-    else if (u)
-      ty = (val >> 32) ? ty_ulong : ty_uint;
-    else
-      ty = (val >> 31) ? ty_long : ty_int;
+    if (long_count == 0) {
+      if (u)
+        ty = (val >> 32) ? ty_ulong : ty_uint;
+      else if (!(val >> 31))
+        ty = ty_int;
+      else
+        ty = ty_long;
+    } else if (long_count == 1) {
+      ty = u ? ty_ulong : ty_long;
+    } else {
+      ty = u ? ty_ullong : ty_llong;
+    }
   } else {
-    if (l && u)
-      ty = ty_ulong;
-    else if (l)
-      ty = (val >> 63) ? ty_ulong : ty_long;
-    else if (u)
-      ty = (val >> 32) ? ty_ulong : ty_uint;
-    else if (val >> 63)
-      ty = ty_ulong;
-    else if (val >> 32)
-      ty = ty_long;
-    else if (val >> 31)
-      ty = ty_uint;
-    else
-      ty = ty_int;
+    if (long_count == 0) {
+      if (u)
+        ty = (val >> 32) ? ty_ulong : ty_uint;
+      else if (!(val >> 31))
+        ty = ty_int;
+      else if (!(val >> 32))
+        ty = ty_uint;
+      else if (!(val >> 63))
+        ty = ty_long;
+      else
+        ty = ty_ulong;
+    } else if (long_count == 1) {
+      if (u)
+        ty = ty_ulong;
+      else
+        ty = (val >> 63) ? ty_ulong : ty_long;
+    } else {
+      if (u)
+        ty = ty_ullong;
+      else
+        ty = (val >> 63) ? ty_ullong : ty_llong;
+    }
   }
   tok->literal->val = val;
   tok->literal->ty = ty;
-  return tok;
+  return true;
 }
 
 // convert a number token to integer number token or fp number token

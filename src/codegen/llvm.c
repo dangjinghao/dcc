@@ -256,15 +256,21 @@ static LLVMTypeRef type_convert(Type *ty) {
   case TY_VOID:
     return LLVMVoidTypeInContext(C);
   case TY_BOOL:
-    return LLVMInt8TypeInContext(C);
   case TY_CHAR:
+  case TY_SCHAR:
+  case TY_UCHAR:
     return LLVMInt8TypeInContext(C);
   case TY_SHORT:
+  case TY_USHORT:
     return LLVMInt16TypeInContext(C);
   case TY_INT:
+  case TY_UINT:
   case TY_ENUM:
     return LLVMInt32TypeInContext(C);
   case TY_LONG:
+  case TY_ULONG:
+  case TY_LLONG:
+  case TY_ULLONG:
     return LLVMInt64TypeInContext(C);
   case TY_FLOAT:
     return LLVMFloatTypeInContext(C);
@@ -646,11 +652,11 @@ static LLVMValueRef init_global_data(Type *ty, Initializer *init) {
       }
     } else if (ty->kind == TY_PTR) {
       init_val =
-          LLVMConstInt(LLVMInt64TypeInContext(C), eval_val, ty->is_unsigned);
+          LLVMConstInt(LLVMInt64TypeInContext(C), eval_val, is_unsigned(ty));
       init_val = LLVMBuildIntToPtr(B, init_val, llvm_ty, "");
     } else {
       // int family
-      init_val = LLVMConstInt(llvm_ty, eval_val, ty->is_unsigned);
+      init_val = LLVMConstInt(llvm_ty, eval_val, is_unsigned(ty));
     }
   }
   return init_val;
@@ -704,15 +710,22 @@ static int get_type_id(Type *ty) {
   case TY_BOOL:
     return I8;
   case TY_CHAR:
-    return ty->is_unsigned ? U8 : I8;
+  case TY_SCHAR:
+  case TY_UCHAR:
+    return is_unsigned(ty) ? U8 : I8;
   case TY_SHORT:
-    return ty->is_unsigned ? U16 : I16;
+  case TY_USHORT:
+    return is_unsigned(ty) ? U16 : I16;
   case TY_INT:
-    return ty->is_unsigned ? U32 : I32;
+  case TY_UINT:
+    return is_unsigned(ty) ? U32 : I32;
   case TY_ENUM:
     return I32;
   case TY_LONG:
-    return ty->is_unsigned ? U64 : I64;
+  case TY_ULONG:
+  case TY_LLONG:
+  case TY_ULLONG:
+    return is_unsigned(ty) ? U64 : I64;
   case TY_FLOAT:
     return F32;
   case TY_DOUBLE:
@@ -945,7 +958,7 @@ static LLVMValueRef cast(LLVMValueRef v, Type *from, Type *to, Token *tok) {
 static LLVMValueRef gen_ptr_index(Node *idx) {
   LLVMValueRef v = gen_expr(idx);
   return LLVMBuildIntCast2(B, v, LLVMInt64TypeInContext(C),
-                           !idx->ty->is_unsigned, "ptr_idx");
+                           !is_unsigned(idx->ty), "ptr_idx");
 }
 
 // Read a bitfield value from its storage unit. `ptr` points to the
@@ -963,7 +976,7 @@ static LLVMValueRef bf_load(Member *mem, LLVMValueRef ptr) {
   v = LLVMBuildAnd(B, v, LLVMConstInt(ity, bf_mask, false), "bf_mask");
 
   // Sign-extend if the declared type is signed
-  if (!mem->ty->is_unsigned && mem->bit_width > 0) {
+  if (!is_unsigned(mem->ty) && mem->bit_width > 0) {
     int shift_amt = sz * 8 - mem->bit_width;
     v = LLVMBuildShl(B, v, LLVMConstInt(ity, shift_amt, false), "bf_sext_shl");
     v = LLVMBuildAShr(B, v, LLVMConstInt(ity, shift_amt, false),
@@ -1494,14 +1507,14 @@ static LLVMValueRef gen_expr_cmp(Node *node) {
     break;
   case ND_LT:
     fop = LLVMRealOLT;
-    if (node->lhs->ty->is_unsigned)
+    if (is_unsigned(node->lhs->ty))
       iop = LLVMIntULT;
     else
       iop = LLVMIntSLT;
     break;
   case ND_LE:
     fop = LLVMRealOLE;
-    if (node->lhs->ty->is_unsigned)
+    if (is_unsigned(node->lhs->ty))
       iop = LLVMIntULE;
     else
       iop = LLVMIntSLE;
@@ -1711,7 +1724,7 @@ static LLVMValueRef gen_expr_sa_div(Node *node) {
     LLVMValueRef new_val;
     if (is_flonum(node->lhs->ty))
       new_val = LLVMBuildFDiv(B, old, rhs, "");
-    else if (node->lhs->ty->is_unsigned)
+    else if (is_unsigned(node->lhs->ty))
       new_val = LLVMBuildUDiv(B, old, rhs, "");
     else
       new_val = LLVMBuildSDiv(B, old, rhs, "");
@@ -1722,7 +1735,7 @@ static LLVMValueRef gen_expr_sa_div(Node *node) {
   if (node->lhs->ty->is_atomic) {
     if (is_flonum(node->lhs->ty)) {
       return build_sa_atomic_rmw(LLVMFDiv, node->lhs->ty, ptr, rhs);
-    } else if (node->lhs->ty->is_unsigned) {
+    } else if (is_unsigned(node->lhs->ty)) {
       return build_sa_atomic_rmw(LLVMUDiv, node->lhs->ty, ptr, rhs);
     } else {
       return build_sa_atomic_rmw(LLVMSDiv, node->lhs->ty, ptr, rhs);
@@ -1731,7 +1744,7 @@ static LLVMValueRef gen_expr_sa_div(Node *node) {
   LLVMValueRef tmp_v = NULL;
   if (is_flonum(node->lhs->ty)) {
     tmp_v = LLVMBuildFDiv(B, load(node->lhs->ty, ptr), rhs, "sa_fdiv");
-  } else if (node->lhs->ty->is_unsigned) {
+  } else if (is_unsigned(node->lhs->ty)) {
     tmp_v = LLVMBuildUDiv(B, load(node->lhs->ty, ptr), rhs, "sa_udiv");
   } else {
     tmp_v = LLVMBuildSDiv(B, load(node->lhs->ty, ptr), rhs, "sa_sdiv");
@@ -1746,7 +1759,7 @@ static LLVMValueRef gen_expr_sa_mod(Node *node) {
 
   if (node->lhs->kind == ND_MEMBER && node->lhs->member->is_bitfield) {
     LLVMValueRef old = bf_load(node->lhs->member, ptr);
-    LLVMValueRef new_val = node->lhs->ty->is_unsigned
+    LLVMValueRef new_val = is_unsigned(node->lhs->ty)
                                ? LLVMBuildURem(B, old, rhs, "")
                                : LLVMBuildSRem(B, old, rhs, "");
     bf_store(node->lhs->member, ptr, new_val);
@@ -1754,14 +1767,14 @@ static LLVMValueRef gen_expr_sa_mod(Node *node) {
   }
 
   if (node->lhs->ty->is_atomic) {
-    if (node->lhs->ty->is_unsigned) {
+    if (is_unsigned(node->lhs->ty)) {
       return build_sa_atomic_rmw(LLVMURem, node->lhs->ty, ptr, rhs);
     } else {
       return build_sa_atomic_rmw(LLVMSRem, node->lhs->ty, ptr, rhs);
     }
   }
   LLVMValueRef tmp_v = NULL;
-  if (node->lhs->ty->is_unsigned) {
+  if (is_unsigned(node->lhs->ty)) {
     tmp_v = LLVMBuildURem(B, load(node->lhs->ty, ptr), rhs, "sa_urem");
   } else {
     tmp_v = LLVMBuildSRem(B, load(node->lhs->ty, ptr), rhs, "sa_srem");
@@ -1869,7 +1882,7 @@ static LLVMValueRef gen_expr_sa_shr(Node *node) {
 
   if (node->lhs->kind == ND_MEMBER && node->lhs->member->is_bitfield) {
     LLVMValueRef old = bf_load(node->lhs->member, ptr);
-    LLVMValueRef new_val = node->lhs->ty->is_unsigned
+    LLVMValueRef new_val = is_unsigned(node->lhs->ty)
                                ? LLVMBuildLShr(B, old, rhs, "")
                                : LLVMBuildAShr(B, old, rhs, "");
     bf_store(node->lhs->member, ptr, new_val);
@@ -1877,14 +1890,14 @@ static LLVMValueRef gen_expr_sa_shr(Node *node) {
   }
 
   if (node->lhs->ty->is_atomic) {
-    if (node->lhs->ty->is_unsigned) {
+    if (is_unsigned(node->lhs->ty)) {
       return build_sa_atomic_rmw(LLVMLShr, node->lhs->ty, ptr, rhs);
     } else {
       return build_sa_atomic_rmw(LLVMAShr, node->lhs->ty, ptr, rhs);
     }
   }
   LLVMValueRef tmp_v = NULL;
-  if (node->lhs->ty->is_unsigned) {
+  if (is_unsigned(node->lhs->ty)) {
     tmp_v = LLVMBuildLShr(B, load(node->lhs->ty, ptr), rhs, "sa_lshr");
   } else {
     tmp_v = LLVMBuildAShr(B, load(node->lhs->ty, ptr), rhs, "sa_ashr");
@@ -1901,7 +1914,7 @@ static LLVMValueRef gen_expr_num(Node *node) {
     return LLVMConstReal(type_convert(node->ty), node->fval);
   default:
     return LLVMConstInt(type_convert(node->ty), node->val,
-                        !node->ty->is_unsigned);
+                        !is_unsigned(node->ty));
   }
 }
 
@@ -1995,14 +2008,14 @@ static LLVMValueRef gen_expr_mul(Node *node) {
 static LLVMValueRef gen_expr_div(Node *node) {
   if (is_flonum(node->lhs->ty))
     return LLVMBuildFDiv(B, gen_expr(node->lhs), gen_expr(node->rhs), "fdiv");
-  if (node->lhs->ty->is_unsigned)
+  if (is_unsigned(node->lhs->ty))
     return LLVMBuildUDiv(B, gen_expr(node->lhs), gen_expr(node->rhs), "udiv");
   return LLVMBuildSDiv(B, gen_expr(node->lhs), gen_expr(node->rhs), "sdiv");
 }
 
 static LLVMValueRef gen_expr_mod(Node *node) {
   assert(is_integer(node->lhs->ty));
-  if (node->lhs->ty->is_unsigned)
+  if (is_unsigned(node->lhs->ty))
     return LLVMBuildURem(B, gen_expr(node->lhs), gen_expr(node->rhs), "umod");
   return LLVMBuildSRem(B, gen_expr(node->lhs), gen_expr(node->rhs), "smod");
 }
@@ -2031,7 +2044,7 @@ static LLVMValueRef gen_expr_shl(Node *node) {
 static LLVMValueRef gen_expr_shr(Node *node) {
   LLVMValueRef rhs = gen_expr(node->rhs);
   rhs = cast(rhs, node->rhs->ty, node->lhs->ty, node->tok);
-  if (node->lhs->ty->is_unsigned)
+  if (is_unsigned(node->lhs->ty))
     return LLVMBuildLShr(B, gen_expr(node->lhs), rhs, "lshr");
   return LLVMBuildAShr(B, gen_expr(node->lhs), rhs, "ashr");
 }

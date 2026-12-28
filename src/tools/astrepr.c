@@ -42,14 +42,18 @@ static char *NodeKind_string[] = {
 };
 
 static char *TypeKind_string[] = {
-    array_string_item(TY_VOID),    array_string_item(TY_BOOL),
-    array_string_item(TY_CHAR),    array_string_item(TY_SHORT),
-    array_string_item(TY_INT),     array_string_item(TY_LONG),
-    array_string_item(TY_FLOAT),   array_string_item(TY_DOUBLE),
-    array_string_item(TY_LDOUBLE), array_string_item(TY_ENUM),
-    array_string_item(TY_PTR),     array_string_item(TY_FUNC),
-    array_string_item(TY_ARRAY),   array_string_item(TY_VLA),
-    array_string_item(TY_STRUCT),  array_string_item(TY_UNION),
+    array_string_item(TY_VOID),   array_string_item(TY_BOOL),
+    array_string_item(TY_CHAR),   array_string_item(TY_SCHAR),
+    array_string_item(TY_UCHAR),  array_string_item(TY_SHORT),
+    array_string_item(TY_USHORT), array_string_item(TY_INT),
+    array_string_item(TY_UINT),   array_string_item(TY_LONG),
+    array_string_item(TY_ULONG),  array_string_item(TY_LLONG),
+    array_string_item(TY_ULLONG), array_string_item(TY_FLOAT),
+    array_string_item(TY_DOUBLE), array_string_item(TY_LDOUBLE),
+    array_string_item(TY_ENUM),   array_string_item(TY_PTR),
+    array_string_item(TY_FUNC),   array_string_item(TY_ARRAY),
+    array_string_item(TY_VLA),    array_string_item(TY_STRUCT),
+    array_string_item(TY_UNION),
 };
 
 #undef array_string_item

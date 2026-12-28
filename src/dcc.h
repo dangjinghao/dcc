@@ -105,9 +105,16 @@ typedef enum {
   TY_VOID,
   TY_BOOL,
   TY_CHAR,
+  TY_SCHAR,
+  TY_UCHAR,
   TY_SHORT,
+  TY_USHORT,
   TY_INT,
+  TY_UINT,
   TY_LONG,
+  TY_ULONG,
+  TY_LLONG,
+  TY_ULLONG,
   TY_FLOAT,
   TY_DOUBLE,
   TY_LDOUBLE,
@@ -128,11 +135,10 @@ typedef enum {
 
 struct Type {
   TypeKind kind;
-  int size;         // sizeof()
-  int align;        // alignment
-  bool is_unsigned; // unsigned or signed for integer type
-  bool is_atomic;   // _Atomic
-  Type *origin;     // type compatibility check
+  int size;       // sizeof()
+  int align;      // alignment
+  bool is_atomic; // _Atomic
+  Type *origin;   // type compatibility check
 
   // chibicc:
   // Pointer-to or array-of type. We intentionally use the same member
@@ -187,20 +193,24 @@ extern Type *ty_void;
 extern Type *ty_bool;
 
 extern Type *ty_char;
-extern Type *ty_short;
-extern Type *ty_int;
-extern Type *ty_long;
-
+extern Type *ty_schar;
 extern Type *ty_uchar;
+
+extern Type *ty_short;
 extern Type *ty_ushort;
+extern Type *ty_int;
 extern Type *ty_uint;
+extern Type *ty_long;
 extern Type *ty_ulong;
+extern Type *ty_llong;
+extern Type *ty_ullong;
 
 extern Type *ty_float;
 extern Type *ty_double;
 extern Type *ty_ldouble;
 
 bool is_integer(Type *ty);
+bool is_unsigned(Type *ty);
 bool is_flonum(Type *ty);
 bool is_numeric(Type *ty);
 bool is_agg_type(Type *ty);
