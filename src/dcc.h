@@ -143,38 +143,38 @@ typedef enum {
 } FuncKind;
 
 struct Type {
-  TypeKind kind;
-  int size;  // sizeof()
-  int align; // alignment
-  int quals; // QUAL_* bitmask
+  TypeKind kind : 16;
+  unsigned quals : 16;
+  // Explicit alignment override, checked before Record->align so typedef
+  // copies of struct/union types can carry an independent override;
+  // 0 means natural alignment.
+  int align_override;
 
-  // chibicc:
-  // Pointer-to or array-of type. We intentionally use the same member
-  // to represent pointer/array duality in C.
-  //
-  // In many contexts in which a pointer is expected, we examine this
-  // member instead of "kind" member to determine whether a type is a
-  // pointer or not. That means in many contexts "array of T" is
-  // naturally handled as if it were "pointer to T", as required by
-  // the C spec.
-  Type *base;
-
+  // Only the member selected by `kind` is live.
   union {
     struct {
-      // array/VLA
-      int array_len;
-      Node *vla_len;
-      Obj *vla_size;
-    };
+      Type *base;
+    } ptr;
     struct {
-      // func
-      Type *return_ty;
+      Type *elem;
+      int len;
+    } array;
+    struct {
+      Type *elem;
+      Node *len;
+      Obj *size;
+    } vla;
+    struct {
+      Type *ret;
       Type **params;
-      int param_count;
-      FuncKind func_kind;
-    };
-    Record *record;        // struct/union definition
-    EnumType *enumeration; // enum definition
+      int count;
+      FuncKind kind;
+    } func;
+    struct {
+      Type *value;
+    } atomic;
+    Record *record;
+    EnumType *enumeration;
   };
 };
 

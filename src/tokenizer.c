@@ -903,7 +903,7 @@ static void reencode_string_literal(Token *tok, Type *basety) {
 // concatenate the group into its first token.
 static void join_string_literal_group(Token *group, int count) {
   StringKind kind = STR_NONE;
-  Type *basety = group[0].literal->ty->base;
+  Type *basety = group[0].literal->ty->array.elem;
 
   for (int i = 0; i < count; i++) {
     StringKind k = getStringKind(&group[i]);
@@ -912,7 +912,7 @@ static void join_string_literal_group(Token *group, int count) {
 
     if (kind == STR_NONE) {
       kind = k;
-      basety = group[i].literal->ty->base;
+      basety = group[i].literal->ty->array.elem;
     } else if (kind != k) {
       error_tok(&group[i],
                 "unsupported non-standard concatenation of string literals");
@@ -921,16 +921,16 @@ static void join_string_literal_group(Token *group, int count) {
 
   if (type_size(basety) > 1) {
     for (int i = 0; i < count; i++) {
-      if (type_size(group[i].literal->ty->base) == 1)
+      if (type_size(group[i].literal->ty->array.elem) == 1)
         reencode_string_literal(&group[i], basety);
     }
   }
 
-  Type *base = group[0].literal->ty->base;
+  Type *base = group[0].literal->ty->array.elem;
   int base_size = type_size(base);
-  int len = group[0].literal->ty->array_len;
+  int len = group[0].literal->ty->array.len;
   for (int i = 1; i < count; i++)
-    len += group[i].literal->ty->array_len - 1;
+    len += group[i].literal->ty->array.len - 1;
 
   char *buf = calloc(len, base_size);
   int offset = 0;

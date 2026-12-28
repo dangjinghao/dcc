@@ -10,12 +10,15 @@
 // types. Derived kinds keep zero entries and are never queried here.
 typedef struct {
   Type ty;
+  int size;
+  int align;
   int rank;
   bool is_unsigned;
 } BasicType;
 
 #define BASIC_TYPE(k, sz, al, r, u)                                            \
-  [k] = {{.kind = k, .size = sz, .align = al}, r, u}
+  [k] = {                                                                      \
+      .ty = {.kind = k}, .size = sz, .align = al, .rank = r, .is_unsigned = u}
 
 static BasicType basic_types[TY_ATOMIC + 1] = {
     BASIC_TYPE(TY_VOID, 1, 1, 0, false),
@@ -35,6 +38,9 @@ static BasicType basic_types[TY_ATOMIC + 1] = {
     BASIC_TYPE(TY_DOUBLE, 8, 8, 0, false),
     BASIC_TYPE(TY_LDOUBLE, 16, 16, 0, false),
     BASIC_TYPE(TY_ENUM, 4, 4, 4, false),
+    // x86-64 System V LP64 pointer width, independent of the host.
+    // is_unsigned still special-cases TY_PTR to preserve backend behavior.
+    BASIC_TYPE(TY_PTR, 8, 8, 0, false),
 };
 
 #undef BASIC_TYPE
@@ -61,18 +67,14 @@ Type *ty_float = &basic_types[TY_FLOAT].ty;
 Type *ty_double = &basic_types[TY_DOUBLE].ty;
 Type *ty_ldouble = &basic_types[TY_LDOUBLE].ty;
 
-static Type *new_type(TypeKind kind, int size, int align) {
+static Type *new_type(TypeKind kind) {
   Type *ty = calloc(1, sizeof(Type));
   ty->kind = kind;
   if (kind == TY_STRUCT || kind == TY_UNION) {
     ty->record = calloc(1, sizeof(Record));
-    ty->record->size = size;
-    ty->record->align = align;
-  } else {
-    ty->size = size;
-    ty->align = align;
-    if (kind == TY_ENUM)
-      ty->enumeration = calloc(1, sizeof(EnumType));
+    ty->record->align = alignof(struct {});
+  } else if (kind == TY_ENUM) {
+    ty->enumeration = calloc(1, sizeof(EnumType));
   }
   return ty;
 }
@@ -81,13 +83,24 @@ bool is_atomic_type(Type *ty) { return ty && ty->kind == TY_ATOMIC; }
 
 Type *unwrap_atomic(Type *ty) {
   while (ty && ty->kind == TY_ATOMIC)
-    ty = ty->base;
+    ty = ty->atomic.value;
   return ty;
 }
 
 Type *type_base(Type *ty) {
   ty = unwrap_atomic(ty);
-  return ty ? ty->base : NULL;
+  if (!ty)
+    return NULL;
+  switch (ty->kind) {
+  case TY_PTR:
+    return ty->ptr.base;
+  case TY_ARRAY:
+    return ty->array.elem;
+  case TY_VLA:
+    return ty->vla.elem;
+  default:
+    return NULL;
+  }
 }
 
 bool is_integer(Type *ty) {
@@ -128,44 +141,64 @@ bool is_large_agg_type(Type *ty) {
   return type_size(ty) > 16;
 }
 
+static Type *enum_integer_type(Type *ty) {
+  return ty->enumeration && ty->enumeration->integer_ty
+             ? ty->enumeration->integer_ty
+             : ty_int;
+}
+
 int type_size(Type *ty) {
   switch (ty->kind) {
+  case TY_ENUM:
+    return type_size(enum_integer_type(ty));
+  case TY_FUNC:
+    return 1;
   case TY_ARRAY: {
-    if (ty->array_len < 0)
+    if (ty->array.len < 0)
       return -1;
-    int base = type_size(ty->base);
-    if (base < 0)
+    int elem = type_size(ty->array.elem);
+    if (elem < 0)
       return -1;
-    return base * ty->array_len;
+    return elem * ty->array.len;
   }
   case TY_VLA:
     return -1;
   case TY_STRUCT:
   case TY_UNION:
     return ty->record->size;
+  case TY_ATOMIC:
+    return type_size(ty->atomic.value);
   default:
-    return ty->size;
+    return basic_types[ty->kind].size;
   }
 }
 
 int type_align(Type *ty) {
-  switch (ty->kind) {
-  case TY_ARRAY:
-  case TY_VLA:
-    return type_align(ty->base);
-  case TY_STRUCT:
-  case TY_UNION:
+  if (ty->align_override)
+    return ty->align_override;
+  if (ty->kind == TY_STRUCT || ty->kind == TY_UNION)
     return ty->record->align;
+  switch (ty->kind) {
+  case TY_ENUM:
+    return type_align(enum_integer_type(ty));
+  case TY_FUNC:
+    return 1;
+  case TY_ARRAY:
+    return type_align(ty->array.elem);
+  case TY_VLA:
+    return type_align(ty->vla.elem);
+  case TY_ATOMIC:
+    return type_align(ty->atomic.value);
   default:
-    return ty->align;
+    return basic_types[ty->kind].align;
   }
 }
 
 void type_set_align(Type *ty, int align) {
-  if (is_agg_type(ty))
+  if (ty->kind == TY_STRUCT || ty->kind == TY_UNION)
     ty->record->align = align;
   else
-    ty->align = align;
+    ty->align_override = align;
 }
 
 Type *unqualified_type(Type *ty) {
@@ -198,7 +231,7 @@ static Record *canonical_record(Record *record) {
 }
 
 static int top_quals(Type *ty) {
-  return ty->kind == TY_ATOMIC ? ty->base->quals : ty->quals;
+  return ty->kind == TY_ATOMIC ? ty->atomic.value->quals : ty->quals;
 }
 
 static bool is_compatible_impl(Type *t1, Type *t2, bool ignore_top_quals) {
@@ -220,7 +253,7 @@ static bool is_compatible_impl(Type *t1, Type *t2, bool ignore_top_quals) {
     if (t1->kind != TY_ATOMIC || t2->kind != TY_ATOMIC)
       return false;
     // The wrapped type already contributes the atomic type's top-level quals.
-    return is_compatible_impl(t1->base, t2->base, true);
+    return is_compatible_impl(t1->atomic.value, t2->atomic.value, true);
   }
 
   if (t1->kind != t2->kind)
@@ -245,40 +278,40 @@ static bool is_compatible_impl(Type *t1, Type *t2, bool ignore_top_quals) {
   case TY_LDOUBLE:
     return true;
   case TY_PTR:
-    return is_compatible_impl(t1->base, t2->base, false);
+    return is_compatible_impl(t1->ptr.base, t2->ptr.base, false);
   case TY_FUNC: {
-    if (!is_compatible_impl(t1->return_ty, t2->return_ty, false))
+    if (!is_compatible_impl(t1->func.ret, t2->func.ret, false))
       return false;
-    if (t1->func_kind != t2->func_kind) {
+    if (t1->func.kind != t2->func.kind) {
       // A prototype is compatible with no prototype only when non-variadic
       // and all parameters survive default argument promotion.
-      if (t1->func_kind != FUNC_NO_PROTO && t2->func_kind != FUNC_NO_PROTO)
+      if (t1->func.kind != FUNC_NO_PROTO && t2->func.kind != FUNC_NO_PROTO)
         return false;
-      Type *proto = t1->func_kind == FUNC_NO_PROTO ? t2 : t1;
-      if (proto->func_kind == FUNC_VARIADIC)
+      Type *proto = t1->func.kind == FUNC_NO_PROTO ? t2 : t1;
+      if (proto->func.kind == FUNC_VARIADIC)
         return false;
-      for (int i = 0; i < proto->param_count; i++) {
-        Type *param = unqualified_type(proto->params[i]);
+      for (int i = 0; i < proto->func.count; i++) {
+        Type *param = unqualified_type(proto->func.params[i]);
         if (param->kind == TY_FLOAT ||
             type_integer_promotion(param)->kind != param->kind)
           return false;
       }
       return true;
     }
-    if (t1->param_count != t2->param_count)
+    if (t1->func.count != t2->func.count)
       return false;
-    for (int i = 0; i < t1->param_count; i++) {
+    for (int i = 0; i < t1->func.count; i++) {
       // Parameter top-level qualifiers do not affect function compatibility.
-      if (!is_compatible_impl(t1->params[i], t2->params[i], true))
+      if (!is_compatible_impl(t1->func.params[i], t2->func.params[i], true))
         return false;
     }
     return true;
   }
   case TY_ARRAY: {
-    if (!is_compatible_impl(t1->base, t2->base, ignore_top_quals))
+    if (!is_compatible_impl(t1->array.elem, t2->array.elem, ignore_top_quals))
       return false;
-    return t1->array_len < 0 || t2->array_len < 0 ||
-           t1->array_len == t2->array_len;
+    return t1->array.len < 0 || t2->array.len < 0 ||
+           t1->array.len == t2->array.len;
   }
   case TY_ENUM:
     return t1->enumeration == t2->enumeration;
@@ -311,23 +344,33 @@ Type *copy_type(Type *ty) {
 Type *qualify_type(Type *ty, int quals) {
   if (!quals)
     return ty;
-  if (ty->kind == TY_ATOMIC) {
-    Type *base = qualify_type(ty->base, quals);
-    if (base == ty->base)
+  switch (ty->kind) {
+  case TY_ATOMIC: {
+    Type *value = qualify_type(ty->atomic.value, quals);
+    if (value == ty->atomic.value)
       return ty;
     Type *ret = copy_type(ty);
-    ret->base = base;
-    ret->size = type_size(base);
-    ret->align = type_align(base);
+    ret->atomic.value = value;
     return ret;
   }
-  if (ty->kind == TY_ARRAY || ty->kind == TY_VLA) {
-    Type *base = qualify_type(ty->base, quals);
-    if (base == ty->base)
+  case TY_ARRAY: {
+    Type *elem = qualify_type(ty->array.elem, quals);
+    if (elem == ty->array.elem)
       return ty;
     Type *ret = copy_type(ty);
-    ret->base = base;
+    ret->array.elem = elem;
     return ret;
+  }
+  case TY_VLA: {
+    Type *elem = qualify_type(ty->vla.elem, quals);
+    if (elem == ty->vla.elem)
+      return ty;
+    Type *ret = copy_type(ty);
+    ret->vla.elem = elem;
+    return ret;
+  }
+  default:
+    break;
   }
   if ((ty->quals & quals) == quals)
     return ty;
@@ -337,48 +380,47 @@ Type *qualify_type(Type *ty, int quals) {
 }
 
 Type *atomic_of(Type *base) {
-  Type *ty = new_type(TY_ATOMIC, type_size(base), type_align(base));
-  ty->base = base;
+  Type *ty = new_type(TY_ATOMIC);
+  ty->atomic.value = base;
   return ty;
 }
 
 Type *pointer_to(Type *base) {
-  Type *ty = new_type(TY_PTR, sizeof(void *), alignof(void *));
-  ty->base = base;
+  Type *ty = new_type(TY_PTR);
+  ty->ptr.base = base;
   return ty;
 }
 
 Type *func_type(Type *ret_ty, Type **params, int param_count,
                 FuncKind func_kind) {
-  Type *ty = new_type(TY_FUNC, 1, 1);
-  ty->return_ty = ret_ty;
-  ty->params = params;
-  ty->param_count = param_count;
-  ty->func_kind = func_kind;
+  Type *ty = new_type(TY_FUNC);
+  ty->func.ret = ret_ty;
+  ty->func.params = params;
+  ty->func.count = param_count;
+  ty->func.kind = func_kind;
   return ty;
 }
 
 Type *array_of(Type *base, int len) {
-  Type *ty = new_type(TY_ARRAY, 0, 0);
-  ty->base = base;
-  ty->array_len = len;
+  Type *ty = new_type(TY_ARRAY);
+  ty->array.elem = base;
+  ty->array.len = len;
   return ty;
 }
 
 Type *vla_of(Type *base, Node *len) {
-  Type *ty = new_type(TY_VLA, 0, 0);
-  ty->base = base;
-  ty->vla_len = len;
+  Type *ty = new_type(TY_VLA);
+  ty->vla.elem = base;
+  ty->vla.len = len;
   return ty;
 }
 
 Type *enum_type(void) {
   // Treat enum as int (simplified; standard allows larger underlying types)
-  return new_type(TY_ENUM, basic_types[TY_ENUM].ty.size,
-                  basic_types[TY_ENUM].ty.align);
+  return new_type(TY_ENUM);
 }
 
-Type *struct_type(void) { return new_type(TY_STRUCT, 0, alignof(struct {})); }
+Type *struct_type(void) { return new_type(TY_STRUCT); }
 
 Type *struct_full_type2(size_t nmem, Type **members, int *members_attr_align) {
   Type *ty = struct_type();
@@ -473,8 +515,7 @@ static Type *type_usual_arithmetic_conversion(Type *t1, Type *t2) {
   // The signed type has higher rank. It wins only when it can represent all
   // values of the unsigned type; on LP64 long long and unsigned long have
   // equal width, so their mixed result is unsigned long long.
-  if (basic_types[signed_ty->kind].ty.size >
-      basic_types[unsigned_ty->kind].ty.size)
+  if (basic_types[signed_ty->kind].size > basic_types[unsigned_ty->kind].size)
     return signed_ty;
   return unsigned_type_for(signed_ty);
 }
@@ -507,7 +548,7 @@ Type *type_decay(Type *ty) {
   // it's not good to decay VLA because there are some code
   // need VLA node data, e.g. sizeof(<VLA>)
   if (ty->kind == TY_ARRAY) {
-    Type *nt = pointer_to(ty->base);
+    Type *nt = pointer_to(ty->array.elem);
     if (ty->quals)
       nt = qualify_type(nt, ty->quals);
     return nt;
@@ -533,19 +574,45 @@ static bool is_pointer_type(Type *ty) {
 }
 
 static int type_top_cvr(Type *ty) {
-  while (ty->kind == TY_ATOMIC || ty->kind == TY_ARRAY || ty->kind == TY_VLA)
-    ty = ty->base;
+  while (ty->kind == TY_ATOMIC || ty->kind == TY_ARRAY || ty->kind == TY_VLA) {
+    if (ty->kind == TY_ATOMIC)
+      ty = ty->atomic.value;
+    else if (ty->kind == TY_ARRAY)
+      ty = ty->array.elem;
+    else
+      ty = ty->vla.elem;
+  }
   return ty->quals;
 }
 
 static Type *strip_top_cvr(Type *ty) {
-  if (ty->kind == TY_ATOMIC || ty->kind == TY_ARRAY || ty->kind == TY_VLA) {
-    Type *base = strip_top_cvr(ty->base);
-    if (base == ty->base)
+  switch (ty->kind) {
+  case TY_ATOMIC: {
+    Type *value = strip_top_cvr(ty->atomic.value);
+    if (value == ty->atomic.value)
       return ty;
     Type *ret = copy_type(ty);
-    ret->base = base;
+    ret->atomic.value = value;
     return ret;
+  }
+  case TY_ARRAY: {
+    Type *elem = strip_top_cvr(ty->array.elem);
+    if (elem == ty->array.elem)
+      return ty;
+    Type *ret = copy_type(ty);
+    ret->array.elem = elem;
+    return ret;
+  }
+  case TY_VLA: {
+    Type *elem = strip_top_cvr(ty->vla.elem);
+    if (elem == ty->vla.elem)
+      return ty;
+    Type *ret = copy_type(ty);
+    ret->vla.elem = elem;
+    return ret;
+  }
+  default:
+    break;
   }
   if (!ty->quals)
     return ty;
@@ -678,7 +745,7 @@ static void add_type2(Node *node) {
     return;
   }
   case ND_FUNCALL:
-    node->ty = node->func_ty->return_ty;
+    node->ty = node->func_ty->func.ret;
     return;
   // logic operation (always return int)
   case ND_NOT:
@@ -724,8 +791,8 @@ static void add_type2(Node *node) {
     // C11 6.5.15p6: both operands are pointers
     else if (is_pointer_type(node->then->ty) &&
              is_pointer_type(node->_else->ty)) {
-      Type *t_base = type_base(node->then->ty);
-      Type *e_base = type_base(node->_else->ty);
+      Type *t_base = unwrap_atomic(node->then->ty)->ptr.base;
+      Type *e_base = unwrap_atomic(node->_else->ty)->ptr.base;
       bool t_void = unwrap_atomic(t_base)->kind == TY_VOID;
       bool e_void = unwrap_atomic(e_base)->kind == TY_VOID;
       int quals = type_top_cvr(t_base) | type_top_cvr(e_base);
@@ -764,7 +831,7 @@ static void add_type2(Node *node) {
     return;
   case ND_ADDR: {
     Type *lhs_ty = unwrap_atomic(node->lhs->ty);
-    if (lhs_ty->kind == TY_PTR && lhs_ty->base->kind == TY_FUNC) {
+    if (lhs_ty->kind == TY_PTR && lhs_ty->ptr.base->kind == TY_FUNC) {
       // in previous, we decay the lhs,if there is a function , it will become a
       // function pointer, we just need to return this
       node->ty = node->lhs->ty;
@@ -812,7 +879,7 @@ static void add_type2(Node *node) {
   case ND_EXCH:
     if (!is_pointer_type(node->lhs->ty))
       error_tok(node->lhs->tok, "pointer expected");
-    node->ty = type_base(node->lhs->ty);
+    node->ty = unwrap_atomic(node->lhs->ty)->ptr.base;
     return;
   case ND_ALLOCA:
     node->ty = pointer_to(ty_void);

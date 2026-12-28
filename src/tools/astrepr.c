@@ -461,23 +461,30 @@ static void write_type(ReprCtx *ctx, Type *ty) {
   childlist_init(&cl, ctx->out);
 
   // The declaration fields are overlaid in a union; read only by kind.
-  if ((ty->kind == TY_PTR || ty->kind == TY_ARRAY || ty->kind == TY_VLA ||
-       ty->kind == TY_ATOMIC) &&
-      ty->base) {
+  Type *base = NULL;
+  if (ty->kind == TY_PTR)
+    base = ty->ptr.base;
+  else if (ty->kind == TY_ARRAY)
+    base = ty->array.elem;
+  else if (ty->kind == TY_VLA)
+    base = ty->vla.elem;
+  else if (ty->kind == TY_ATOMIC)
+    base = ty->atomic.value;
+  if (base) {
     childlist_add_start(&cl);
-    write_type(ctx, ty->base);
+    write_type(ctx, base);
   }
   if (ty->kind == TY_FUNC) {
-    if (ty->return_ty) {
+    if (ty->func.ret) {
       childlist_add_start(&cl);
-      write_type(ctx, ty->return_ty);
+      write_type(ctx, ty->func.ret);
     }
-    if (ty->param_count > 0) {
+    if (ty->func.count > 0) {
       childlist_add_start(&cl);
       fprintf(ctx->out, "{\"name\":\"params\"");
       ChildList pl;
       childlist_init(&pl, ctx->out);
-      write_type_array(ctx, &pl, ty->params, ty->param_count);
+      write_type_array(ctx, &pl, ty->func.params, ty->func.count);
       childlist_close(&pl);
       fprintf(ctx->out, "}");
     }
@@ -492,13 +499,13 @@ static void write_type(ReprCtx *ctx, Type *ty) {
     fprintf(ctx->out, "}");
   }
   if (ty->kind == TY_VLA) {
-    if (ty->vla_len) {
+    if (ty->vla.len) {
       childlist_add_start(&cl);
-      write_node(ctx, ty->vla_len);
+      write_node(ctx, ty->vla.len);
     }
-    if (ty->vla_size) {
+    if (ty->vla.size) {
       childlist_add_start(&cl);
-      write_obj(ctx, ty->vla_size);
+      write_obj(ctx, ty->vla.size);
     }
   }
 

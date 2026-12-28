@@ -222,7 +222,7 @@ static void parse_typedef(Parser *p, Type *basety);
 static void parse_gvar_decl(Parser *p, VarAttr *attr, Declarator *decl,
                             bool is_global);
 static bool parse_func_decl(Parser *p, VarAttr *attr, Declarator *decl);
-static void attribute_list(Parser *p, Type *ty);
+static void attribute_list(Parser *p, Type *ty, bool record_definition);
 static void parse_asm_label(Parser *p, Obj *fn);
 
 static int align_down(int n, int align) {
@@ -395,7 +395,7 @@ static Linkage linkage_for_decl(Parser *p, Token *name, VarAttr *attr,
 
 // f() without a prototype has no prototype parameter list.
 static bool is_no_proto_func(Type *ty) {
-  return ty->kind == TY_FUNC && ty->func_kind == FUNC_NO_PROTO;
+  return ty->kind == TY_FUNC && ty->func.kind == FUNC_NO_PROTO;
 }
 
 // Reuse is_compatible for declarations, keeping old-style f() compatible
@@ -406,7 +406,7 @@ static bool is_compatible_decl(Type *t1, Type *t2, bool t1_def, bool t2_def) {
       return false;
     bool t1_no_proto = is_no_proto_func(t1);
     Type *proto = t1_no_proto ? t2 : t1;
-    if (proto->param_count > 0 && (t1_no_proto ? t1_def : t2_def))
+    if (proto->func.count > 0 && (t1_no_proto ? t1_def : t2_def))
       return false;
     return is_compatible(t1, t2);
   }
@@ -418,9 +418,9 @@ static Type *merge_decl_type(Type *old_ty, Type *new_ty) {
   if (old_ty->kind != TY_ARRAY || new_ty->kind != TY_ARRAY)
     return old_ty;
 
-  Type *base = merge_decl_type(old_ty->base, new_ty->base);
-  int len = old_ty->array_len >= 0 ? old_ty->array_len : new_ty->array_len;
-  if (base == old_ty->base && len == old_ty->array_len)
+  Type *base = merge_decl_type(old_ty->array.elem, new_ty->array.elem);
+  int len = old_ty->array.len >= 0 ? old_ty->array.len : new_ty->array.len;
+  if (base == old_ty->array.elem && len == old_ty->array.len)
     return old_ty;
   return array_of(base, len);
 }
@@ -439,9 +439,9 @@ static Initializer *new_initializer(Type *ty, bool is_flexible) {
       return init;
     }
 
-    init->children = calloc(ty->array_len, sizeof(Initializer *));
-    for (int i = 0; i < ty->array_len; i++)
-      init->children[i] = new_initializer(ty->base, false);
+    init->children = calloc(ty->array.len, sizeof(Initializer *));
+    for (int i = 0; i < ty->array.len; i++)
+      init->children[i] = new_initializer(ty->array.elem, false);
     return init;
   }
 
@@ -473,9 +473,9 @@ static Initializer *new_initializer(Type *ty, bool is_flexible) {
 static Initializer *new_string_literal_initializer(Type *ty, char *lit,
                                                    Token *tok) {
   Initializer *init = new_initializer(ty, false);
-  size_t len = ty->array_len;
+  size_t len = ty->array.len;
   assert(len);
-  switch (type_size(init->ty->base)) {
+  switch (type_size(init->ty->array.elem)) {
   case 1: {
     char *str = lit;
     for (size_t i = 0; i < len; i++)
@@ -627,7 +627,7 @@ static Type *declspec(Parser *p, VarAttr *attr) {
     Token *tok = peek(p);
 
     if (tok->kind == TK___ATTRIBUTE__) {
-      attribute_list(p, copy_type(ty));
+      attribute_list(p, copy_type(ty), false);
       continue;
     }
 
@@ -864,7 +864,8 @@ static Declarator func_params(Parser *p, Type *ty) {
     Type *ty2 = declspec(p, NULL);
     Declarator param = declarator(p, ty2);
     if (check(p, TK___ATTRIBUTE__)) {
-      attribute_list(p, param.ty);
+      param.ty = copy_type(param.ty);
+      attribute_list(p, param.ty, false);
       continue;
     }
 
@@ -1112,20 +1113,34 @@ static Type *typeof_specifier(Parser *p) {
 
 // Generate code for computing a VLA size.
 static void compute_vla_size(Parser *p, Node *seq, Type *ty, Token *tok) {
-  if (ty->base)
-    compute_vla_size(p, seq, ty->base, tok);
-  if (ty->kind != TY_VLA)
+  switch (ty->kind) {
+  case TY_PTR:
+    compute_vla_size(p, seq, ty->ptr.base, tok);
     return;
+  case TY_ARRAY:
+    compute_vla_size(p, seq, ty->array.elem, tok);
+    return;
+  case TY_ATOMIC:
+    compute_vla_size(p, seq, ty->atomic.value, tok);
+    return;
+  case TY_VLA:
+    break;
+  default:
+    return;
+  }
+
+  Type *elem = ty->vla.elem;
+  compute_vla_size(p, seq, elem, tok);
 
   Node *base_sz;
-  if (ty->base->kind == TY_VLA)
-    base_sz = new_var_node(ty->base->vla_size, tok);
+  if (elem->kind == TY_VLA)
+    base_sz = new_var_node(elem->vla.size, tok);
   else
-    base_sz = new_num(type_size(ty->base), tok);
+    base_sz = new_num(type_size(elem), tok);
 
-  ty->vla_size = new_lvar(p, "", ty_ulong);
-  Node *expr = new_binary(ND_ASSIGN, new_var_node(ty->vla_size, tok),
-                          new_binary(ND_MUL, ty->vla_len, base_sz, tok), tok);
+  ty->vla.size = new_lvar(p, "", ty_ulong);
+  Node *expr = new_binary(ND_ASSIGN, new_var_node(ty->vla.size, tok),
+                          new_binary(ND_MUL, ty->vla.len, base_sz, tok), tok);
   seq_add_node(seq, expr);
 }
 
@@ -1133,12 +1148,12 @@ static Node *sizeof_type(Parser *p, Type *ty, Token *tok) {
   if (ty->kind != TY_VLA)
     return new_ulong(type_size(ty), tok);
 
-  if (ty->vla_size)
-    return new_var_node(ty->vla_size, tok);
+  if (ty->vla.size)
+    return new_var_node(ty->vla.size, tok);
 
   Node *seq = new_seq(tok);
   compute_vla_size(p, seq, ty, tok);
-  Node *rhs = new_var_node(ty->vla_size, tok);
+  Node *rhs = new_var_node(ty->vla.size, tok);
   seq_add_node(seq, rhs);
   return seq;
 }
@@ -1156,7 +1171,8 @@ static void after_declaration(Parser *p, Obj *var) {
       parse_asm_label(p, var);
       continue;
     } else if (check(p, TK___ATTRIBUTE__)) {
-      attribute_list(p, var->ty);
+      var->ty = copy_type(var->ty);
+      attribute_list(p, var->ty, false);
       continue;
     }
     break;
@@ -1238,7 +1254,7 @@ static Node *declaration(Parser *p, Type *basety, VarAttr *attr,
       after_declaration(p, var);
       Token *name_tok = decl.name;
       Node *expr = new_binary(ND_ASSIGN, new_vla_ptr(var, name_tok),
-                              new_alloca(new_var_node(ty->vla_size, name_tok)),
+                              new_alloca(new_var_node(ty->vla.size, name_tok)),
                               name_tok);
       cur = cur->next = new_unary(ND_EXPR_STMT, expr, name_tok);
       continue;
@@ -1281,11 +1297,11 @@ static void string_initializer(Parser *p, Initializer *init) {
   Token *tok = peek(p);
   if (init->is_flexible)
     *init = *new_initializer(
-        array_of(init->ty->base, tok->literal->ty->array_len), false);
+        array_of(init->ty->array.elem, tok->literal->ty->array.len), false);
 
-  int len = MIN(init->ty->array_len, tok->literal->ty->array_len);
+  int len = MIN(init->ty->array.len, tok->literal->ty->array.len);
 
-  switch (type_size(init->ty->base)) {
+  switch (type_size(init->ty->array.elem)) {
   case 1: {
     char *str = tok->literal->str;
     for (int i = 0; i < len; i++)
@@ -1339,12 +1355,12 @@ static void string_initializer(Parser *p, Initializer *init) {
 static void array_designator(Parser *p, Type *ty, int *begin, int *end) {
   advance(p);
   *begin = const_expr(p);
-  if (*begin >= ty->array_len)
+  if (*begin >= ty->array.len)
     error_tok(peek(p), "array designator index exceeds array bounds");
 
   if (consume(p, TK_ELLIPSIS)) {
     *end = const_expr(p);
-    if (*end >= ty->array_len)
+    if (*end >= ty->array.len)
       error_tok(peek(p), "array designator index exceeds array bounds");
     if (*end < *begin)
       error_tok(peek(p), "array designator range [%d, %d] is empty", *begin,
@@ -1430,7 +1446,7 @@ static void designation(Parser *p, Initializer *init) {
 static int count_array_init_elements(Parser *p, Type *ty) {
   Token *start = peek(p);
   bool first = true;
-  Initializer *dummy = new_initializer(ty->base, true);
+  Initializer *dummy = new_initializer(ty->array.elem, true);
 
   int i = 0, max = 0;
 
@@ -1463,14 +1479,14 @@ static void array_initializer1(Parser *p, Initializer *init) {
 
   if (init->is_flexible) {
     int len = count_array_init_elements(p, init->ty);
-    *init = *new_initializer(array_of(init->ty->base, len), false);
+    *init = *new_initializer(array_of(init->ty->array.elem, len), false);
   }
 
   bool first = true;
 
   if (init->is_flexible) {
     int len = count_array_init_elements(p, init->ty);
-    *init = *new_initializer(array_of(init->ty->base, len), false);
+    *init = *new_initializer(array_of(init->ty->array.elem, len), false);
   }
 
   for (int i = 0; !consume_end(p); i++) {
@@ -1491,7 +1507,7 @@ static void array_initializer1(Parser *p, Initializer *init) {
       continue;
     }
 
-    if (i < init->ty->array_len)
+    if (i < init->ty->array.len)
       initializer2(p, init->children[i]);
     else
       skip_excess_element(p);
@@ -1502,10 +1518,10 @@ static void array_initializer1(Parser *p, Initializer *init) {
 static void array_initializer2(Parser *p, Initializer *init, int i) {
   if (init->is_flexible) {
     int len = count_array_init_elements(p, init->ty);
-    *init = *new_initializer(array_of(init->ty->base, len), false);
+    *init = *new_initializer(array_of(init->ty->array.elem, len), false);
   }
 
-  for (; i < init->ty->array_len && !is_end(p); i++) {
+  for (; i < init->ty->array.len && !is_end(p); i++) {
     Token *start = peek(p);
     if (i > 0)
       expect(p, TK_COMMA);
@@ -1688,8 +1704,8 @@ static Type *copy_struct_type(Type *ty) {
 static Initializer *initializer(Parser *p, Type *ty, Type **new_ty) {
   Initializer *init = new_initializer(ty, true);
 
-  if (ty->kind == TY_ARRAY && is_char_type(ty->base) && check(p, TK_LBRACE) &&
-      lookahead(p, 1)->kind == TK_STR) {
+  if (ty->kind == TY_ARRAY && is_char_type(ty->array.elem) &&
+      check(p, TK_LBRACE) && lookahead(p, 1)->kind == TK_STR) {
     // special string initializer: char v[] = { "str" }; -> char v[] = "str";
     advance(p);
     string_initializer(p, init);
@@ -1735,9 +1751,9 @@ static Node *init_desg_expr(InitDesg *desg, Token *tok) {
 static void create_lvar_init(Node *seq, Initializer *init, Type *ty,
                              InitDesg *desg, Token *tok) {
   if (ty->kind == TY_ARRAY) {
-    for (int i = 0; i < ty->array_len; i++) {
+    for (int i = 0; i < ty->array.len; i++) {
       InitDesg desg2 = {desg, i};
-      create_lvar_init(seq, init->children[i], ty->base, &desg2, tok);
+      create_lvar_init(seq, init->children[i], ty->array.elem, &desg2, tok);
     }
     return;
   }
@@ -1854,7 +1870,7 @@ static Node *asm_stmt(Parser *p) {
 
   expect(p, TK_LPAREN);
   Token *str = peek(p);
-  if (!check(p, TK_STR) || !is_char_type(str->literal->ty->base))
+  if (!check(p, TK_STR) || !is_char_type(str->literal->ty->array.elem))
     error_tok(str, "expected string literal");
   node->asm_str = str->literal->str;
   advance(p);
@@ -1919,7 +1935,7 @@ static Node *stmt(Parser *p) {
     expect(p, TK_SEMICOLON);
 
     add_type(exp, false);
-    Type *ty = p->fn->obj->ty->return_ty;
+    Type *ty = p->fn->obj->ty->func.ret;
     if (ty->kind != TY_STRUCT && ty->kind != TY_UNION)
       exp = new_cast(exp, ty);
 
@@ -2721,7 +2737,7 @@ static Node *size_or_align_of_node(Node *node, bool is_sizeof, Token *tok) {
   add_type(node, true);
   if (is_sizeof) {
     if (node->ty->kind == TY_VLA)
-      return new_var_node(node->ty->vla_size, tok);
+      return new_var_node(node->ty->vla.size, tok);
     return new_ulong(type_size(node->ty), tok);
   }
   return new_ulong(type_align(node->ty), tok);
@@ -2825,7 +2841,7 @@ static Node *parse_prefix(Parser *p, bool allow_cast) {
 
 static void check_complete_member(Token *tok, Type *ty) {
   while (ty->kind == TY_ARRAY)
-    ty = ty->base;
+    ty = ty->array.elem;
   if (is_agg_type(ty) && ty->record->state != RECORD_COMPLETE)
     error_tok(tok, "field has incomplete type");
 }
@@ -2864,7 +2880,7 @@ static void struct_members(Parser *p, Type *ty) {
       mem->ty = decl.ty;
       check_complete_member(decl.name ? decl.name : start, mem->ty);
       if (check(p, TK___ATTRIBUTE__)) {
-        attribute_list(p, ty);
+        attribute_list(p, ty, true);
       }
       mem->name = decl.name;
       mem->idx = idx++;
@@ -2882,8 +2898,8 @@ static void struct_members(Parser *p, Type *ty) {
   // If the last element is an array of incomplete type, it's
   // called a "flexible array member". It should behave as if
   // if were a zero-sized array.
-  if (cur != &head && cur->ty->kind == TY_ARRAY && cur->ty->array_len < 0) {
-    cur->ty = array_of(cur->ty->base, 0);
+  if (cur != &head && cur->ty->kind == TY_ARRAY && cur->ty->array.len < 0) {
+    cur->ty = array_of(cur->ty->array.elem, 0);
     ty->record->is_flexible = true;
   }
 
@@ -2892,7 +2908,7 @@ static void struct_members(Parser *p, Type *ty) {
 }
 
 // attribute = ("__attribute__" "(" "(" "packed" ")" ")")*
-static void attribute_list(Parser *p, Type *ty) {
+static void attribute_list(Parser *p, Type *ty, bool record_definition) {
   while (consume(p, TK___ATTRIBUTE__)) {
     expect(p, TK_LPAREN);
     expect(p, TK_LPAREN);
@@ -2905,15 +2921,19 @@ static void attribute_list(Parser *p, Type *ty) {
       first = false;
 
       if (consume_text(p, "packed") || consume_text(p, "__packed__")) {
-        if (is_agg_type(ty))
+        if (record_definition && is_agg_type(ty))
           ty->record->is_packed = true;
         continue;
       }
 
       if (consume_text(p, "aligned") || consume_text(p, "__aligned__")) {
         if (consume(p, TK_LPAREN)) {
-          type_set_align(ty, const_expr(p));
+          int align = const_expr(p);
           expect(p, TK_RPAREN);
+          if (record_definition)
+            type_set_align(ty, align);
+          else
+            ty->align_override = align;
         }
         continue;
       }
@@ -3046,7 +3066,7 @@ static Type *struct_union_decl(Parser *p, TypeKind kind, bool *defined) {
   if (check(p, TK___ATTRIBUTE__)) {
     ty = new_agg_type(kind);
     default_align = type_align(ty);
-    attribute_list(p, ty);
+    attribute_list(p, ty, true);
   }
 
   // Read a tag.
@@ -3103,7 +3123,7 @@ static Type *struct_union_decl(Parser *p, TypeKind kind, bool *defined) {
   // Construct a struct object.
   struct_members(p, ty);
   if (check(p, TK___ATTRIBUTE__)) {
-    attribute_list(p, ty);
+    attribute_list(p, ty, true);
   }
 
   *defined = true;
@@ -3279,10 +3299,10 @@ static Node *funcall(Parser *p, Node *fn) {
 
   Type *fn_ty = unwrap_atomic(fn->ty);
   assert(fn_ty->kind != TY_FUNC);
-  if (fn_ty->kind != TY_PTR || fn_ty->base->kind != TY_FUNC)
+  if (fn_ty->kind != TY_PTR || fn_ty->ptr.base->kind != TY_FUNC)
     error_tok(fn->tok, "not a function");
 
-  Type *ty = fn_ty->base;
+  Type *ty = fn_ty->ptr.base;
 
   Node head = {};
   Node *cur = &head;
@@ -3295,11 +3315,11 @@ static Node *funcall(Parser *p, Node *fn) {
     Node *arg = assign(p);
     add_type(arg, false);
 
-    if (arg_idx >= ty->param_count && ty->func_kind == FUNC_FIXED)
+    if (arg_idx >= ty->func.count && ty->func.kind == FUNC_FIXED)
       error_tok(peek(p), "too many arguments");
 
-    if (arg_idx < ty->param_count) {
-      Type *param_ty = ty->params[arg_idx];
+    if (arg_idx < ty->func.count) {
+      Type *param_ty = ty->func.params[arg_idx];
       if (param_ty->kind != TY_STRUCT && param_ty->kind != TY_UNION)
         arg = new_cast(arg, param_ty);
     } else if (arg->ty->kind == TY_FLOAT) {
@@ -3315,14 +3335,14 @@ static Node *funcall(Parser *p, Node *fn) {
     cur = cur->next = arg;
   }
 
-  if (arg_idx < ty->param_count)
+  if (arg_idx < ty->func.count)
     error_tok(peek(p), "too few arguments");
 
   Token *rparen = expect(p, TK_RPAREN);
 
   Node *node = new_unary(ND_FUNCALL, fn, rparen);
   node->func_ty = ty;
-  node->ty = ty->return_ty;
+  node->ty = ty->func.ret;
   node->args = head.next;
 
   return node;
@@ -3579,19 +3599,20 @@ static void parse_typedef(Parser *p, Type *basety) {
     if (!decl.name)
       error_tok(decl.name_pos, "typedef name omitted");
     if (check(p, TK___ATTRIBUTE__)) {
-      attribute_list(p, decl.ty);
+      decl.ty = copy_type(decl.ty);
+      attribute_list(p, decl.ty, false);
     }
     push_scope(p, get_ident(decl.name))->type_def = decl.ty;
   }
 }
 
 static void create_param_lvars(Parser *p, Type *fty, ParamDeclArray *params) {
-  assert(fty->param_count == params->len);
-  for (int i = 0; i < fty->param_count; i++) {
+  assert(fty->func.count == params->len);
+  for (int i = 0; i < fty->func.count; i++) {
     ParamDecl *param = &params->data[i];
     if (!param->name)
       error_tok(param->name_pos, "parameter name omitted");
-    new_lvar(p, get_ident(param->name), fty->params[i]);
+    new_lvar(p, get_ident(param->name), fty->func.params[i]);
   }
 }
 
@@ -3745,8 +3766,8 @@ static bool parse_func_decl(Parser *p, VarAttr *attr, Declarator *decl) {
   FunctionContext *prev_fn = p->fn;
   p->fn = &fn_ctx;
   enter_scope(p);
-  if (is_large_agg_type(fty->return_ty))
-    new_lvar(p, "", pointer_to(fty->return_ty));
+  if (is_large_agg_type(fty->func.ret))
+    new_lvar(p, "", pointer_to(fty->func.ret));
   create_param_lvars(p, fty, &decl->params);
   func->param_count = func->locals.len;
   expect(p, TK_LBRACE);
@@ -3775,8 +3796,8 @@ static void finalize_tentative_definitions(TranslationUnit *tu) {
     Type *ty = var->ty;
     // Only external tentative arrays with a missing bound are completed.
     if (var->linkage == LINK_EXTERNAL && ty->kind == TY_ARRAY &&
-        ty->array_len < 0) {
-      var->ty = array_of(ty->base, 1);
+        ty->array.len < 0) {
+      var->ty = array_of(ty->array.elem, 1);
       ty = var->ty;
     }
 

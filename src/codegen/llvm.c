@@ -124,6 +124,7 @@ static LLVMValueRef gen_stmt(Node *node);
 
 // Returns true if the struct type has any bitfield member.
 static bool is_struct_bitfield(Type *ty) {
+  ty = unwrap_atomic(ty);
   for (Member *m = ty->record->members; m; m = m->next)
     if (m->is_bitfield)
       return true;
@@ -133,6 +134,7 @@ static bool is_struct_bitfield(Type *ty) {
 enum { CLASS_INT = 0, CLASS_SSE = 1 };
 
 static int eightbyte_class(Type *ty, int start_offset) {
+  ty = unwrap_atomic(ty);
   bool has_int = false, has_sse = false;
   for (Member *m = ty->record->members; m; m = m->next) {
     int begin = m->offset < start_offset ? start_offset : m->offset;
@@ -143,7 +145,7 @@ static int eightbyte_class(Type *ty, int start_offset) {
       continue;
     Type *mt = m->ty;
     while (mt->kind == TY_ARRAY)
-      mt = mt->base;
+      mt = mt->array.elem;
     mt = unwrap_atomic(mt);
     if (is_flonum(mt))
       has_sse = true;
@@ -164,6 +166,7 @@ static int eightbyte_class(Type *ty, int start_offset) {
 }
 
 static int eightbyte_data_size(Type *ty, int start_offset) {
+  ty = unwrap_atomic(ty);
   int bytes = 0;
   for (Member *m = ty->record->members; m; m = m->next) {
     int begin = m->offset < start_offset ? start_offset : m->offset;
@@ -177,11 +180,12 @@ static int eightbyte_data_size(Type *ty, int start_offset) {
 }
 
 static LLVMTypeRef sse_eightbyte_type(Type *ty, int start_offset) {
+  ty = unwrap_atomic(ty);
   int sse_bytes = 0;
   for (Member *m = ty->record->members; m; m = m->next) {
     Type *mt = m->ty;
     while (mt->kind == TY_ARRAY)
-      mt = mt->base;
+      mt = mt->array.elem;
     mt = unwrap_atomic(mt);
     int offset = m->offset, size = type_size(m->ty);
     int begin = offset < start_offset ? start_offset : offset;
@@ -255,7 +259,7 @@ static char *get_var_real_name(Obj *var) { return var->asm_label ?: var->name; }
 
 static LLVMTypeRef type_convert(Type *ty) {
   if (ty->kind == TY_ATOMIC)
-    return type_convert(ty->base);
+    return type_convert(ty->atomic.value);
   switch (ty->kind) {
   case TY_VOID:
     return LLVMVoidTypeInContext(C);
@@ -285,8 +289,8 @@ static LLVMTypeRef type_convert(Type *ty) {
   case TY_PTR:
     return LLVMPointerTypeInContext(C, 0);
   case TY_ARRAY: {
-    int repr_array_len = MAX(0, ty->array_len);
-    return LLVMArrayType2(type_convert(ty->base), repr_array_len);
+    int repr_array_len = MAX(0, ty->array.len);
+    return LLVMArrayType2(type_convert(ty->array.elem), repr_array_len);
   }
   case TY_STRUCT: {
     bool packed = ty->record->is_packed;
@@ -317,18 +321,18 @@ static LLVMTypeRef type_convert(Type *ty) {
     return r;
   }
   case TY_FUNC: {
-    size_t llvm_param_count = ty->param_count;
-    if (is_large_agg_type(ty->return_ty)) {
+    size_t llvm_param_count = ty->func.count;
+    if (is_large_agg_type(ty->func.ret)) {
       llvm_param_count++;
     }
     LLVMTypeRef *params = calloc(llvm_param_count, sizeof(LLVMTypeRef));
     {
       size_t params_idx = 0;
-      if (is_large_agg_type(ty->return_ty)) {
-        params[params_idx++] = type_convert(pointer_to(ty->return_ty));
+      if (is_large_agg_type(ty->func.ret)) {
+        params[params_idx++] = type_convert(pointer_to(ty->func.ret));
       }
-      for (int i = 0; i < ty->param_count; i++) {
-        Type *p = ty->params[i];
+      for (int i = 0; i < ty->func.count; i++) {
+        Type *p = ty->func.params[i];
         if (is_agg_type(p)) {
           if (is_large_agg_type(p)) {
             params[params_idx++] = type_convert(pointer_to(p));
@@ -345,15 +349,15 @@ static LLVMTypeRef type_convert(Type *ty) {
     }
 
     LLVMTypeRef ret_ty;
-    if (is_large_agg_type(ty->return_ty))
+    if (is_large_agg_type(ty->func.ret))
       ret_ty = LLVMVoidTypeInContext(C);
-    else if (needs_abi_coercion(ty->return_ty))
-      ret_ty = abi_coerce_arg_type(ty->return_ty);
+    else if (needs_abi_coercion(ty->func.ret))
+      ret_ty = abi_coerce_arg_type(ty->func.ret);
     else
-      ret_ty = type_convert(ty->return_ty);
+      ret_ty = type_convert(ty->func.ret);
     // Old-style f() has no prototype; keep the existing vararg ABI.
     bool is_variadic =
-        ty->func_kind == FUNC_VARIADIC || ty->func_kind == FUNC_NO_PROTO;
+        ty->func.kind == FUNC_VARIADIC || ty->func.kind == FUNC_NO_PROTO;
     LLVMTypeRef r =
         LLVMFunctionType(ret_ty, params, llvm_param_count, is_variadic);
     free(params);
@@ -372,7 +376,7 @@ static LLVMTypeRef type_convert(Type *ty) {
     return type_convert(max_ty);
   }
   case TY_VLA:
-    return type_convert(pointer_to(ty->base));
+    return type_convert(pointer_to(ty->vla.elem));
   default:
     break;
   }
@@ -417,6 +421,7 @@ static uint64_t read_buf(char *buf, int sz) {
 // or global variables) are skipped - they will be handled separately as
 // native LLVM constants by init_bitfield_struct_global.
 static void fill_bitfield_buf(Type *ty, Initializer *init, uint8_t *buf) {
+  ty = unwrap_atomic(ty);
   for (Member *m = ty->record->members; m; m = m->next) {
     Initializer *child = init->children[m->idx];
     if (!child)
@@ -475,7 +480,8 @@ static LLVMValueRef gen_scalar_reloc_init(Type *ty, Initializer *init) {
   assert(var_node->var);
   LLVMValueRef target_val = (LLVMValueRef)var_node->var->codegen_data;
   assert(target_val);
-  assert(ty->base);
+  assert(ty->kind == TY_PTR || ty->kind == TY_ARRAY || ty->kind == TY_VLA ||
+         ty->kind == TY_ATOMIC);
   LLVMValueRef byte_offset =
       LLVMConstInt(LLVMInt64TypeInContext(C), (uint64_t)eval_val, true);
   LLVMValueRef i8_ptr =
@@ -505,6 +511,7 @@ ARRAY_DEFINE(RelocArray, RelocEntry, reloc_array_push, 8)
 // outermost struct.
 static void collect_relocs_rec(Type *ty, Initializer *init, int base_offset,
                                RelocArray *relocs) {
+  ty = unwrap_atomic(ty);
   for (Member *m = ty->record->members; m; m = m->next) {
     Initializer *child = init->children[m->idx];
     if (!child || m->is_bitfield)
@@ -577,11 +584,12 @@ static LLVMValueRef init_global_data(Type *ty, Initializer *init) {
   LLVMValueRef init_val;
   Type *uty = unwrap_atomic(ty);
   if (uty->kind == TY_ARRAY) {
-    LLVMValueRef *cv_array = calloc(ty->array_len, sizeof(LLVMValueRef));
-    for (int i = 0; i < ty->array_len; i++) {
-      cv_array[i] = init_global_data(ty->base, init->children[i]);
+    LLVMValueRef *cv_array = calloc(uty->array.len, sizeof(LLVMValueRef));
+    for (int i = 0; i < uty->array.len; i++) {
+      cv_array[i] = init_global_data(uty->array.elem, init->children[i]);
     }
-    init_val = LLVMConstArray2(type_convert(ty->base), cv_array, ty->array_len);
+    init_val = LLVMConstArray2(type_convert(uty->array.elem), cv_array,
+                               uty->array.len);
     free(cv_array);
   } else if (uty->kind == TY_UNION) {
     Member *init_mem = init->mem;
@@ -603,10 +611,10 @@ static LLVMValueRef init_global_data(Type *ty, Initializer *init) {
       init_val = LLVMConstNull(type_convert(ty));
     }
   } else if (uty->kind == TY_STRUCT) {
-    if (is_struct_bitfield(ty)) {
-      init_val = init_bitfield_struct_global(ty, init);
+    if (is_struct_bitfield(uty)) {
+      init_val = init_bitfield_struct_global(uty, init);
     } else {
-      Member *members = ty->record->members;
+      Member *members = uty->record->members;
       size_t member_count = next_iter_count(members);
       LLVMValueRef *cv_array = calloc(member_count, sizeof(LLVMValueRef));
       size_t cv_array_idx = 0;
@@ -1033,18 +1041,19 @@ static LLVMValueRef gen_addr(Node *node) {
     return gen_addr(node->rhs);
   case ND_MEMBER: {
     LLVMValueRef ptr = gen_addr(node->lhs);
-    if (node->lhs->ty->kind == TY_UNION) {
+    Type *lhs_ty = unwrap_atomic(node->lhs->ty);
+    if (lhs_ty->kind == TY_UNION) {
       // union type doesn't need gep
       return ptr;
     }
-    if (is_struct_bitfield(node->lhs->ty)) {
+    if (is_struct_bitfield(lhs_ty)) {
       // return the bitfield starts byte address
       LLVMValueRef idx =
           LLVMConstInt(LLVMInt32TypeInContext(C), node->member->offset, false);
       return LLVMBuildGEP2(B, LLVMInt8TypeInContext(C), ptr, &idx, 1, "");
     }
-    return LLVMBuildStructGEP2(B, type_convert(node->lhs->ty), ptr,
-                               node->member->idx, "mem_GEP");
+    return LLVMBuildStructGEP2(B, type_convert(lhs_ty), ptr, node->member->idx,
+                               "mem_GEP");
   }
   case ND_FUNCALL:
     if (is_agg_type(node->ty)) {
@@ -1272,7 +1281,7 @@ static LLVMValueRef gen_expr_post_inc_dec(Node *node, bool is_inc) {
   Type *base_ty = unwrap_atomic(lhs_ty);
 
   if (base_ty->kind == TY_PTR) {
-    Type *pointee = base_ty->base;
+    Type *pointee = base_ty->ptr.base;
     if (is_atomic_type(lhs_ty)) {
       int64_t step = is_inc ? type_size(pointee) : -type_size(pointee);
       LLVMValueRef delta =
@@ -1400,13 +1409,13 @@ static LLVMValueRef gen_expr_funcall(Node *node) {
   // this format
   Type *F_ty = node->func_ty;
   size_t arg_count = next_iter_count(node->args);
-  if (is_large_agg_type(F_ty->return_ty)) {
+  if (is_large_agg_type(F_ty->func.ret)) {
     arg_count++;
   }
   LLVMValueRef *args = calloc(arg_count, sizeof(LLVMValueRef));
   size_t arg_idx = 0;
-  if (is_agg_type(F_ty->return_ty) && is_large_agg_type(F_ty->return_ty)) {
-    large_agg_ptr = llvm_build_alloca_at_entry(type_convert(F_ty->return_ty),
+  if (is_agg_type(F_ty->func.ret) && is_large_agg_type(F_ty->func.ret)) {
+    large_agg_ptr = llvm_build_alloca_at_entry(type_convert(F_ty->func.ret),
                                                "funcall_agg_ptr");
     // passed as first argument
     args[arg_idx++] = large_agg_ptr;
@@ -1420,7 +1429,7 @@ static LLVMValueRef gen_expr_funcall(Node *node) {
   }
 
   bool ret_void =
-      F_ty->return_ty->kind == TY_VOID || is_large_agg_type(F_ty->return_ty);
+      F_ty->func.ret->kind == TY_VOID || is_large_agg_type(F_ty->func.ret);
 
   LLVMValueRef r = LLVMBuildCall2(B, type_convert(F_ty), F, args, arg_count,
                                   ret_void ? "" : "funcall");
@@ -1429,10 +1438,10 @@ static LLVMValueRef gen_expr_funcall(Node *node) {
     unsigned byval_kind =
         LLVMGetEnumAttributeKindForName("byval", strlen("byval"));
     size_t attr_param_idx = 1;
-    if (is_large_agg_type(F_ty->return_ty))
+    if (is_large_agg_type(F_ty->func.ret))
       attr_param_idx++;
-    for (int i = 0; i < F_ty->param_count; i++) {
-      Type *p = F_ty->params[i];
+    for (int i = 0; i < F_ty->func.count; i++) {
+      Type *p = F_ty->func.params[i];
       if (is_large_agg_type(p)) {
         LLVMTypeRef actual_type = type_convert(p);
         LLVMAttributeRef byval_attr =
@@ -1441,10 +1450,10 @@ static LLVMValueRef gen_expr_funcall(Node *node) {
       }
       attr_param_idx++;
     }
-    if (is_large_agg_type(F_ty->return_ty)) {
+    if (is_large_agg_type(F_ty->func.ret)) {
       unsigned sret_kind =
           LLVMGetEnumAttributeKindForName("sret", strlen("sret"));
-      LLVMTypeRef ret_type = type_convert(F_ty->return_ty);
+      LLVMTypeRef ret_type = type_convert(F_ty->func.ret);
       LLVMAttributeRef sret_attr =
           LLVMCreateTypeAttribute(C, sret_kind, ret_type);
       LLVMAddCallSiteAttribute(r, 1, sret_attr);
@@ -1470,7 +1479,7 @@ static LLVMValueRef gen_expr_ptr_add(Node *node) {
     LLVMValueRef ptr = gen_expr(node->lhs);
     LLVMValueRef idx = gen_ptr_index(node->rhs);
     LLVMValueRef step =
-        load(lbase->vla_size->ty, (LLVMValueRef)lbase->vla_size->codegen_data);
+        load(lbase->vla.size->ty, (LLVMValueRef)lbase->vla.size->codegen_data);
     LLVMValueRef bytes = LLVMBuildMul(B, idx, step, "vla_add_bytes");
     return LLVMBuildGEP2(B, LLVMInt8TypeInContext(C), ptr, &bytes, 1,
                          "vla_add");
@@ -1487,7 +1496,7 @@ static LLVMValueRef gen_expr_ptr_sub(Node *node) {
     LLVMValueRef ptr = gen_expr(node->lhs);
     LLVMValueRef idx = gen_ptr_index(node->rhs);
     LLVMValueRef step =
-        load(lbase->vla_size->ty, (LLVMValueRef)lbase->vla_size->codegen_data);
+        load(lbase->vla.size->ty, (LLVMValueRef)lbase->vla.size->codegen_data);
     LLVMValueRef bytes = LLVMBuildMul(B, idx, step, "vla_sub_bytes");
     LLVMValueRef neg = LLVMBuildNeg(B, bytes, "vla_sub_neg");
     return LLVMBuildGEP2(B, LLVMInt8TypeInContext(C), ptr, &neg, 1, "vla_sub");
@@ -1579,8 +1588,8 @@ static LLVMValueRef gen_expr_sa_ptr_add(Node *node) {
   }
   LLVMValueRef val = load(lhs_ty, ptr);
   if (pointee->kind == TY_VLA) {
-    LLVMValueRef step = load(pointee->vla_size->ty,
-                             (LLVMValueRef)pointee->vla_size->codegen_data);
+    LLVMValueRef step = load(pointee->vla.size->ty,
+                             (LLVMValueRef)pointee->vla.size->codegen_data);
     LLVMValueRef bytes = LLVMBuildMul(B, rhs, step, "sa_vla_add_bytes");
     LLVMValueRef tmp_v = LLVMBuildGEP2(B, LLVMInt8TypeInContext(C), val, &bytes,
                                        1, "sa_vla_ptr_add");
@@ -1615,8 +1624,8 @@ static LLVMValueRef gen_expr_sa_ptr_sub(Node *node) {
   }
   LLVMValueRef val = load(lhs_ty, ptr);
   if (pointee->kind == TY_VLA) {
-    LLVMValueRef step = load(pointee->vla_size->ty,
-                             (LLVMValueRef)pointee->vla_size->codegen_data);
+    LLVMValueRef step = load(pointee->vla.size->ty,
+                             (LLVMValueRef)pointee->vla.size->codegen_data);
     LLVMValueRef bytes = LLVMBuildMul(B, rhs, step, "sa_vla_sub_bytes");
     LLVMValueRef neg = LLVMBuildNeg(B, bytes, "sa_vla_sub_neg");
     LLVMValueRef tmp_v = LLVMBuildGEP2(B, LLVMInt8TypeInContext(C), val, &neg,
@@ -1959,7 +1968,7 @@ static LLVMValueRef gen_expr_neg(Node *node) {
 static LLVMValueRef gen_expr_var(Node *node) {
   Type *var_ty = unwrap_atomic(node->var->ty);
   if (var_ty->kind == TY_VLA)
-    return load(pointer_to(var_ty->base), gen_addr(node));
+    return load(pointer_to(var_ty->vla.elem), gen_addr(node));
   if (node->var->ty->kind == TY_FUNC || node->var->ty->kind == TY_ARRAY)
     return gen_addr(node);
   return load(node->ty, gen_addr(node));
@@ -2000,7 +2009,7 @@ static LLVMValueRef gen_expr_assign(Node *node) {
   }
   if (node->lhs->kind == ND_VLA_PTR) {
     // Store the array address, not an element value; keep slot alignment.
-    store(pointer_to(node->lhs->ty->base), ptr, v);
+    store(pointer_to(node->lhs->ty->vla.elem), ptr, v);
     return v;
   }
   store(node->ty, ptr, v);
@@ -2521,12 +2530,12 @@ static bool is_function_agg_declare(Obj *var) {
     return false;
   }
 
-  if (is_agg_type(var->ty->return_ty)) {
+  if (is_agg_type(var->ty->func.ret)) {
     return true;
   }
 
-  for (int i = 0; i < var->ty->param_count; i++) {
-    if (is_agg_type(var->ty->params[i]))
+  for (int i = 0; i < var->ty->func.count; i++) {
+    if (is_agg_type(var->ty->func.params[i]))
       return true;
   }
   return false;
@@ -2544,17 +2553,17 @@ static LLVMValueRef declare_agg_function(Obj *var) {
   // attach 'byval' label
   LLVMAttributeIndex params_idx = 1;
 
-  if (is_large_agg_type(ty->return_ty)) {
+  if (is_large_agg_type(ty->func.ret)) {
     unsigned sret_kind =
         LLVMGetEnumAttributeKindForName("sret", strlen("sret"));
-    LLVMTypeRef ret_type = type_convert(ty->return_ty);
+    LLVMTypeRef ret_type = type_convert(ty->func.ret);
     LLVMAttributeRef sret_attr =
         LLVMCreateTypeAttribute(C, sret_kind, ret_type);
     LLVMAddAttributeAtIndex(func, params_idx++, sret_attr);
   }
 
-  for (int i = 0; i < ty->param_count; i++) {
-    Type *p = ty->params[i];
+  for (int i = 0; i < ty->func.count; i++) {
+    Type *p = ty->func.params[i];
     if (is_large_agg_type(p)) {
       unsigned kind_id = LLVMGetEnumAttributeKindForName("byval", 5);
       LLVMTypeRef actual_struct_type = type_convert(p);
@@ -2573,7 +2582,8 @@ static void codegen_alloca_function_local_argument(Function *fn) {
     Obj *p = fn->locals.data[i];
     LLVMValueRef arg_vr = NULL;
     LLVMValueRef arg = LLVMGetParam(F, i);
-    Type *alloc_ty = p->ty->kind == TY_VLA ? pointer_to(p->ty->base) : p->ty;
+    Type *alloc_ty =
+        p->ty->kind == TY_VLA ? pointer_to(p->ty->vla.elem) : p->ty;
     if (is_agg_type(p->ty)) {
       if (is_large_agg_type(p->ty)) {
         // gep arg only
@@ -2597,7 +2607,7 @@ static void alloca_function_local_variable(Function *fn) {
   for (int i = fn->param_count; i < fn->locals.len; i++) {
     Obj *local_var = fn->locals.data[i];
     Type *alloc_ty = local_var->ty->kind == TY_VLA
-                         ? pointer_to(local_var->ty->base)
+                         ? pointer_to(local_var->ty->vla.elem)
                          : local_var->ty;
     LLVMValueRef lv =
         llvm_build_alloca_at_entry(type_convert(alloc_ty), local_var->name);
@@ -2608,12 +2618,12 @@ static void alloca_function_local_variable(Function *fn) {
 static void build_function_default_return(Obj *var) {
   if (!LLVMGetBasicBlockTerminator(LLVMGetInsertBlock(B))) {
     // If there isn't any terminator(return) in the last BB, create a new one
-    if (var->ty->return_ty->kind == TY_VOID) {
+    if (var->ty->func.ret->kind == TY_VOID) {
       LLVMBuildRetVoid(B);
-    } else if (is_large_agg_type(var->ty->return_ty)) {
+    } else if (is_large_agg_type(var->ty->func.ret)) {
       LLVMBuildRetVoid(B);
     } else {
-      LLVMBuildRet(B, LLVMConstNull(type_convert(var->ty->return_ty)));
+      LLVMBuildRet(B, LLVMConstNull(type_convert(var->ty->func.ret)));
     }
   }
 }

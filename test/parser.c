@@ -77,20 +77,20 @@ int main(int argc, char **argv) {
   }
   check(f && f->kind == OBJ_FUNCTION, "missing function f");
   check(f->ty->kind == TY_FUNC, "f type kind mismatch");
-  check(f->ty->func_kind == FUNC_FIXED, "f should be a fixed prototype");
-  check(f->ty->param_count == 1, "f signature parameter count mismatch");
-  check(f->ty->params && f->ty->params[0] == ty_int,
+  check(f->ty->func.kind == FUNC_FIXED, "f should be a fixed prototype");
+  check(f->ty->func.count == 1, "f signature parameter count mismatch");
+  check(f->ty->func.params && f->ty->func.params[0] == ty_int,
         "f signature parameter type mismatch");
 
   check(g && g->kind == OBJ_FUNCTION, "missing function g");
   check(g->fn, "missing function definition data for g");
   check(g->fn->body, "g missing function body");
   check(g->ty->kind == TY_FUNC, "g type kind mismatch");
-  check(g->ty->func_kind == FUNC_FIXED, "g should be a fixed prototype");
-  check(g->ty->param_count == 1, "g signature parameter count mismatch");
-  check(g->ty->params && g->ty->params[0] == ty_int,
+  check(g->ty->func.kind == FUNC_FIXED, "g should be a fixed prototype");
+  check(g->ty->func.count == 1, "g signature parameter count mismatch");
+  check(g->ty->func.params && g->ty->func.params[0] == ty_int,
         "g signature parameter type mismatch");
-  check(g->fn->param_count == g->ty->param_count, "g parameter count mismatch");
+  check(g->fn->param_count == g->ty->func.count, "g parameter count mismatch");
   check(g->fn->locals.len > g->fn->param_count, "g missing local variables");
   check(g->fn->locals.data[0]->kind == OBJ_LOCAL, "g parameter kind mismatch");
   check(strcmp(g->fn->locals.data[0]->name, "n") == 0,
@@ -114,13 +114,12 @@ int main(int argc, char **argv) {
   check(comma->fn, "missing function definition data for comma");
   check(comma->fn->body, "comma missing function body");
   check(comma->ty->kind == TY_FUNC, "comma type kind mismatch");
-  check(comma->ty->func_kind == FUNC_FIXED,
+  check(comma->ty->func.kind == FUNC_FIXED,
         "comma should be a fixed prototype");
-  check(comma->ty->param_count == 3,
-        "comma signature parameter count mismatch");
-  check(comma->ty->params, "comma signature parameters missing");
+  check(comma->ty->func.count == 3, "comma signature parameter count mismatch");
+  check(comma->ty->func.params, "comma signature parameters missing");
   for (int i = 0; i < 3; i++)
-    check(comma->ty->params[i]->kind == TY_INT,
+    check(comma->ty->func.params[i]->kind == TY_INT,
           "comma signature parameter type mismatch");
   check(comma->fn->param_count == 3, "comma parameter count mismatch");
   const char *comma_params[] = {"a", "b", "c"};
@@ -143,27 +142,27 @@ int main(int argc, char **argv) {
 
   check(no_proto && no_proto->kind == OBJ_FUNCTION, "missing no_proto");
   check(no_proto->ty->kind == TY_FUNC, "no_proto type kind mismatch");
-  check(no_proto->ty->func_kind == FUNC_NO_PROTO,
+  check(no_proto->ty->func.kind == FUNC_NO_PROTO,
         "no_proto should have no prototype");
 
   check(fixed_zero && fixed_zero->kind == OBJ_FUNCTION, "missing fixed_zero");
   check(fixed_zero->ty->kind == TY_FUNC, "fixed_zero type kind mismatch");
-  check(fixed_zero->ty->func_kind == FUNC_FIXED,
+  check(fixed_zero->ty->func.kind == FUNC_FIXED,
         "fixed_zero should be a fixed prototype");
-  check(fixed_zero->ty->param_count == 0, "fixed_zero should take no params");
+  check(fixed_zero->ty->func.count == 0, "fixed_zero should take no params");
 
   check(variadic && variadic->kind == OBJ_FUNCTION, "missing variadic");
   check(variadic->ty->kind == TY_FUNC, "variadic type kind mismatch");
-  check(variadic->ty->func_kind == FUNC_VARIADIC,
+  check(variadic->ty->func.kind == FUNC_VARIADIC,
         "variadic should be variadic");
-  check(variadic->ty->param_count == 1, "variadic param count mismatch");
+  check(variadic->ty->func.count == 1, "variadic param count mismatch");
 
   check(ellipsis_only && ellipsis_only->kind == OBJ_FUNCTION,
         "missing ellipsis_only");
   check(ellipsis_only->ty->kind == TY_FUNC, "ellipsis_only type kind mismatch");
-  check(ellipsis_only->ty->func_kind == FUNC_VARIADIC,
+  check(ellipsis_only->ty->func.kind == FUNC_VARIADIC,
         "ellipsis_only should be variadic");
-  check(ellipsis_only->ty->param_count == 0,
+  check(ellipsis_only->ty->func.count == 0,
         "ellipsis_only param count mismatch");
   return 0;
 }
