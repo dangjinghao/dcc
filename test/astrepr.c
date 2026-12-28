@@ -51,3 +51,7 @@ void sem_shift(unsigned short x, unsigned long y) { x << y; }
 void sem_add_int(int x, int y) { x + y; }
 void sem_narrow_bitfield(struct SemBitfields *s) { +s->narrow; }
 void sem_wide_bitfield(struct SemBitfields *s) { +s->wide; }
+
+/* Pointer semantics probes. */
+void sem_ptr_diff(int *p, int *q) { p - q; }
+void sem_ptr_cmp(int *p, int *q) { p < q; }

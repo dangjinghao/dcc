@@ -339,5 +339,17 @@ int main(int argc, char **argv) {
   Node *wide = check_probe(tu1.globals, "sem_wide_bitfield");
   check(wide->category == VC_RVALUE && wide->ty && wide->ty->kind == TY_UINT,
         "32-bit unsigned bitfield should stay unsigned int");
+
+  Node *diff = check_probe(tu1.globals, "sem_ptr_diff");
+  check(diff->kind == ND_SUB && diff->ty && diff->ty->kind == TY_LONG,
+        "pointer difference should be ND_SUB with long result");
+  check(diff->lhs && diff->lhs->ty && diff->lhs->ty->kind == TY_PTR &&
+            diff->rhs && diff->rhs->ty && diff->rhs->ty->kind == TY_PTR,
+        "pointer difference operands should keep pointer types");
+  Node *cmp = check_probe(tu1.globals, "sem_ptr_cmp");
+  check(cmp->kind == ND_LT && cmp->lhs && cmp->lhs->ty &&
+            cmp->lhs->ty->kind == TY_PTR && cmp->rhs && cmp->rhs->ty &&
+            cmp->rhs->ty->kind == TY_PTR,
+        "pointer comparison operands should keep pointer types");
   return 0;
 }

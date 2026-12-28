@@ -670,12 +670,12 @@ static LLVMValueRef init_global_data(Type *ty, Initializer *init) {
         init_val = LLVMConstPtrToInt(target_val, type_convert(ty));
       }
     } else if (uty->kind == TY_PTR) {
-      init_val =
-          LLVMConstInt(LLVMInt64TypeInContext(C), eval_val, is_unsigned(ty));
+      // Pointer constants are address bit patterns, independent of is_unsigned.
+      init_val = LLVMConstInt(LLVMInt64TypeInContext(C), eval_val, false);
       init_val = LLVMBuildIntToPtr(B, init_val, llvm_ty, "");
     } else {
       // int family
-      init_val = LLVMConstInt(llvm_ty, eval_val, is_unsigned(ty));
+      init_val = LLVMConstInt(llvm_ty, eval_val, !is_unsigned(ty));
     }
   }
   return init_val;
@@ -979,6 +979,23 @@ static LLVMValueRef gen_ptr_index(Node *idx) {
   LLVMValueRef v = gen_expr(idx);
   return LLVMBuildIntCast2(B, v, LLVMInt64TypeInContext(C),
                            !is_unsigned(idx->ty), "ptr_idx");
+}
+
+// Return a pointer's element stride in bytes. VLA sizes are read from the
+// runtime size slot created by the parser.
+static LLVMValueRef gen_ptr_elem_size(Type *base) {
+  base = unwrap_atomic(base);
+  if (base->kind == TY_VLA)
+    return load(base->vla.size->ty, (LLVMValueRef)base->vla.size->codegen_data);
+  return LLVMConstInt(LLVMInt64TypeInContext(C), type_size(base), false);
+}
+
+// GNU void* and function pointer arithmetic steps by bytes via i8 GEPs.
+static LLVMTypeRef ptr_gep_elem_type(Type *base) {
+  base = unwrap_atomic(base);
+  if (base->kind == TY_VOID || base->kind == TY_FUNC)
+    return LLVMInt8TypeInContext(C);
+  return type_convert(base);
 }
 
 // Read a bitfield value from its storage unit. `ptr` points to the
@@ -1304,12 +1321,13 @@ static LLVMValueRef gen_expr_post_inc_dec(Node *node, bool is_inc) {
     }
     LLVMValueRef result = NULL;
     LLVMValueRef ptr2 = load(lhs_ty, ptr);
+    LLVMTypeRef gep_elem_ty = ptr_gep_elem_type(pointee);
     if (is_inc) {
       LLVMValueRef one = LLVMConstInt(LLVMInt64TypeInContext(C), 1, false);
-      result = LLVMBuildGEP2(B, type_convert(pointee), ptr2, &one, 1, "");
+      result = LLVMBuildGEP2(B, gep_elem_ty, ptr2, &one, 1, "");
     } else {
       LLVMValueRef neg_one = LLVMConstInt(LLVMInt64TypeInContext(C), -1, true);
-      result = LLVMBuildGEP2(B, type_convert(pointee), ptr2, &neg_one, 1, "");
+      result = LLVMBuildGEP2(B, gep_elem_ty, ptr2, &neg_one, 1, "");
     }
     store(lhs_ty, ptr, result);
     return ptr2;
@@ -1485,35 +1503,45 @@ static LLVMValueRef gen_expr_funcall(Node *node) {
 
 static LLVMValueRef gen_expr_ptr_add(Node *node) {
   Type *lbase = type_base(node->lhs->ty);
-  if (lbase->kind == TY_VLA) {
+  if (unwrap_atomic(lbase)->kind == TY_VLA) {
     LLVMValueRef ptr = gen_expr(node->lhs);
     LLVMValueRef idx = gen_ptr_index(node->rhs);
-    LLVMValueRef step =
-        load(lbase->vla.size->ty, (LLVMValueRef)lbase->vla.size->codegen_data);
+    LLVMValueRef step = gen_ptr_elem_size(lbase);
     LLVMValueRef bytes = LLVMBuildMul(B, idx, step, "vla_add_bytes");
     return LLVMBuildGEP2(B, LLVMInt8TypeInContext(C), ptr, &bytes, 1,
                          "vla_add");
   }
-  Type *pointee_ty = unwrap_atomic(lbase)->kind == TY_VOID ? ty_char : lbase;
   LLVMValueRef base = gen_expr(node->lhs);
   LLVMValueRef idx = gen_ptr_index(node->rhs);
-  return LLVMBuildGEP2(B, type_convert(pointee_ty), base, &idx, 1, "ptr_add");
+  return LLVMBuildGEP2(B, ptr_gep_elem_type(lbase), base, &idx, 1, "ptr_add");
+}
+
+static LLVMValueRef gen_expr_ptr_diff(Node *node) {
+  LLVMTypeRef i64 = LLVMInt64TypeInContext(C);
+  LLVMValueRef lhs = gen_expr(node->lhs);
+  LLVMValueRef rhs = gen_expr(node->rhs);
+  LLVMValueRef lhs_int = LLVMBuildPtrToInt(B, lhs, i64, "ptr_diff_lhs");
+  LLVMValueRef rhs_int = LLVMBuildPtrToInt(B, rhs, i64, "ptr_diff_rhs");
+  // Keep the byte difference signed so lhs < rhs yields a negative result.
+  LLVMValueRef bytes = LLVMBuildSub(B, lhs_int, rhs_int, "ptr_diff_bytes");
+  LLVMValueRef step = gen_ptr_elem_size(type_base(node->lhs->ty));
+  return LLVMBuildSDiv(B, bytes, step, "ptr_diff");
 }
 
 static LLVMValueRef gen_expr_ptr_sub(Node *node) {
+  if (type_base(node->rhs->ty))
+    return gen_expr_ptr_diff(node);
   Type *lbase = type_base(node->lhs->ty);
-  if (lbase->kind == TY_VLA) {
+  if (unwrap_atomic(lbase)->kind == TY_VLA) {
     LLVMValueRef ptr = gen_expr(node->lhs);
     LLVMValueRef idx = gen_ptr_index(node->rhs);
-    LLVMValueRef step =
-        load(lbase->vla.size->ty, (LLVMValueRef)lbase->vla.size->codegen_data);
+    LLVMValueRef step = gen_ptr_elem_size(lbase);
     LLVMValueRef bytes = LLVMBuildMul(B, idx, step, "vla_sub_bytes");
     LLVMValueRef neg = LLVMBuildNeg(B, bytes, "vla_sub_neg");
     return LLVMBuildGEP2(B, LLVMInt8TypeInContext(C), ptr, &neg, 1, "vla_sub");
   }
   LLVMValueRef neg = LLVMBuildNeg(B, gen_ptr_index(node->rhs), "ptr_sub_neg");
-  Type *pointee_ty = unwrap_atomic(lbase)->kind == TY_VOID ? ty_char : lbase;
-  return LLVMBuildGEP2(B, type_convert(pointee_ty), gen_expr(node->lhs), &neg,
+  return LLVMBuildGEP2(B, ptr_gep_elem_type(lbase), gen_expr(node->lhs), &neg,
                        1, "ptr_sub");
 }
 
@@ -1540,6 +1568,9 @@ static LLVMValueRef gen_expr_sub(Node *node) {
 static LLVMValueRef gen_expr_cmp(Node *node) {
   int fop = 0;
   int iop = 0;
+  // Pointers compare as unsigned addresses even though is_unsigned(pointer)
+  // is false; equality uses the plain direct icmp below.
+  bool lhs_is_pointer = unwrap_atomic(node->lhs->ty)->kind == TY_PTR;
   switch (node->kind) {
   case ND_EQ:
     fop = LLVMRealOEQ;
@@ -1552,14 +1583,14 @@ static LLVMValueRef gen_expr_cmp(Node *node) {
     break;
   case ND_LT:
     fop = LLVMRealOLT;
-    if (is_unsigned(node->lhs->ty))
+    if (lhs_is_pointer || is_unsigned(node->lhs->ty))
       iop = LLVMIntULT;
     else
       iop = LLVMIntSLT;
     break;
   case ND_LE:
     fop = LLVMRealOLE;
-    if (is_unsigned(node->lhs->ty))
+    if (lhs_is_pointer || is_unsigned(node->lhs->ty))
       iop = LLVMIntULE;
     else
       iop = LLVMIntSLE;
@@ -1597,19 +1628,16 @@ static LLVMValueRef gen_expr_sa_ptr_add(Node *node) {
                              "sa_atomic_ptr");
   }
   LLVMValueRef val = load(lhs_ty, ptr);
-  if (pointee->kind == TY_VLA) {
-    LLVMValueRef step = load(pointee->vla.size->ty,
-                             (LLVMValueRef)pointee->vla.size->codegen_data);
+  if (unwrap_atomic(pointee)->kind == TY_VLA) {
+    LLVMValueRef step = gen_ptr_elem_size(pointee);
     LLVMValueRef bytes = LLVMBuildMul(B, rhs, step, "sa_vla_add_bytes");
     LLVMValueRef tmp_v = LLVMBuildGEP2(B, LLVMInt8TypeInContext(C), val, &bytes,
                                        1, "sa_vla_ptr_add");
     store(lhs_ty, ptr, tmp_v);
     return load(node->ty, ptr);
   }
-  Type *pointee_ty =
-      unwrap_atomic(pointee)->kind == TY_VOID ? ty_char : pointee;
   LLVMValueRef tmp_v =
-      LLVMBuildGEP2(B, type_convert(pointee_ty), val, &rhs, 1, "sa_ptr_add");
+      LLVMBuildGEP2(B, ptr_gep_elem_type(pointee), val, &rhs, 1, "sa_ptr_add");
   store(lhs_ty, ptr, tmp_v);
   return load(node->ty, ptr);
 }
@@ -1633,9 +1661,8 @@ static LLVMValueRef gen_expr_sa_ptr_sub(Node *node) {
                              "sa_atomic_ptr");
   }
   LLVMValueRef val = load(lhs_ty, ptr);
-  if (pointee->kind == TY_VLA) {
-    LLVMValueRef step = load(pointee->vla.size->ty,
-                             (LLVMValueRef)pointee->vla.size->codegen_data);
+  if (unwrap_atomic(pointee)->kind == TY_VLA) {
+    LLVMValueRef step = gen_ptr_elem_size(pointee);
     LLVMValueRef bytes = LLVMBuildMul(B, rhs, step, "sa_vla_sub_bytes");
     LLVMValueRef neg = LLVMBuildNeg(B, bytes, "sa_vla_sub_neg");
     LLVMValueRef tmp_v = LLVMBuildGEP2(B, LLVMInt8TypeInContext(C), val, &neg,
@@ -1644,10 +1671,8 @@ static LLVMValueRef gen_expr_sa_ptr_sub(Node *node) {
     return load(node->ty, ptr);
   }
   LLVMValueRef neg = LLVMBuildNeg(B, rhs, "sa_ptr_sub_neg");
-  Type *pointee_ty =
-      unwrap_atomic(pointee)->kind == TY_VOID ? ty_char : pointee;
-  LLVMValueRef tmp_v = LLVMBuildGEP2(B, type_convert(pointee_ty), val,
-                                     &(LLVMValueRef){neg}, 1, "sa_ptr_sub");
+  LLVMValueRef tmp_v =
+      LLVMBuildGEP2(B, ptr_gep_elem_type(pointee), val, &neg, 1, "sa_ptr_sub");
   store(lhs_ty, ptr, tmp_v);
   return load(node->ty, ptr);
 }

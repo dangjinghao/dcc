@@ -39,7 +39,6 @@ static BasicType basic_types[TY_ATOMIC + 1] = {
     BASIC_TYPE(TY_LDOUBLE, 16, 16, 0, false),
     BASIC_TYPE(TY_ENUM, 4, 4, 4, false),
     // x86-64 System V LP64 pointer width, independent of the host.
-    // is_unsigned still special-cases TY_PTR to preserve backend behavior.
     BASIC_TYPE(TY_PTR, 8, 8, 0, false),
 };
 
@@ -110,8 +109,6 @@ bool is_integer(Type *ty) {
 
 bool is_unsigned(Type *ty) {
   ty = unwrap_atomic(ty);
-  if (ty->kind == TY_PTR)
-    return true; // preserve the previous unsigned pointer backend behavior
   return basic_types[ty->kind].is_unsigned;
 }
 
@@ -692,15 +689,7 @@ Type *type_decay(Type *ty) {
   return ty;
 }
 
-static bool is_null_pointer_constant(Node *node) {
-  if (node->kind == ND_NUM)
-    return node->val == 0;
-  if (node->kind == ND_CAST)
-    return is_null_pointer_constant(node->lhs);
-  return false;
-}
-
-static bool is_pointer_type(Type *ty) {
+bool is_pointer_type(Type *ty) {
   ty = unwrap_atomic(ty);
   return ty && ty->kind == TY_PTR;
 }
@@ -794,16 +783,10 @@ static void add_type2(Node *node) {
     node->cond = new_cast(node->cond, ty_long);
     return;
   case ND_SA_ADD:
-  case ND_SA_SUB: {
-    if (type_base(node->lhs->ty)) {
-      if (unwrap_atomic(node->lhs->ty)->kind == TY_ARRAY)
-        error_tok(node->lhs->tok, "not an lvalue");
-      node->rhs = sema_value(node->rhs);
-      node->ty = node->lhs->ty;
+  case ND_SA_SUB:
+    if (sema_pointer_assign(node))
       return;
-    }
     // fallthrough for normal type
-  }
   case ND_ASSIGN:
   case ND_SA_MUL:
   case ND_SA_DIV:
@@ -833,20 +816,9 @@ static void add_type2(Node *node) {
   case ND_EQ:
   case ND_NE:
   case ND_LT:
-  case ND_LE: {
-    node->lhs = sema_value(node->lhs);
-    node->rhs = sema_value(node->rhs);
-    if (is_pointer_type(node->lhs->ty) || is_pointer_type(node->rhs->ty)) {
-      node->lhs = new_cast(node->lhs, ty_ulong);
-      node->rhs = new_cast(node->rhs, ty_ulong);
-    } else {
-      if (!is_numeric(node->lhs->ty) || !is_numeric(node->rhs->ty))
-        error_tok(node->tok, "invalid operands");
-      sema_usual_arith_conv(&node->lhs, &node->rhs);
-    }
-    node->ty = ty_int;
+  case ND_LE:
+    sema_comparison(node);
     return;
-  }
   // logic operation (always return int)
   case ND_NOT:
   case ND_LOGOR:

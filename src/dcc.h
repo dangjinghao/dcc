@@ -251,6 +251,7 @@ Type *unqualified_type(Type *ty);
 bool is_atomic_type(Type *ty);
 Type *unwrap_atomic(Type *ty);
 Type *type_base(Type *ty);
+bool is_pointer_type(Type *ty);
 Type *copy_type(Type *ty);
 Type *qualify_type(Type *ty, int quals);
 Type *atomic_of(Type *base);
@@ -522,12 +523,15 @@ Node *integer_promotion(Node *node);
 Node *sema_unary_plus(Node *node);
 Type *sema_usual_arith_conv(Node **lhs, Node **rhs);
 void sema_arithmetic(Node *node);
+bool sema_pointer_assign(Node *node);
+void sema_comparison(Node *node);
 
 //
 /// parser.c
 //
 
 void parse(TranslationUnit *tu);
+bool is_null_pointer_constant(Node *node);
 int64_t eval(Node *node);
 int64_t eval2(Node *node, Node **label_node);
 double eval_double(Node *node);

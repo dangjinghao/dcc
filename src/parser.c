@@ -210,9 +210,6 @@ static Node *parse_prefix(Parser *p, bool allow_cast);
 static Node *parse_postfix(Parser *p, Node *lhs, Token *tok);
 static Node *parse_unary(Parser *p);
 static Node *conditional(Parser *p);
-static Node *new_add(Node *lhs, Node *rhs, Token *tok, bool self_assign);
-static Node *new_sub(Parser *p, Node *lhs, Node *rhs, Token *tok,
-                     bool self_assign);
 static Member *get_struct_member(Type *ty, Token *tok);
 static Type *struct_decl(Parser *p);
 static Type *union_decl(Parser *p);
@@ -1714,7 +1711,7 @@ static Node *init_desg_expr(InitDesg *desg, Token *tok) {
 
   Node *lhs = init_desg_expr(desg->next, tok);
   Node *rhs = new_num(desg->idx, tok);
-  return new_unary(ND_DEREF, new_add(lhs, rhs, tok, false), tok);
+  return new_unary(ND_DEREF, new_binary(ND_ADD, lhs, rhs, tok), tok);
 }
 
 static void create_lvar_init(Node *seq, Initializer *init, Type *ty,
@@ -2196,6 +2193,25 @@ int64_t eval2(Node *node, Node **label_node) {
   case ND_SUB: {
     Type *base = type_base(node->lhs->ty);
     if (base) {
+      // Pointer subtraction yields an element count, not a byte offset.
+      if (type_base(node->rhs->ty)) {
+        Node *lhs_label = NULL;
+        Node *rhs_label = NULL;
+        int64_t lhs = eval2(node->lhs, label_node ? &lhs_label : NULL);
+        int64_t rhs = eval2(node->rhs, label_node ? &rhs_label : NULL);
+        int size = type_size(base);
+        if (size <= 0)
+          error_tok(node->tok, "not a compile-time constant");
+        if (label_node) {
+          if (lhs_label || rhs_label) {
+            if (!lhs_label || !rhs_label || lhs_label->kind != ND_VAR ||
+                rhs_label->kind != ND_VAR || lhs_label->var != rhs_label->var)
+              error_tok(node->tok, "not a compile-time constant");
+          }
+          *label_node = NULL;
+        }
+        return (lhs - rhs) / size;
+      }
       return eval2(node->lhs, label_node) - eval(node->rhs) * type_size(base);
     }
     return eval2(node->lhs, label_node) - eval(node->rhs);
@@ -2229,12 +2245,12 @@ int64_t eval2(Node *node, Node **label_node) {
   case ND_NE:
     return eval(node->lhs) != eval(node->rhs);
   case ND_LT:
-    if (is_unsigned(node->lhs->ty))
-      return (uint64_t)eval(node->lhs) < eval(node->rhs);
+    if (is_pointer_type(node->lhs->ty) || is_unsigned(node->lhs->ty))
+      return (uint64_t)eval(node->lhs) < (uint64_t)eval(node->rhs);
     return eval(node->lhs) < eval(node->rhs);
   case ND_LE:
-    if (is_unsigned(node->lhs->ty))
-      return (uint64_t)eval(node->lhs) <= eval(node->rhs);
+    if (is_pointer_type(node->lhs->ty) || is_unsigned(node->lhs->ty))
+      return (uint64_t)eval(node->lhs) <= (uint64_t)eval(node->rhs);
     return eval(node->lhs) <= eval(node->rhs);
   case ND_COND:
     return eval(node->cond) ? eval2(node->then, label_node)
@@ -2337,6 +2353,234 @@ static int64_t eval_lval_addr_offset(Node *node, Node **label_node) {
   }
 
   error_tok(node->tok, "invalid initializer");
+}
+
+// Normalize an integer value to the given integer type without host UB.
+static uint64_t convert_int_constant(Type *ty, uint64_t val) {
+  ty = unwrap_atomic(ty);
+  if (ty->kind == TY_BOOL)
+    return val != 0;
+  switch (type_size(ty)) {
+  case 1:
+    return is_unsigned(ty) ? (uint8_t)val : (uint64_t)(int64_t)(int8_t)val;
+  case 2:
+    return is_unsigned(ty) ? (uint16_t)val : (uint64_t)(int64_t)(int16_t)val;
+  case 4:
+    return is_unsigned(ty) ? (uint32_t)val : (uint64_t)(int64_t)(int32_t)val;
+  default:
+    return val;
+  }
+}
+
+static bool convert_float_constant(long double val, Type *ty, uint64_t *out) {
+  ty = unwrap_atomic(ty);
+  if (ty->kind == TY_BOOL) {
+    *out = val != 0;
+    return true;
+  }
+  if (val != val)
+    return false;
+  if (val >= 9223372036854775808.0L || val < -9223372036854775808.0L)
+    return false;
+  *out = convert_int_constant(ty, (uint64_t)(int64_t)val);
+  return true;
+}
+
+// Evaluate an integer constant expression without invoking UB on invalid
+// subexpressions. When out is NULL, only operand kinds are checked.
+static bool eval_const_int(Node *node, uint64_t *out) {
+  if (!node || !node->ty || !is_integer(node->ty))
+    return false;
+
+  if (node->kind == ND_NUM) {
+    if (out)
+      *out = convert_int_constant(node->ty, node->val);
+    return true;
+  }
+
+  if (node->kind == ND_CAST) {
+    if (!node->lhs)
+      return false;
+    // Allow a floating literal as the immediate operand of an integer cast.
+    if (node->lhs->kind == ND_NUM && node->lhs->ty && is_flonum(node->lhs->ty))
+      return !out || convert_float_constant(node->lhs->fval, node->ty, out);
+    uint64_t val;
+    if (!eval_const_int(node->lhs, out ? &val : NULL))
+      return false;
+    if (out)
+      *out = convert_int_constant(node->ty, val);
+    return true;
+  }
+
+  if (node->kind == ND_COND) {
+    if (!out)
+      return eval_const_int(node->cond, NULL) &&
+             eval_const_int(node->then, NULL) &&
+             eval_const_int(node->_else, NULL);
+    uint64_t cond, val;
+    if (!eval_const_int(node->cond, &cond))
+      return false;
+    Node *chosen = cond ? node->then : node->_else;
+    Node *other = cond ? node->_else : node->then;
+    if (!eval_const_int(other, NULL) || !eval_const_int(chosen, &val))
+      return false;
+    *out = convert_int_constant(node->ty, val);
+    return true;
+  }
+
+  if (node->kind == ND_LOGAND || node->kind == ND_LOGOR) {
+    if (!out)
+      return eval_const_int(node->lhs, NULL) && eval_const_int(node->rhs, NULL);
+    uint64_t lhs, rhs;
+    if (!eval_const_int(node->lhs, &lhs))
+      return false;
+    bool short_circuit = node->kind == ND_LOGAND ? lhs == 0 : lhs != 0;
+    bool result = node->kind == ND_LOGOR;
+    if (short_circuit) {
+      if (!eval_const_int(node->rhs, NULL))
+        return false;
+    } else if (!eval_const_int(node->rhs, &rhs)) {
+      return false;
+    } else {
+      result = rhs != 0;
+    }
+    *out = convert_int_constant(node->ty, result);
+    return true;
+  }
+
+  if (node->kind == ND_NEG || node->kind == ND_BITNOT || node->kind == ND_NOT) {
+    uint64_t val;
+    if (!eval_const_int(node->lhs, out ? &val : NULL))
+      return false;
+    if (!out)
+      return true;
+    if (node->kind == ND_NEG)
+      val = 0 - val;
+    else if (node->kind == ND_BITNOT)
+      val = ~val;
+    else
+      val = val == 0;
+    *out = convert_int_constant(node->ty, val);
+    return true;
+  }
+
+  switch (node->kind) {
+  case ND_ADD:
+  case ND_SUB:
+  case ND_MUL:
+  case ND_DIV:
+  case ND_MOD:
+  case ND_BITAND:
+  case ND_BITOR:
+  case ND_BITXOR:
+  case ND_SHL:
+  case ND_SHR:
+  case ND_EQ:
+  case ND_NE:
+  case ND_LT:
+  case ND_LE:
+    break;
+  default:
+    return false;
+  }
+
+  uint64_t lhs, rhs;
+  if (!eval_const_int(node->lhs, out ? &lhs : NULL) ||
+      !eval_const_int(node->rhs, out ? &rhs : NULL))
+    return false;
+  if (!out)
+    return true;
+
+  uint64_t val;
+  switch (node->kind) {
+  case ND_ADD:
+    val = lhs + rhs;
+    break;
+  case ND_SUB:
+    val = lhs - rhs;
+    break;
+  case ND_MUL:
+    val = lhs * rhs;
+    break;
+  case ND_BITAND:
+    val = lhs & rhs;
+    break;
+  case ND_BITOR:
+    val = lhs | rhs;
+    break;
+  case ND_BITXOR:
+    val = lhs ^ rhs;
+    break;
+  case ND_DIV:
+  case ND_MOD:
+    if (rhs == 0)
+      return false;
+    if (is_unsigned(node->ty)) {
+      val = node->kind == ND_DIV ? lhs / rhs : lhs % rhs;
+    } else {
+      int64_t a = (int64_t)lhs, b = (int64_t)rhs;
+      if (a == INT64_MIN && b == -1) {
+        if (node->kind == ND_DIV)
+          return false;
+        val = 0;
+      } else {
+        val = node->kind == ND_DIV ? (uint64_t)(a / b) : (uint64_t)(a % b);
+      }
+    }
+    break;
+  case ND_SHL:
+  case ND_SHR: {
+    int width = type_size(node->ty) * 8;
+    if (width <= 0 || rhs >= (uint64_t)width)
+      return false;
+    if (node->kind == ND_SHL) {
+      val = lhs << (unsigned)rhs;
+    } else if (is_unsigned(node->ty) || (int64_t)lhs >= 0 || rhs == 0) {
+      val = lhs >> (unsigned)rhs;
+    } else {
+      val = (lhs >> (unsigned)rhs) | (~(uint64_t)0 << (64 - (unsigned)rhs));
+    }
+    break;
+  }
+  case ND_EQ:
+  case ND_NE:
+    val = node->kind == ND_EQ ? lhs == rhs : lhs != rhs;
+    break;
+  case ND_LT:
+  case ND_LE:
+    if (is_unsigned(node->lhs->ty))
+      val = node->kind == ND_LT ? lhs < rhs : lhs <= rhs;
+    else {
+      int64_t a = (int64_t)lhs, b = (int64_t)rhs;
+      val = node->kind == ND_LT ? a < b : a <= b;
+    }
+    break;
+  }
+  *out = convert_int_constant(node->ty, val);
+  return true;
+}
+
+static bool is_unqualified_void_pointer(Type *ty) {
+  ty = unwrap_atomic(ty);
+  if (!ty || ty->kind != TY_PTR || ty->quals)
+    return false;
+  Type *base = unwrap_atomic(ty->ptr.base);
+  return base && base->kind == TY_VOID && base->quals == 0;
+}
+
+bool is_null_pointer_constant(Node *node) {
+  if (!node)
+    return false;
+  if (!node->ty)
+    add_type(node);
+
+  uint64_t val;
+  if (node->kind == ND_CAST && is_unqualified_void_pointer(node->ty))
+    return node->lhs && eval_const_int(node->lhs, &val) && val == 0;
+
+  if (!node->ty || !is_integer(node->ty))
+    return false;
+  return eval_const_int(node, &val) && val == 0;
 }
 
 static bool is_const_expr(Node *node) {
@@ -2452,99 +2696,6 @@ static Node *parse_conditional_rhs(Parser *p, Node *cond, Token *tok,
   return node;
 }
 
-// In C, `+` operator is overloaded to perform the pointer arithmetic.
-// If p is a pointer, p+n adds not n but sizeof(*p)*n to the value of p,
-// so that p+n points to the location n elements (not bytes) ahead of p.
-// In other words, we need to scale an integer value before adding to a
-// pointer value. This function takes care of the scaling.
-static Node *new_add(Node *lhs, Node *rhs, Token *tok, bool self_assign) {
-  if (self_assign)
-    add_type(lhs);
-  else
-    lhs = sema_value(lhs);
-  rhs = sema_value(rhs);
-
-  // num + num
-  if (is_numeric(lhs->ty) && is_numeric(rhs->ty)) {
-    NodeKind k = ND_ADD;
-    if (self_assign)
-      k = ND_SA_ADD;
-    return new_binary(k, lhs, rhs, tok);
-  }
-
-  Type *lbase = type_base(lhs->ty);
-  Type *rbase = type_base(rhs->ty);
-
-  // ptr + ptr
-  if (lbase && rbase)
-    error_tok(tok, "invalid operands");
-
-  // Canonicalize `num + ptr` to `ptr + num`.
-  if (!lbase && rbase) {
-    if (self_assign)
-      error_tok(tok, "it's not allowed to use <num> += <ptr>");
-    Node *tmp = lhs;
-    lhs = rhs;
-    rhs = tmp;
-  }
-
-  if (self_assign) {
-    // ptr += num
-    return new_binary(ND_SA_ADD, lhs, rhs, tok);
-  } else {
-    // ptr + num
-    return new_binary(ND_ADD, lhs, rhs, tok);
-  }
-}
-
-// Like `+`, `-` is overloaded for the pointer type.
-static Node *new_sub(Parser *p, Node *lhs, Node *rhs, Token *tok,
-                     bool self_assign) {
-  if (self_assign)
-    add_type(lhs);
-  else
-    lhs = sema_value(lhs);
-  rhs = sema_value(rhs);
-
-  // num - num
-  if (is_numeric(lhs->ty) && is_numeric(rhs->ty)) {
-    NodeKind k = ND_SUB;
-    if (self_assign)
-      k = ND_SA_SUB;
-    return new_binary(k, lhs, rhs, tok);
-  }
-
-  Type *lbase = type_base(lhs->ty);
-  Type *rbase = type_base(rhs->ty);
-
-  // ptr - num
-  if (lbase && is_integer(rhs->ty)) {
-    if (self_assign) {
-      return new_binary(ND_SA_SUB, lhs, rhs, tok);
-    }
-    return new_binary(ND_SUB, lhs, rhs, tok);
-  }
-
-  // ptr - ptr, which returns how many elements are between the two.
-  if (lbase && rbase) {
-    if (self_assign)
-      error_tok(tok, "it's not allowed to use <ptr> -= <ptr>");
-    // (long)(((ulong)ptr - (ulong)ptr) / <base-size>)
-    lhs = new_cast(lhs, ty_ulong);
-    rhs = new_cast(rhs, ty_ulong);
-    Node *node = new_binary(ND_SUB, lhs, rhs, tok);
-    node->ty = ty_long;
-    Node *base_size;
-    if (unwrap_atomic(lbase)->kind == TY_VLA)
-      base_size = new_cast(sizeof_type(p, lbase, tok), ty_long);
-    else
-      base_size = new_num(type_size(lbase), tok);
-    return new_binary(ND_DIV, node, base_size, tok);
-  }
-
-  error_tok(tok, "invalid operands");
-}
-
 // Left-associative operators use bp+1 on the right; right-associative
 // assignment and conditional reuse bp on the right. Postfix operators
 // share the same table and are parsed one step at a time in the loop.
@@ -2629,9 +2780,9 @@ static Node *parse_infix(Parser *p, Node *lhs, Token *tok, int min_bp) {
   case TK_ASSIGN:
     return new_binary(ND_ASSIGN, lhs, rhs, tok);
   case TK_PLUS_ASSIGN:
-    return new_add(lhs, rhs, tok, true);
+    return new_binary(ND_SA_ADD, lhs, rhs, tok);
   case TK_MINUS_ASSIGN:
-    return new_sub(p, lhs, rhs, tok, true);
+    return new_binary(ND_SA_SUB, lhs, rhs, tok);
   case TK_MUL_ASSIGN:
     return new_binary(ND_SA_MUL, lhs, rhs, tok);
   case TK_SLASH_ASSIGN:
@@ -2649,9 +2800,9 @@ static Node *parse_infix(Parser *p, Node *lhs, Token *tok, int min_bp) {
   case TK_SHR_ASSIGN:
     return new_binary(ND_SA_SHR, lhs, rhs, tok);
   case TK_PLUS:
-    return new_add(lhs, rhs, tok, false);
+    return new_binary(ND_ADD, lhs, rhs, tok);
   case TK_MINUS:
-    return new_sub(p, lhs, rhs, tok, false);
+    return new_binary(ND_SUB, lhs, rhs, tok);
   case TK_STAR:
     return new_binary(ND_MUL, lhs, rhs, tok);
   case TK_SLASH:
@@ -2749,6 +2900,14 @@ static Node *parse_prefix(Parser *p, bool allow_cast) {
     // type cast
     Node *node = new_explicit_cast(parse_expr(p, BP_PREFIX), ty);
     node->tok = start;
+    Type *base = type_base(ty);
+    if (is_pointer_type(ty) && base && base->kind == TY_VLA &&
+        !base->vla.size) {
+      Node *seq = new_seq(start);
+      compute_vla_size(p, seq, ty, start);
+      seq_add_node(seq, node);
+      return seq;
+    }
     return node;
   }
 
@@ -2794,13 +2953,13 @@ static Node *parse_prefix(Parser *p, bool allow_cast) {
   // Read ++i as i+=1
   if (tok->kind == TK_INC) {
     advance(p);
-    return new_add(parse_unary(p), new_num(1, tok), tok, true);
+    return new_binary(ND_SA_ADD, parse_unary(p), new_num(1, tok), tok);
   }
 
   // Read --i as i-=1
   if (tok->kind == TK_DEC) {
     advance(p);
-    return new_sub(p, parse_unary(p), new_num(1, tok), tok, true);
+    return new_binary(ND_SA_SUB, parse_unary(p), new_num(1, tok), tok);
   }
 
   // [GNU] labels-as-values
@@ -3253,7 +3412,7 @@ static Node *parse_postfix(Parser *p, Node *node, Token *tok) {
     // x[y] is short for *(x+y)
     Node *idx = expr(p);
     expect(p, TK_RBRACKET);
-    return new_unary(ND_DEREF, new_add(node, idx, tok, false), tok);
+    return new_unary(ND_DEREF, new_binary(ND_ADD, node, idx, tok), tok);
   }
   case TK_DOT: {
     Token *member = advance(p);

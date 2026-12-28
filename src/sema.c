@@ -123,17 +123,161 @@ static void sema_integer_binary_check(Node *lhs, Node *rhs) {
               "invalid operands to binary operator");
 }
 
+// Object types exclude functions and incomplete void.
+static bool is_object_type(Type *ty) {
+  ty = unwrap_atomic(ty);
+  return ty && ty->kind != TY_FUNC && ty->kind != TY_VOID;
+}
+
+static bool is_complete_object_type(Type *ty) {
+  ty = unwrap_atomic(ty);
+  if (!ty)
+    return false;
+  switch (ty->kind) {
+  case TY_VOID:
+  case TY_FUNC:
+    return false;
+  case TY_ARRAY:
+    return ty->array.len >= 0 && is_complete_object_type(ty->array.elem);
+  case TY_VLA:
+    return is_complete_object_type(ty->vla.elem);
+  case TY_STRUCT:
+  case TY_UNION:
+    return ty->record && ty->record->state == RECORD_COMPLETE;
+  default:
+    return true;
+  }
+}
+
+// Preserve GNU void* and function-pointer byte-wise arithmetic extensions.
+static bool is_pointer_arithmetic_base(Type *ty) {
+  ty = unwrap_atomic(ty);
+  if (!ty)
+    return false;
+  if (ty->kind == TY_VOID || ty->kind == TY_FUNC)
+    return true;
+  return is_complete_object_type(ty);
+}
+
+static Node *sema_pointer_offset(Node *ptr, Node *offset, Token *tok) {
+  if (!is_pointer_arithmetic_base(type_base(ptr->ty)))
+    error_tok(tok, "invalid pointer arithmetic: incomplete pointer type");
+  if (!is_integer(offset->ty))
+    error_tok(tok, "invalid pointer arithmetic: integer offset required");
+  return integer_promotion(offset);
+}
+
+static bool sema_pointer_arithmetic(Node *node) {
+  bool lptr = is_pointer_type(node->lhs->ty);
+  bool rptr = is_pointer_type(node->rhs->ty);
+  if (!lptr && !rptr)
+    return false;
+
+  if (node->kind == ND_ADD) {
+    if (lptr && rptr)
+      error_tok(node->tok,
+                "invalid pointer arithmetic: cannot add two pointers");
+    // Canonicalize `integer + pointer` to `pointer + integer`.
+    if (!lptr) {
+      Node *tmp = node->lhs;
+      node->lhs = node->rhs;
+      node->rhs = tmp;
+    }
+    node->rhs = sema_pointer_offset(node->lhs, node->rhs, node->tok);
+    node->ty = node->lhs->ty;
+    return true;
+  }
+
+  // ND_SUB
+  if (lptr && rptr) {
+    Type *lb = type_base(node->lhs->ty);
+    Type *rb = type_base(node->rhs->ty);
+    if (!is_pointer_arithmetic_base(lb) || !is_pointer_arithmetic_base(rb))
+      error_tok(node->tok,
+                "invalid pointer subtraction: incomplete pointer type");
+    if (!is_compatible_unqualified(lb, rb))
+      error_tok(node->tok,
+                "invalid pointer subtraction: incompatible pointer types");
+    // Keep both pointer children; LLVM computes the signed byte difference.
+    node->ty = ty_long;
+    return true;
+  }
+  if (!lptr)
+    error_tok(node->tok,
+              "invalid pointer arithmetic: pointer must be left operand");
+  node->rhs = sema_pointer_offset(node->lhs, node->rhs, node->tok);
+  node->ty = node->lhs->ty;
+  return true;
+}
+
+// Returns true when pointer +=/-= has been fully handled.
+bool sema_pointer_assign(Node *node) {
+  Type *lty = unwrap_atomic(node->lhs->ty);
+  if (lty && (lty->kind == TY_ARRAY || lty->kind == TY_VLA))
+    error_tok(node->lhs->tok, "not an lvalue");
+
+  node->rhs = sema_value(node->rhs);
+  if (!is_pointer_type(node->lhs->ty)) {
+    if (is_pointer_type(node->rhs->ty))
+      error_tok(node->tok,
+                "invalid pointer arithmetic: left operand is not a pointer");
+    return false;
+  }
+  node->rhs = sema_pointer_offset(node->lhs, node->rhs, node->tok);
+  node->ty = node->lhs->ty;
+  return true;
+}
+
+void sema_comparison(Node *node) {
+  node->lhs = sema_value(node->lhs);
+  node->rhs = sema_value(node->rhs);
+  node->ty = ty_int;
+  bool equality = node->kind == ND_EQ || node->kind == ND_NE;
+  bool lptr = is_pointer_type(node->lhs->ty);
+  bool rptr = is_pointer_type(node->rhs->ty);
+
+  if (!lptr && !rptr) {
+    if (!is_numeric(node->lhs->ty) || !is_numeric(node->rhs->ty))
+      error_tok(node->tok, "invalid operands");
+    sema_usual_arith_conv(&node->lhs, &node->rhs);
+    return;
+  }
+
+  if (equality && lptr && is_null_pointer_constant(node->rhs)) {
+    node->rhs = new_cast(node->rhs, node->lhs->ty);
+    return;
+  }
+  if (equality && rptr && is_null_pointer_constant(node->lhs)) {
+    node->lhs = new_cast(node->lhs, node->rhs->ty);
+    return;
+  }
+  if (!lptr || !rptr)
+    error_tok(node->tok, "invalid pointer comparison: pointer can only be "
+                         "compared with pointer");
+
+  Type *lb = type_base(node->lhs->ty);
+  Type *rb = type_base(node->rhs->ty);
+  // Equality also permits an object pointer paired with void *.
+  if (equality && ((lb->kind == TY_VOID && is_object_type(rb)) ||
+                   (rb->kind == TY_VOID && is_object_type(lb))))
+    return;
+  if (!is_compatible_unqualified(lb, rb))
+    error_tok(node->tok,
+              "invalid pointer comparison: incompatible pointer types");
+  // Keep ordered comparisons of two void pointers for GNU compatibility.
+  if (!equality && (unwrap_atomic(lb)->kind == TY_FUNC ||
+                    unwrap_atomic(rb)->kind == TY_FUNC))
+    error_tok(node->tok, "invalid pointer comparison: function pointer types");
+}
+
 void sema_arithmetic(Node *node) {
   node->lhs = sema_value(node->lhs);
   node->rhs = sema_value(node->rhs);
   switch (node->kind) {
   case ND_ADD:
   case ND_SUB:
-    if (type_base(node->lhs->ty)) {
-      node->rhs = integer_promotion(node->rhs);
-      node->ty = node->lhs->ty;
+    if (sema_pointer_arithmetic(node))
       return;
-    }
     // fallthrough
   case ND_MUL:
   case ND_DIV:
