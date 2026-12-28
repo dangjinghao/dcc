@@ -36,21 +36,23 @@ typedef struct {
 } VarAttr;
 
 // Parameter declaration names belong to the declarator being parsed, not to
-// the shared Type graph. Definition bodies use this list to bind local names.
+// the shared Type graph. Definition bodies use this array to bind local names
+// by parameter index.
 typedef struct ParamDecl ParamDecl;
 struct ParamDecl {
-  ParamDecl *next;
-  Type *ty;
   Token *name;
   Token *name_pos;
 };
+
+ARRAY_DEFINE(ParamDeclArray, ParamDecl, param_decl_array_push, 8)
+ARRAY_DEFINE(TypeArray, Type *, type_array_push, 8)
 
 // Declarator separates the declared name and parameter names from Type.
 typedef struct {
   Type *ty;
   Token *name;
   Token *name_pos;
-  ParamDecl *params;
+  ParamDeclArray params;
 } Declarator;
 
 // For local variable initializer.
@@ -386,9 +388,9 @@ static Linkage linkage_for_decl(Parser *p, Token *name, VarAttr *attr,
   return linkage;
 }
 
-// f() without a prototype is represented as variadic with no params.
+// f() without a prototype has no prototype parameter list.
 static bool is_no_proto_func(Type *ty) {
-  return ty->kind == TY_FUNC && ty->is_variadic && !ty->params;
+  return ty->kind == TY_FUNC && ty->func_kind == FUNC_NO_PROTO;
 }
 
 // Reuse is_compatible for declarations, keeping old-style f() compatible
@@ -404,16 +406,9 @@ static bool is_compatible_decl(Type *t1, Type *t2, bool t1_def, bool t2_def) {
       return false;
     bool t1_no_proto = is_no_proto_func(t1);
     Type *proto = t1_no_proto ? t2 : t1;
-    if (proto->is_variadic && proto->params)
+    if (proto->param_count > 0 && (t1_no_proto ? t1_def : t2_def))
       return false;
-    for (Type *param = proto->params; param; param = param->next) {
-      if (param->kind == TY_CHAR || param->kind == TY_SHORT ||
-          param->kind == TY_BOOL || param->kind == TY_FLOAT)
-        return false;
-    }
-    if (proto->params && (t1_no_proto ? t1_def : t2_def))
-      return false;
-    return is_compatible(t1->return_ty, t2->return_ty);
+    return is_compatible(t1, t2);
   }
 
   if (t1->kind == TY_PTR && t2->kind == TY_PTR)
@@ -820,17 +815,17 @@ static Declarator func_params(Parser *p, Type *ty) {
   if (check(p, TK_VOID) && lookahead(p, 1)->kind == TK_RPAREN) {
     advance(p);
     advance(p);
-    return (Declarator){.ty = func_type(ty)};
+    return (Declarator){
+        .ty = func_type(ty, NULL, 0, FUNC_FIXED),
+    };
   }
 
-  Type thead = {};
-  Type *tcur = &thead;
-  ParamDecl phead = {};
-  ParamDecl *pcur = &phead;
+  TypeArray param_types = {};
+  ParamDeclArray param_decls = {};
   bool is_variadic = false;
 
   while (!check(p, TK_RPAREN)) {
-    if (tcur != &thead)
+    if (param_types.len > 0)
       expect(p, TK_COMMA);
 
     if (check(p, TK_ELLIPSIS)) {
@@ -846,25 +841,17 @@ static Declarator func_params(Parser *p, Type *ty) {
       continue;
     }
 
-    // to avoid modify the basic type's next pointer, copy this type
-    Type *pty = copy_type(type_decay(param.ty));
-    tcur = tcur->next = pty;
-
-    ParamDecl *pd = calloc(1, sizeof(ParamDecl));
-    pd->ty = pty;
-    pd->name = param.name;
-    pd->name_pos = param.name_pos;
-    pcur = pcur->next = pd;
+    type_array_push(&param_types, type_decay(param.ty));
+    ParamDecl pd = {.name = param.name, .name_pos = param.name_pos};
+    param_decl_array_push(&param_decls, pd);
   }
 
-  if (tcur == &thead)
-    is_variadic = true;
-
-  ty = func_type(ty);
-  ty->params = thead.next;
-  ty->is_variadic = is_variadic;
+  FuncKind func_kind = is_variadic           ? FUNC_VARIADIC
+                       : param_types.len > 0 ? FUNC_FIXED
+                                             : FUNC_NO_PROTO;
+  ty = func_type(ty, param_types.data, param_types.len, func_kind);
   expect(p, TK_RPAREN);
-  return (Declarator){.ty = ty, .params = phead.next};
+  return (Declarator){.ty = ty, .params = param_decls};
 }
 
 // array-dimensions = ("static" | "restrict")* [const-expr|expr]? "]"
@@ -917,7 +904,7 @@ static Declarator declarator_inner(Parser *p, Declarator decl) {
   Type *base_ty = decl.ty;
   Type *ty = pointers(p, base_ty);
   if (ty != base_ty)
-    decl.params = NULL;
+    decl.params = (ParamDeclArray){};
   decl.ty = ty;
 
   if (check(p, TK_LPAREN)) {
@@ -3117,10 +3104,10 @@ static Node *funcall(Parser *p, Node *fn) {
     error_tok(fn->tok, "not a function");
 
   Type *ty = fn->ty->base;
-  Type *param_ty = ty->params;
 
   Node head = {};
   Node *cur = &head;
+  int arg_idx = 0;
 
   while (!check(p, TK_RPAREN)) {
     if (cur != &head)
@@ -3129,13 +3116,13 @@ static Node *funcall(Parser *p, Node *fn) {
     Node *arg = assign(p);
     add_type(arg, false);
 
-    if (!param_ty && !ty->is_variadic)
+    if (arg_idx >= ty->param_count && ty->func_kind == FUNC_FIXED)
       error_tok(peek(p), "too many arguments");
 
-    if (param_ty) {
+    if (arg_idx < ty->param_count) {
+      Type *param_ty = ty->params[arg_idx];
       if (param_ty->kind != TY_STRUCT && param_ty->kind != TY_UNION)
         arg = new_cast(arg, param_ty);
-      param_ty = param_ty->next;
     } else if (arg->ty->kind == TY_FLOAT) {
       // If parameter type is omitted (e.g. in "...", it's va function), float
       // arguments are promoted to double.
@@ -3145,10 +3132,11 @@ static Node *funcall(Parser *p, Node *fn) {
       arg = integer_promotion(arg);
     }
 
+    arg_idx++;
     cur = cur->next = arg;
   }
 
-  if (param_ty)
+  if (arg_idx < ty->param_count)
     error_tok(peek(p), "too few arguments");
 
   Token *rparen = expect(p, TK_RPAREN);
@@ -3429,11 +3417,13 @@ static void parse_typedef(Parser *p, Type *basety) {
   }
 }
 
-static void create_param_lvars(Parser *p, ParamDecl *param) {
-  for (; param; param = param->next) {
+static void create_param_lvars(Parser *p, Type *fty, ParamDeclArray *params) {
+  assert(fty->param_count == params->len);
+  for (int i = 0; i < fty->param_count; i++) {
+    ParamDecl *param = &params->data[i];
     if (!param->name)
       error_tok(param->name_pos, "parameter name omitted");
-    new_lvar(p, get_ident(param->name), param->ty);
+    new_lvar(p, get_ident(param->name), fty->params[i]);
   }
 }
 
@@ -3589,7 +3579,7 @@ static bool parse_func_decl(Parser *p, VarAttr *attr, Declarator *decl) {
   enter_scope(p);
   if (is_large_agg_type(fty->return_ty))
     new_lvar(p, "", pointer_to(fty->return_ty));
-  create_param_lvars(p, decl->params);
+  create_param_lvars(p, fty, &decl->params);
   func->param_count = func->locals.len;
   expect(p, TK_LBRACE);
 

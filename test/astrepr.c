@@ -14,3 +14,8 @@ int g(int n) {
 }
 
 void comma(int a, int b, int c) { a, b, c; }
+
+int no_proto();
+int fixed_zero(void);
+int variadic(int, ...);
+int ellipsis_only(...);

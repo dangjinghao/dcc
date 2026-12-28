@@ -145,10 +145,11 @@ static void write_node_list(ReprCtx *ctx, ChildList *cl, Node *n) {
   }
 }
 
-static void write_type_list(ReprCtx *ctx, ChildList *cl, Type *ty) {
-  for (Type *cur = ty; cur; cur = cur->next) {
+static void write_type_array(ReprCtx *ctx, ChildList *cl, Type **types,
+                             int count) {
+  for (int i = 0; i < count; i++) {
     childlist_add_start(cl);
-    write_type(ctx, cur);
+    write_type(ctx, types[i]);
   }
 }
 
@@ -449,12 +450,12 @@ static void write_type(ReprCtx *ctx, Type *ty) {
       childlist_add_start(&cl);
       write_type(ctx, ty->return_ty);
     }
-    if (ty->params) {
+    if (ty->param_count > 0) {
       childlist_add_start(&cl);
       fprintf(ctx->out, "{\"name\":\"params\"");
       ChildList pl;
       childlist_init(&pl, ctx->out);
-      write_type_list(ctx, &pl, ty->params);
+      write_type_array(ctx, &pl, ty->params, ty->param_count);
       childlist_close(&pl);
       fprintf(ctx->out, "}");
     }

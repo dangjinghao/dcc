@@ -132,18 +132,29 @@ bool is_compatible(Type *t1, Type *t2) {
   case TY_FUNC: {
     if (!is_compatible(t1->return_ty, t2->return_ty))
       return false;
-    if (t1->is_variadic != t2->is_variadic)
-      return false;
-
-    Type *p1 = t1->params;
-    Type *p2 = t2->params;
-    while (p1 && p2) {
-      if (!is_compatible(p1, p2))
+    if (t1->func_kind != t2->func_kind) {
+      // A prototype is compatible with no prototype only when non-variadic
+      // and all parameters survive default argument promotion.
+      if (t1->func_kind != FUNC_NO_PROTO && t2->func_kind != FUNC_NO_PROTO)
         return false;
-      p1 = p1->next;
-      p2 = p2->next;
+      Type *proto = t1->func_kind == FUNC_NO_PROTO ? t2 : t1;
+      if (proto->func_kind == FUNC_VARIADIC)
+        return false;
+      for (int i = 0; i < proto->param_count; i++) {
+        Type *param = proto->params[i];
+        if (param->kind == TY_CHAR || param->kind == TY_SHORT ||
+            param->kind == TY_BOOL || param->kind == TY_FLOAT)
+          return false;
+      }
+      return true;
     }
-    return p1 == NULL && p2 == NULL;
+    if (t1->param_count != t2->param_count)
+      return false;
+    for (int i = 0; i < t1->param_count; i++) {
+      if (!is_compatible(t1->params[i], t2->params[i]))
+        return false;
+    }
+    return true;
   }
   case TY_ARRAY: {
     if (!is_compatible(t1->base, t2->base))
@@ -171,9 +182,13 @@ Type *pointer_to(Type *base) {
   return ty;
 }
 
-Type *func_type(Type *ret_ty) {
+Type *func_type(Type *ret_ty, Type **params, int param_count,
+                FuncKind func_kind) {
   Type *ty = new_type(TY_FUNC, 1, 1);
   ty->return_ty = ret_ty;
+  ty->params = params;
+  ty->param_count = param_count;
+  ty->func_kind = func_kind;
   return ty;
 }
 

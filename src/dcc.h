@@ -120,6 +120,12 @@ typedef enum {
   TY_UNION,
 } TypeKind;
 
+typedef enum {
+  FUNC_NO_PROTO,
+  FUNC_FIXED,
+  FUNC_VARIADIC,
+} FuncKind;
+
 struct Type {
   TypeKind kind;
   int size;         // sizeof()
@@ -155,11 +161,11 @@ struct Type {
     struct {
       // func
       Type *return_ty;
-      Type *params;
-      bool is_variadic;
+      Type **params;
+      int param_count;
+      FuncKind func_kind;
     };
   };
-  Type *next;
 };
 
 struct Member {
@@ -202,7 +208,8 @@ bool is_large_agg_type(Type *ty);
 bool is_compatible(Type *t1, Type *t2);
 Type *copy_type(Type *ty);
 Type *pointer_to(Type *base);
-Type *func_type(Type *return_ty);
+Type *func_type(Type *return_ty, Type **params, int param_count,
+                FuncKind func_kind);
 Type *array_of(Type *base, int size);
 Type *vla_of(Type *base, Node *expr);
 Type *enum_type(void);

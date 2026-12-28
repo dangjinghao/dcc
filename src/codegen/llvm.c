@@ -304,17 +304,18 @@ static LLVMTypeRef type_convert(Type *ty) {
     return r;
   }
   case TY_FUNC: {
-    size_t param_count = next_iter_count(ty->params);
+    size_t llvm_param_count = ty->param_count;
     if (is_large_agg_type(ty->return_ty)) {
-      param_count++;
+      llvm_param_count++;
     }
-    LLVMTypeRef *params = calloc(param_count, sizeof(LLVMTypeRef));
+    LLVMTypeRef *params = calloc(llvm_param_count, sizeof(LLVMTypeRef));
     {
       size_t params_idx = 0;
       if (is_large_agg_type(ty->return_ty)) {
         params[params_idx++] = type_convert(pointer_to(ty->return_ty));
       }
-      for (Type *p = ty->params; p; p = p->next) {
+      for (int i = 0; i < ty->param_count; i++) {
+        Type *p = ty->params[i];
         if (is_agg_type(p)) {
           if (is_large_agg_type(p)) {
             params[params_idx++] = type_convert(pointer_to(p));
@@ -327,7 +328,7 @@ static LLVMTypeRef type_convert(Type *ty) {
         }
         params[params_idx++] = type_convert(p);
       }
-      assert(params_idx == param_count);
+      assert(params_idx == llvm_param_count);
     }
 
     LLVMTypeRef ret_ty;
@@ -337,8 +338,11 @@ static LLVMTypeRef type_convert(Type *ty) {
       ret_ty = abi_coerce_arg_type(ty->return_ty);
     else
       ret_ty = type_convert(ty->return_ty);
+    // Old-style f() has no prototype; keep the existing vararg ABI.
+    bool is_variadic =
+        ty->func_kind == FUNC_VARIADIC || ty->func_kind == FUNC_NO_PROTO;
     LLVMTypeRef r =
-        LLVMFunctionType(ret_ty, params, param_count, ty->is_variadic);
+        LLVMFunctionType(ret_ty, params, llvm_param_count, is_variadic);
     free(params);
     return r;
   }
@@ -1386,7 +1390,8 @@ static LLVMValueRef gen_expr_funcall(Node *node) {
     size_t attr_param_idx = 1;
     if (is_large_agg_type(F_ty->return_ty))
       attr_param_idx++;
-    for (Type *p = F_ty->params; p; p = p->next) {
+    for (int i = 0; i < F_ty->param_count; i++) {
+      Type *p = F_ty->params[i];
       if (is_large_agg_type(p)) {
         LLVMTypeRef actual_type = type_convert(p);
         LLVMAttributeRef byval_attr =
@@ -2463,8 +2468,8 @@ static bool is_function_agg_declare(Obj *var) {
     return true;
   }
 
-  for (Type *p = var->ty->params; p; p = p->next) {
-    if (is_agg_type(p))
+  for (int i = 0; i < var->ty->param_count; i++) {
+    if (is_agg_type(var->ty->params[i]))
       return true;
   }
   return false;
@@ -2491,7 +2496,8 @@ static LLVMValueRef declare_agg_function(Obj *var) {
     LLVMAddAttributeAtIndex(func, params_idx++, sret_attr);
   }
 
-  for (Type *p = ty->params; p; p = p->next) {
+  for (int i = 0; i < ty->param_count; i++) {
+    Type *p = ty->params[i];
     if (is_large_agg_type(p)) {
       unsigned kind_id = LLVMGetEnumAttributeKindForName("byval", 5);
       LLVMTypeRef actual_struct_type = type_convert(p);
