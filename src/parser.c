@@ -398,31 +398,12 @@ static bool is_no_proto_func(Type *ty) {
   return ty->kind == TY_FUNC && ty->func.kind == FUNC_NO_PROTO;
 }
 
-// Reuse is_compatible for declarations, keeping old-style f() compatible
-// with a non-variadic prototype (this is not a full composite-type algorithm).
-static bool is_compatible_decl(Type *t1, Type *t2, bool t1_def, bool t2_def) {
-  if (is_no_proto_func(t1) || is_no_proto_func(t2)) {
-    if (t1->kind != TY_FUNC || t2->kind != TY_FUNC)
-      return false;
-    bool t1_no_proto = is_no_proto_func(t1);
-    Type *proto = t1_no_proto ? t2 : t1;
-    if (proto->func.count > 0 && (t1_no_proto ? t1_def : t2_def))
-      return false;
-    return is_compatible(t1, t2);
-  }
-  return is_compatible(t1, t2);
-}
-
-// Keep the most complete compatible array type without mutating shared types.
-static Type *merge_decl_type(Type *old_ty, Type *new_ty) {
-  if (old_ty->kind != TY_ARRAY || new_ty->kind != TY_ARRAY)
-    return old_ty;
-
-  Type *base = merge_decl_type(old_ty->array.elem, new_ty->array.elem);
-  int len = old_ty->array.len >= 0 ? old_ty->array.len : new_ty->array.len;
-  if (base == old_ty->array.elem && len == old_ty->array.len)
-    return old_ty;
-  return array_of(base, len);
+// An empty-list function definition conflicts with a prototype that has
+// parameters; only the parser knows which declaration is a definition.
+static bool no_proto_def_conflicts(Type *old_ty, bool old_def, Type *new_ty,
+                                   bool new_def) {
+  return (is_no_proto_func(old_ty) && old_def && new_ty->func.count > 0) ||
+         (is_no_proto_func(new_ty) && new_def && old_ty->func.count > 0);
 }
 
 static bool is_incomplete_type(Type *ty) {
@@ -3651,13 +3632,14 @@ static void parse_gvar_decl(Parser *p, VarAttr *attr, Declarator *decl,
     error_tok(tok, "redeclared as a different kind of symbol");
   Linkage linkage = linkage_for_decl(p, tok, attr, var, false);
   if (var) {
-    if (!is_compatible_decl(var->ty, ty, false, false))
+    Type *composite = composite_type(var->ty, ty);
+    if (!composite)
       error_tok(tok, "conflicting types for %s", name_str);
     if (var->is_tls != attr->is_tls)
       error_tok(tok, "thread-local declaration conflicts with a same name "
                      "non-thread-local "
                      "declaration");
-    var->ty = merge_decl_type(var->ty, ty);
+    var->ty = composite;
   } else {
     var = new_gvar(p, name_str, ty);
     var->is_definition = false;
@@ -3721,18 +3703,18 @@ static bool parse_func_decl(Parser *p, VarAttr *attr, Declarator *decl) {
     error_tok(tok, "redeclared %s as a different kind of symbol", name_str);
   Linkage linkage = linkage_for_decl(p, name_tok, attr, fn, true);
   if (fn) {
-    if (!is_compatible_decl(fn->ty, ty, fn->is_definition, is_def))
+    if (no_proto_def_conflicts(fn->ty, fn->is_definition, ty, is_def))
+      error_tok(name_tok, "conflicting types for %s", name_str);
+    // Prefer the definition's type to keep its parameter qualifiers.
+    Type *composite =
+        is_def ? composite_type(ty, fn->ty) : composite_type(fn->ty, ty);
+    if (!composite)
       error_tok(name_tok, "conflicting types for %s", name_str);
     if (fn->is_definition && is_def)
       error_tok(tok, "redefinition of %s", name_str);
     fn->is_definition = fn->is_definition || is_def;
     fn->is_inline = fn->is_inline || attr->is_inline;
-    if (is_def) {
-      fn->ty = ty;
-    } else if (!fn->is_definition && is_no_proto_func(fn->ty) &&
-               !is_no_proto_func(ty)) {
-      fn->ty = ty;
-    }
+    fn->ty = composite;
   } else {
     fn = new_gvar(p, name_str, ty);
     fn->kind = OBJ_FUNCTION;
@@ -3768,7 +3750,9 @@ static bool parse_func_decl(Parser *p, VarAttr *attr, Declarator *decl) {
   enter_scope(p);
   if (is_large_agg_type(fty->func.ret))
     new_lvar(p, "", pointer_to(fty->func.ret));
-  create_param_lvars(p, fty, &decl->params);
+  // Use decl->ty rather than fty so parameter locals keep the definition's
+  // declared types instead of the composite type.
+  create_param_lvars(p, decl->ty, &decl->params);
   func->param_count = func->locals.len;
   expect(p, TK_LBRACE);
 

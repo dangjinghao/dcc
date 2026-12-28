@@ -218,7 +218,7 @@ static int type_rank(Type *ty) {
 static Type *type_integer_promotion(Type *ty) {
   ty = unqualified_type(ty);
   if (ty->kind == TY_ENUM)
-    return ty->enumeration->integer_ty;
+    return enum_integer_type(ty);
   if (is_integer(ty) && type_rank(ty) < type_rank(ty_int))
     return ty_int;
   return ty;
@@ -234,13 +234,38 @@ static int top_quals(Type *ty) {
   return ty->kind == TY_ATOMIC ? ty->atomic.value->quals : ty->quals;
 }
 
-static bool is_compatible_impl(Type *t1, Type *t2, bool ignore_top_quals) {
+static bool is_array_like(Type *ty) {
+  return ty->kind == TY_ARRAY || ty->kind == TY_VLA;
+}
+
+typedef enum TypeComparison {
+  TYPE_SAME,
+  TYPE_COMPATIBLE,
+  TYPE_UNQUALIFIED,
+} TypeComparison;
+
+static bool compare_type_impl(Type *t1, Type *t2, TypeComparison mode);
+
+static bool compare_arrays(Type *t1, Type *t2, TypeComparison mode) {
+  Type *e1 = t1->kind == TY_ARRAY ? t1->array.elem : t1->vla.elem;
+  Type *e2 = t2->kind == TY_ARRAY ? t2->array.elem : t2->vla.elem;
+  if (t1->kind == TY_ARRAY && t2->kind == TY_ARRAY && t1->array.len >= 0 &&
+      t2->array.len >= 0 && t1->array.len != t2->array.len)
+    return false;
+  return compare_type_impl(e1, e2, mode);
+}
+
+// One recursive comparison for strict identity and C11 compatibility.
+static bool compare_type_impl(Type *t1, Type *t2, TypeComparison mode) {
   if (t1 == t2)
     return true;
   if (!t1 || !t2)
     return false;
 
-  if (ignore_top_quals) {
+  if (mode == TYPE_SAME) {
+    if (t1->quals != t2->quals)
+      return false;
+  } else if (mode == TYPE_UNQUALIFIED) {
     t1 = unwrap_atomic(t1);
     t2 = unwrap_atomic(t2);
     if (t1 == t2)
@@ -249,15 +274,27 @@ static bool is_compatible_impl(Type *t1, Type *t2, bool ignore_top_quals) {
     return false;
   }
 
-  if (t1->kind == TY_ATOMIC || t2->kind == TY_ATOMIC) {
-    if (t1->kind != TY_ATOMIC || t2->kind != TY_ATOMIC)
+  if (mode != TYPE_SAME) {
+    if (t1->kind == TY_ATOMIC || t2->kind == TY_ATOMIC) {
+      if (t1->kind != TY_ATOMIC || t2->kind != TY_ATOMIC)
+        return false;
+      // The wrapped type already contributes the atomic type's top-level
+      // qualifiers.
+      return compare_type_impl(t1->atomic.value, t2->atomic.value,
+                               TYPE_UNQUALIFIED);
+    }
+    if (t1->kind != t2->kind) {
+      if (is_array_like(t1) && is_array_like(t2))
+        return compare_arrays(t1, t2, mode);
+      if (t1->kind == TY_ENUM)
+        return compare_type_impl(enum_integer_type(t1), t2, TYPE_UNQUALIFIED);
+      if (t2->kind == TY_ENUM)
+        return compare_type_impl(t1, enum_integer_type(t2), TYPE_UNQUALIFIED);
       return false;
-    // The wrapped type already contributes the atomic type's top-level quals.
-    return is_compatible_impl(t1->atomic.value, t2->atomic.value, true);
-  }
-
-  if (t1->kind != t2->kind)
+    }
+  } else if (t1->kind != t2->kind) {
     return false;
+  }
 
   switch (t1->kind) {
   case TY_VOID:
@@ -278,41 +315,58 @@ static bool is_compatible_impl(Type *t1, Type *t2, bool ignore_top_quals) {
   case TY_LDOUBLE:
     return true;
   case TY_PTR:
-    return is_compatible_impl(t1->ptr.base, t2->ptr.base, false);
+    return compare_type_impl(t1->ptr.base, t2->ptr.base,
+                             mode == TYPE_SAME ? TYPE_SAME : TYPE_COMPATIBLE);
   case TY_FUNC: {
-    if (!is_compatible_impl(t1->func.ret, t2->func.ret, false))
+    TypeComparison nested = mode == TYPE_SAME ? TYPE_SAME : TYPE_COMPATIBLE;
+    if (!compare_type_impl(t1->func.ret, t2->func.ret, nested))
       return false;
     if (t1->func.kind != t2->func.kind) {
+      if (mode == TYPE_SAME ||
+          (t1->func.kind != FUNC_NO_PROTO && t2->func.kind != FUNC_NO_PROTO))
+        return false;
       // A prototype is compatible with no prototype only when non-variadic
       // and all parameters survive default argument promotion.
-      if (t1->func.kind != FUNC_NO_PROTO && t2->func.kind != FUNC_NO_PROTO)
-        return false;
       Type *proto = t1->func.kind == FUNC_NO_PROTO ? t2 : t1;
       if (proto->func.kind == FUNC_VARIADIC)
         return false;
       for (int i = 0; i < proto->func.count; i++) {
         Type *param = unqualified_type(proto->func.params[i]);
+        Type *promoted = type_integer_promotion(param);
         if (param->kind == TY_FLOAT ||
-            type_integer_promotion(param)->kind != param->kind)
+            !compare_type_impl(param, promoted, TYPE_COMPATIBLE))
           return false;
       }
       return true;
     }
     if (t1->func.count != t2->func.count)
       return false;
+    TypeComparison param_mode =
+        mode == TYPE_SAME ? TYPE_SAME : TYPE_UNQUALIFIED;
     for (int i = 0; i < t1->func.count; i++) {
       // Parameter top-level qualifiers do not affect function compatibility.
-      if (!is_compatible_impl(t1->func.params[i], t2->func.params[i], true))
+      if (!compare_type_impl(t1->func.params[i], t2->func.params[i],
+                             param_mode))
         return false;
     }
     return true;
   }
-  case TY_ARRAY: {
-    if (!is_compatible_impl(t1->array.elem, t2->array.elem, ignore_top_quals))
-      return false;
-    return t1->array.len < 0 || t2->array.len < 0 ||
-           t1->array.len == t2->array.len;
-  }
+  case TY_ARRAY:
+  case TY_VLA:
+    if (mode == TYPE_SAME) {
+      if (t1->kind == TY_ARRAY) {
+        if (t1->array.len != t2->array.len)
+          return false;
+        return compare_type_impl(t1->array.elem, t2->array.elem, TYPE_SAME);
+      }
+      if (t1->vla.len != t2->vla.len)
+        return false;
+      return compare_type_impl(t1->vla.elem, t2->vla.elem, TYPE_SAME);
+    }
+    return compare_arrays(t1, t2, mode);
+  case TY_ATOMIC:
+    return compare_type_impl(t1->atomic.value, t2->atomic.value,
+                             mode == TYPE_SAME ? TYPE_SAME : TYPE_UNQUALIFIED);
   case TY_ENUM:
     return t1->enumeration == t2->enumeration;
   case TY_STRUCT:
@@ -324,15 +378,19 @@ static bool is_compatible_impl(Type *t1, Type *t2, bool ignore_top_quals) {
   return false;
 }
 
+bool is_same_type(Type *a, Type *b) {
+  return compare_type_impl(a, b, TYPE_SAME);
+}
+
 // used in generic_selection and ordinary compatibility checks
 bool is_compatible(Type *t1, Type *t2) {
-  return is_compatible_impl(t1, t2, false);
+  return compare_type_impl(t1, t2, TYPE_COMPATIBLE);
 }
 
 // __builtin_types_compatible_p ignores top-level qualifiers (including
 // _Atomic), while nested qualifiers remain strict.
 bool is_compatible_unqualified(Type *t1, Type *t2) {
-  return is_compatible_impl(t1, t2, true);
+  return compare_type_impl(t1, t2, TYPE_UNQUALIFIED);
 }
 
 Type *copy_type(Type *ty) {
@@ -377,6 +435,109 @@ Type *qualify_type(Type *ty, int quals) {
   Type *ret = copy_type(ty);
   ret->quals |= quals;
   return ret;
+}
+
+static int array_rank(Type *ty) {
+  if (ty->kind == TY_ARRAY && ty->array.len >= 0)
+    return 2;
+  if (ty->kind == TY_VLA)
+    return 1;
+  return 0;
+}
+
+// Merge two compatible types. Compatibility must be checked by the caller.
+static Type *composite_impl(Type *a, Type *b) {
+  if (a == b)
+    return a;
+
+  if (a->kind == TY_ATOMIC) {
+    Type *inner = composite_impl(a->atomic.value, unwrap_atomic(b));
+    if (inner == a->atomic.value)
+      return a;
+    Type *ret = copy_type(a);
+    ret->atomic.value = inner;
+    return ret;
+  }
+  if (b->kind == TY_ATOMIC)
+    return composite_impl(a, unwrap_atomic(b));
+
+  if (a->kind == TY_ENUM || b->kind == TY_ENUM) {
+    if (a->kind == TY_ENUM)
+      return a;
+    Type *ret = copy_type(a);
+    ret->kind = TY_ENUM;
+    ret->enumeration = b->enumeration;
+    return ret;
+  }
+
+  if (is_array_like(a) || is_array_like(b)) {
+    Type *a_elem = a->kind == TY_ARRAY ? a->array.elem : a->vla.elem;
+    Type *b_elem = b->kind == TY_ARRAY ? b->array.elem : b->vla.elem;
+    Type *elem = composite_impl(a_elem, b_elem);
+    // Constant length beats VLA, which beats an unknown length.
+    Type *tmpl = array_rank(a) >= array_rank(b) ? a : b;
+    if (tmpl == a && elem == a_elem)
+      return a;
+    Type *ret = copy_type(tmpl);
+    ret->quals = a->quals;
+    ret->align_override = a->align_override;
+    if (tmpl->kind == TY_ARRAY)
+      ret->array.elem = elem;
+    else
+      ret->vla.elem = elem;
+    return ret;
+  }
+
+  switch (a->kind) {
+  case TY_PTR: {
+    Type *base = composite_impl(a->ptr.base, b->ptr.base);
+    if (base == a->ptr.base)
+      return a;
+    Type *ret = copy_type(a);
+    ret->ptr.base = base;
+    return ret;
+  }
+  case TY_FUNC: {
+    bool a_proto = a->func.kind != FUNC_NO_PROTO;
+    bool b_proto = b->func.kind != FUNC_NO_PROTO;
+    Type *tmpl = !a_proto && b_proto ? b : a;
+    Type *ret_ty = composite_impl(a->func.ret, b->func.ret);
+    Type **params = tmpl->func.params;
+    int count = tmpl->func.count;
+    bool copied = false;
+
+    if (a_proto && b_proto) {
+      for (int i = 0; i < count; i++) {
+        Type *param = composite_impl(a->func.params[i], b->func.params[i]);
+        if (!copied && param != a->func.params[i]) {
+          params = calloc(count, sizeof(Type *));
+          for (int j = 0; j < count; j++)
+            params[j] = a->func.params[j];
+          copied = true;
+        }
+        if (copied)
+          params[i] = param;
+      }
+    }
+
+    if (tmpl == a && ret_ty == a->func.ret && params == a->func.params)
+      return a;
+    Type *ret = copy_type(a);
+    ret->func.ret = ret_ty;
+    ret->func.params = params;
+    ret->func.count = count;
+    ret->func.kind = tmpl->func.kind;
+    return ret;
+  }
+  default:
+    return a;
+  }
+}
+
+Type *composite_type(Type *a, Type *b) {
+  if (!a || !b || !is_compatible(a, b))
+    return NULL;
+  return composite_impl(a, b);
 }
 
 Type *atomic_of(Type *base) {
@@ -800,12 +961,13 @@ static void add_type2(Node *node) {
       if (t_void || e_void) {
         // One is void* -> result is void* with merged qualifiers.
         node->ty = pointer_to(qualify_type(ty_void, quals));
-      } else if (is_compatible(strip_top_cvr(t_base), strip_top_cvr(e_base))) {
-        // Compatible pointer types -> merge the pointed-to CVR qualifiers.
-        node->ty = pointer_to(qualify_type(t_base, quals));
       } else {
-        error_tok(node->tok,
-                  "incompatible pointer types in conditional expression");
+        Type *composite =
+            composite_type(strip_top_cvr(t_base), strip_top_cvr(e_base));
+        if (!composite)
+          error_tok(node->tok,
+                    "incompatible pointer types in conditional expression");
+        node->ty = pointer_to(qualify_type(composite, quals));
       }
     }
     // C11 6.5.15p6: neither arithmetic, struct, void, pointer, nor NULL

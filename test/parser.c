@@ -19,11 +19,56 @@ static TranslationUnit parse_file(char *path) {
   return tu;
 }
 
+static void check_type_api(void) {
+  Type *unknown = pointer_to(array_of(ty_int, -1));
+  Type *known = pointer_to(array_of(ty_int, 3));
+  check(is_compatible(unknown, known) && is_compatible(known, unknown) &&
+            !is_same_type(unknown, known),
+        "unknown and known arrays compatible but not same");
+  check(is_same_type(composite_type(unknown, known), known) &&
+            is_same_type(composite_type(known, unknown), known),
+        "composite fills known array length both directions");
+  check(unknown->ptr.base->array.len < 0 && known->ptr.base->array.len == 3,
+        "composite mutated pointer array inputs");
+  Type *len2 = pointer_to(array_of(ty_int, 2));
+  Type *len3 = pointer_to(array_of(ty_int, 3));
+  check(!is_compatible(len2, len3) && !composite_type(len2, len3) &&
+            !composite_type(len3, len2),
+        "conflicting array lengths incompatible and non-composite");
+  Type *params[] = {ty_int};
+  Type *no_proto = func_type(ty_int, NULL, 0, FUNC_NO_PROTO);
+  Type *fixed = func_type(ty_int, params, 1, FUNC_FIXED);
+  check(is_compatible(no_proto, fixed) && is_compatible(fixed, no_proto) &&
+            !is_same_type(no_proto, fixed),
+        "no-proto and fixed compatible but not same");
+  check(is_same_type(composite_type(no_proto, fixed), fixed) &&
+            is_same_type(composite_type(fixed, no_proto), fixed),
+        "composite keeps fixed prototype both directions");
+  check(no_proto->func.kind == FUNC_NO_PROTO && no_proto->func.count == 0 &&
+            fixed->func.kind == FUNC_FIXED && fixed->func.count == 1,
+        "composite mutated function inputs");
+  Type *en = enum_type();
+  en->enumeration->integer_ty = ty_int;
+  check(is_compatible(en, ty_int) && is_compatible(ty_int, en) &&
+            !is_same_type(en, ty_int),
+        "enum and int compatible but not same");
+  Node len = {};
+  Type *vla = vla_of(ty_int, &len);
+  Type *vu = composite_type(vla, array_of(ty_int, -1));
+  check(vu && vu->kind == TY_VLA && vu->vla.len == &len,
+        "VLA keeps metadata with unknown length");
+  Type *vf = composite_type(vla, array_of(ty_int, 5));
+  check(vf && vf->kind == TY_ARRAY && vf->array.len == 5,
+        "VLA selects fixed length");
+}
+
 int main(int argc, char **argv) {
   if (argc != 2) {
     fprintf(stderr, "usage: %s <parser-input>\n", argv[0]);
     return 1;
   }
+
+  check_type_api();
 
   TranslationUnit tu1 = parse_file(argv[1]);
   TranslationUnit tu2 = parse_file(argv[1]);
