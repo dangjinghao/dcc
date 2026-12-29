@@ -373,18 +373,21 @@ static EvalStatus eval_lval_addr(Node *node, EvalCtx *ctx, ConstValue *out) {
       *out = make_addr(pointer_to(node->ty), node, 0);
     }
     return EVAL_OK;
-  case ND_DEREF: {
-    ConstValue tmp;
-    EvalStatus st = eval_node(node->lhs, ctx, out ? &tmp : NULL);
-    if (st != EVAL_OK)
-      return st;
-    if (!out)
-      return EVAL_OK;
-    if (tmp.kind != CONST_ADDR)
+  case ND_UNARY:
+    if (node->unary_op != UO_DEREF)
       return fail_eval(ctx, node, EVAL_INVALID);
-    *out = tmp;
-    return EVAL_OK;
-  }
+    {
+      ConstValue tmp;
+      EvalStatus st = eval_node(node->lhs, ctx, out ? &tmp : NULL);
+      if (st != EVAL_OK)
+        return st;
+      if (!out)
+        return EVAL_OK;
+      if (tmp.kind != CONST_ADDR)
+        return fail_eval(ctx, node, EVAL_INVALID);
+      *out = tmp;
+      return EVAL_OK;
+    }
   case ND_MEMBER: {
     ConstValue tmp;
     EvalStatus st = eval_lval_addr(node->lhs, ctx, out ? &tmp : NULL);
@@ -812,7 +815,7 @@ static EvalStatus eval_unary(Node *node, EvalCtx *ctx, ConstValue *out) {
     EvalStatus st = eval_node(node->lhs, ctx, NULL);
     if (st != EVAL_OK)
       return st;
-    if (node->kind == ND_NEG && is_flonum(node->ty) &&
+    if (node->unary_op == UO_NEG && is_flonum(node->ty) &&
         ctx->rules != EVAL_RULES_STATIC)
       return fail_eval(ctx, node, EVAL_INVALID);
     return EVAL_OK;
@@ -822,12 +825,12 @@ static EvalStatus eval_unary(Node *node, EvalCtx *ctx, ConstValue *out) {
   EvalStatus st = eval_node(node->lhs, ctx, &v);
   if (st != EVAL_OK)
     return st;
-  if (node->kind == ND_NOT) {
+  if (node->unary_op == UO_NOT) {
     *out = make_int(node->ty, !value_truth(v));
     return EVAL_OK;
   }
 
-  if (node->kind == ND_NEG && is_flonum(node->ty)) {
+  if (node->unary_op == UO_NEG && is_flonum(node->ty)) {
     if (ctx->rules != EVAL_RULES_STATIC)
       return fail_eval(ctx, node, EVAL_INVALID);
     if (v.kind != CONST_FLOAT)
@@ -837,7 +840,7 @@ static EvalStatus eval_unary(Node *node, EvalCtx *ctx, ConstValue *out) {
   }
   if (v.kind != CONST_INT)
     return fail_eval(ctx, node, EVAL_INVALID);
-  if (node->kind == ND_NEG) {
+  if (node->unary_op == UO_NEG) {
     Type *ty = unwrap_atomic(node->ty);
     if (!ty || !is_integer(ty))
       return fail_eval(ctx, node, EVAL_INVALID);
@@ -856,11 +859,38 @@ static EvalStatus eval_unary(Node *node, EvalCtx *ctx, ConstValue *out) {
     *out = make_int(node->ty, (uint64_t)0 - (uint64_t)sa);
     return EVAL_OK;
   }
-  if (node->kind == ND_BITNOT) {
+  if (node->unary_op == UO_BITNOT) {
     *out = make_int(node->ty, ~v.integer);
     return EVAL_OK;
   }
   return fail_eval(ctx, node, EVAL_INVALID);
+}
+
+static EvalStatus eval_unary_node(Node *node, EvalCtx *ctx, ConstValue *out) {
+  switch (node->unary_op) {
+  case UO_NEG:
+  case UO_BITNOT:
+  case UO_NOT:
+    return eval_unary(node, ctx, out);
+  case UO_ADDR:
+  case UO_DEREF: {
+    if (ctx->rules != EVAL_RULES_STATIC ||
+        (node->unary_op == UO_DEREF && node->ty->kind != TY_ARRAY))
+      return fail_eval(ctx, node, EVAL_NOT_CONSTANT);
+    Node *target = node->unary_op == UO_ADDR ? node->lhs : node;
+    ConstValue v;
+    EvalStatus st = eval_lval_addr(target, ctx, out ? &v : NULL);
+    if (st != EVAL_OK)
+      return st;
+    if (out) {
+      v.ty = node->ty;
+      *out = v;
+    }
+    return EVAL_OK;
+  }
+  default:
+    return fail_eval(ctx, node, EVAL_NOT_CONSTANT);
+  }
 }
 
 static EvalStatus eval_node(Node *node, EvalCtx *ctx, ConstValue *out) {
@@ -887,10 +917,8 @@ static EvalStatus eval_node(Node *node, EvalCtx *ctx, ConstValue *out) {
   case ND_BINARY:
     return eval_binary_node(node, ctx, out);
 
-  case ND_NEG:
-  case ND_BITNOT:
-  case ND_NOT:
-    return eval_unary(node, ctx, out);
+  case ND_UNARY:
+    return eval_unary_node(node, ctx, out);
 
   case ND_COND: {
     if (!out) {
@@ -937,20 +965,6 @@ static EvalStatus eval_node(Node *node, EvalCtx *ctx, ConstValue *out) {
   case ND_CAST:
     return eval_cast(node, ctx, out);
 
-  case ND_ADDR: {
-    if (ctx->rules != EVAL_RULES_STATIC)
-      return fail_eval(ctx, node, EVAL_NOT_CONSTANT);
-    ConstValue v;
-    EvalStatus st = eval_lval_addr(node->lhs, ctx, out ? &v : NULL);
-    if (st != EVAL_OK)
-      return st;
-    if (out) {
-      v.ty = node->ty;
-      *out = v;
-    }
-    return EVAL_OK;
-  }
-
   case ND_LABEL_VAL:
     if (ctx->rules != EVAL_RULES_STATIC)
       return fail_eval(ctx, node, EVAL_NOT_CONSTANT);
@@ -974,21 +988,6 @@ static EvalStatus eval_node(Node *node, EvalCtx *ctx, ConstValue *out) {
     return EVAL_OK;
 
   case ND_MEMBER:
-    if (ctx->rules != EVAL_RULES_STATIC || node->ty->kind != TY_ARRAY)
-      return fail_eval(ctx, node, EVAL_NOT_CONSTANT);
-    {
-      ConstValue v;
-      EvalStatus st = eval_lval_addr(node, ctx, out ? &v : NULL);
-      if (st != EVAL_OK)
-        return st;
-      if (out) {
-        v.ty = node->ty;
-        *out = v;
-      }
-      return EVAL_OK;
-    }
-
-  case ND_DEREF:
     if (ctx->rules != EVAL_RULES_STATIC || node->ty->kind != TY_ARRAY)
       return fail_eval(ctx, node, EVAL_NOT_CONSTANT);
     {

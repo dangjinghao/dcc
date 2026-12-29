@@ -146,6 +146,10 @@ static void check_binary(Node *node, BinaryOp op, const char *msg) {
   check(node && node->kind == ND_BINARY && node->binary_op == op, msg);
 }
 
+static void check_unary(Node *node, UnaryOp op, const char *msg) {
+  check(node && node->kind == ND_UNARY && node->unary_op == op, msg);
+}
+
 static void check_eval_failure(Node *node, EvalReason reason, const char *msg) {
   int64_t val = -1;
   EvalFailure failure = {};
@@ -186,7 +190,8 @@ static void check_eval_api(void) {
                      "signed mul overflow reason/location mismatch");
 
   Node neg = {};
-  neg.kind = ND_NEG;
+  neg.kind = ND_UNARY;
+  neg.unary_op = UO_NEG;
   neg.ty = ty_int;
   neg.lhs = &min;
   check_eval_failure(&neg, EVAL_REASON_INT_OVERFLOW,
@@ -401,13 +406,17 @@ int main(int argc, char **argv) {
 
   check_value_probe(tu1.globals, "sem_var", CAST_LVALUE_TO_RVALUE, ND_VAR,
                     VC_LVALUE, TY_INT, TY_INT);
-  check_value_probe(tu1.globals, "sem_deref", CAST_LVALUE_TO_RVALUE, ND_DEREF,
-                    VC_LVALUE, TY_INT, TY_INT);
+  Node *deref =
+      check_value_probe(tu1.globals, "sem_deref", CAST_LVALUE_TO_RVALUE,
+                        ND_UNARY, VC_LVALUE, TY_INT, TY_INT);
+  check_unary(deref->lhs, UO_DEREF, "object deref op mismatch");
   check_value_probe(tu1.globals, "sem_func_designator",
                     CAST_FUNCTION_TO_POINTER, ND_VAR, VC_FUNCTION, TY_FUNC,
                     TY_PTR);
-  check_value_probe(tu1.globals, "sem_func_deref", CAST_FUNCTION_TO_POINTER,
-                    ND_DEREF, VC_FUNCTION, TY_FUNC, TY_PTR);
+  Node *func_deref =
+      check_value_probe(tu1.globals, "sem_func_deref", CAST_FUNCTION_TO_POINTER,
+                        ND_UNARY, VC_FUNCTION, TY_FUNC, TY_PTR);
+  check_unary(func_deref->lhs, UO_DEREF, "function deref op mismatch");
   check_value_probe(tu1.globals, "sem_array", CAST_ARRAY_TO_POINTER, ND_VAR,
                     VC_LVALUE, TY_ARRAY, TY_PTR);
   check_value_probe(tu1.globals, "sem_vla", CAST_ARRAY_TO_POINTER, ND_VAR,

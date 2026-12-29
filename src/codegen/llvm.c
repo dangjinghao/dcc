@@ -1137,8 +1137,10 @@ static LLVMValueRef gen_addr(Node *node) {
                   (LLVMValueRef)node->var->codegen_data);
     return (LLVMValueRef)node->var->codegen_data;
   }
-  case ND_DEREF:
-    return gen_expr(node->lhs);
+  case ND_UNARY:
+    if (node->unary_op == UO_DEREF)
+      return gen_expr(node->lhs);
+    break;
   case ND_MEMBER: {
     LLVMValueRef ptr = gen_addr(node->lhs);
     Type *lhs_ty = unwrap_atomic(node->lhs->ty);
@@ -2065,6 +2067,29 @@ static LLVMValueRef gen_expr_binary(Node *node) {
   }
 }
 
+static LLVMValueRef gen_expr_unary(Node *node) {
+  switch (node->unary_op) {
+  case UO_NEG:
+    return gen_expr_neg(node);
+  case UO_BITNOT: {
+    LLVMValueRef v = gen_expr(node->lhs);
+    return LLVMBuildNot(B, v, "bitnot");
+  }
+  case UO_NOT:
+    return gen_expr_not(node);
+  case UO_ADDR:
+    return gen_addr(node->lhs);
+  case UO_DEREF:
+    return gen_expr_deref(node);
+  case UO_POST_INC:
+    return gen_expr_post_inc_dec(node, true);
+  case UO_POST_DEC:
+    return gen_expr_post_inc_dec(node, false);
+  default:
+    unreachable();
+  }
+}
+
 static LLVMValueRef gen_expr(Node *node) {
   switch (node->kind) {
   case ND_NULL_EXPR: {
@@ -2073,8 +2098,8 @@ static LLVMValueRef gen_expr(Node *node) {
   case ND_NUM: {
     return gen_expr_num(node);
   }
-  case ND_NEG: {
-    return gen_expr_neg(node);
+  case ND_UNARY: {
+    return gen_expr_unary(node);
   }
   case ND_BINARY: {
     return gen_expr_binary(node);
@@ -2093,12 +2118,6 @@ static LLVMValueRef gen_expr(Node *node) {
   case ND_VAR: {
     return gen_expr_var(node);
   }
-  case ND_DEREF: {
-    return gen_expr_deref(node);
-  }
-  case ND_ADDR: {
-    return gen_addr(node->lhs);
-  }
   case ND_MEMBER: {
     return gen_expr_member(node);
   }
@@ -2113,13 +2132,6 @@ static LLVMValueRef gen_expr(Node *node) {
   }
   case ND_COND: {
     return gen_expr_cond(node);
-  }
-  case ND_BITNOT: {
-    LLVMValueRef v = gen_expr(node->lhs);
-    return LLVMBuildNot(B, v, "bitnot");
-  }
-  case ND_NOT: {
-    return gen_expr_not(node);
   }
   case ND_ALLOCA: {
     LLVMValueRef sz = gen_expr(node->lhs);
@@ -2141,12 +2153,6 @@ static LLVMValueRef gen_expr(Node *node) {
   }
   case ND_CAS: {
     return gen_expr_cas(node);
-  }
-  case ND_POST_INC: {
-    return gen_expr_post_inc_dec(node, true);
-  }
-  case ND_POST_DEC: {
-    return gen_expr_post_inc_dec(node, false);
   }
   case ND_VA_START: {
     llvm_va_start(gen_expr(node->lhs));

@@ -6,11 +6,9 @@
 #define array_string_item(X) [X] = #X
 
 static char *NodeKind_string[] = {
-    array_string_item(ND_NULL_EXPR), array_string_item(ND_NEG),
+    array_string_item(ND_NULL_EXPR), array_string_item(ND_UNARY),
     array_string_item(ND_BINARY),    array_string_item(ND_COND),
-    array_string_item(ND_MEMBER),    array_string_item(ND_ADDR),
-    array_string_item(ND_DEREF),     array_string_item(ND_NOT),
-    array_string_item(ND_BITNOT),    array_string_item(ND_RETURN),
+    array_string_item(ND_MEMBER),    array_string_item(ND_RETURN),
     array_string_item(ND_IF),        array_string_item(ND_FOR),
     array_string_item(ND_DO),        array_string_item(ND_SWITCH),
     array_string_item(ND_CASE),      array_string_item(ND_BLOCK),
@@ -23,8 +21,7 @@ static char *NodeKind_string[] = {
     array_string_item(ND_ASM),       array_string_item(ND_CAS),
     array_string_item(ND_EXCH),      array_string_item(ND_ALLOCA),
     array_string_item(ND_VA_START),  array_string_item(ND_VA_END),
-    array_string_item(ND_VA_COPY),   array_string_item(ND_POST_DEC),
-    array_string_item(ND_POST_INC),  array_string_item(ND__SEQ),
+    array_string_item(ND_VA_COPY),   array_string_item(ND__SEQ),
 };
 
 static char *BinaryOp_string[] = {
@@ -42,6 +39,13 @@ static char *BinaryOp_string[] = {
     array_string_item(BO_MOD_ASSIGN),   array_string_item(BO_BITAND_ASSIGN),
     array_string_item(BO_BITOR_ASSIGN), array_string_item(BO_BITXOR_ASSIGN),
     array_string_item(BO_SHL_ASSIGN),   array_string_item(BO_SHR_ASSIGN),
+};
+
+static char *UnaryOp_string[] = {
+    array_string_item(UO_NEG),      array_string_item(UO_BITNOT),
+    array_string_item(UO_NOT),      array_string_item(UO_ADDR),
+    array_string_item(UO_DEREF),    array_string_item(UO_POST_INC),
+    array_string_item(UO_POST_DEC),
 };
 
 static char *TypeKind_string[] = {
@@ -365,6 +369,9 @@ static char *node_label(Node *n) {
   char *label = NodeKind_string[n->kind];
 
   switch (n->kind) {
+  case ND_UNARY:
+    label = format("%s %s", kind, UnaryOp_string[n->unary_op]);
+    break;
   case ND_BINARY:
     label = format("%s %s", kind, BinaryOp_string[n->binary_op]);
     break;
@@ -477,16 +484,10 @@ static void write_node(ReprCtx *ctx, Node *n) {
     write_node_child(ctx, &cl, n->lhs);
     write_node_child(ctx, &cl, n->rhs);
     break;
-  case ND_NEG:
-  case ND_NOT:
-  case ND_BITNOT:
-  case ND_ADDR:
-  case ND_DEREF:
+  case ND_UNARY:
   case ND_CAST:
   case ND_ALLOCA:
   case ND_VA_END:
-  case ND_POST_DEC:
-  case ND_POST_INC:
   case ND_RETURN:
   case ND_EXPR_STMT:
   case ND_GOTO_EXPR:

@@ -274,14 +274,10 @@ Type *type_usual_arithmetic_conversion(Type *t1, Type *t2);
 
 typedef enum {
   ND_NULL_EXPR, // Do nothing
-  ND_NEG,       // unary -
+  ND_UNARY,     // Unary operator; see UnaryOp
   ND_BINARY,    // Binary operator; see BinaryOp
   ND_COND,      // ?:
   ND_MEMBER,    // . (struct member access)
-  ND_ADDR,      // unary &
-  ND_DEREF,     // unary *
-  ND_NOT,       // !
-  ND_BITNOT,    // ~
   ND_RETURN,    // "return"
   ND_IF,        // "if"
   ND_FOR,       // "for" or "while"
@@ -308,8 +304,6 @@ typedef enum {
   ND_VA_START,  // va_start
   ND_VA_END,    // va_end
   ND_VA_COPY,   // va_copy
-  ND_POST_INC,  // i++
-  ND_POST_DEC,  // i--
   // internal sequenced expression, returns the last expr,
   // used to replace comma lowering
   ND__SEQ,
@@ -346,6 +340,16 @@ typedef enum {
   BO_SHR_ASSIGN,    // >>=
 } BinaryOp;
 
+typedef enum {
+  UO_NEG,      // unary -
+  UO_BITNOT,   // ~
+  UO_NOT,      // !
+  UO_ADDR,     // unary &
+  UO_DEREF,    // unary *
+  UO_POST_INC, // i++
+  UO_POST_DEC, // i--
+} UnaryOp;
+
 // Ordered sequence of expression nodes for ND__SEQ.
 ARRAY_DEFINE(NodeSeq, Node *, seq_push, 8)
 
@@ -373,11 +377,12 @@ typedef enum {
 struct Node {
   NodeKind kind : 16;         // Node kind
   ValueCategory category : 8; // Value category before decay
-  // Active member selected by kind: cast_kind for ND_CAST, binary_op for
-  // ND_BINARY.
+  // Active member selected by kind: cast_kind for ND_CAST, unary_op for
+  // ND_UNARY, binary_op for ND_BINARY.
   union {
     CastKind cast_kind : 8;
     BinaryOp binary_op : 8;
+    UnaryOp unary_op : 8;
   };
   Node *next; // Next node
   Type *ty; // Type, e.g. int or pointer to int or function calling return type

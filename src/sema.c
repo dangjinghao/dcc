@@ -611,18 +611,51 @@ static void sema_cond(Node *node) {
 
 static void sema_unary_arithmetic(Node *node) {
   node->lhs = sema_value(node->lhs);
-  switch (node->kind) {
-  case ND_BITNOT:
+  switch (node->unary_op) {
+  case UO_BITNOT:
     if (!is_integer(node->lhs->ty))
       error_tok(node->lhs->tok,
                 "invalid argument type (non-integer) for ~ operation");
     node->lhs = integer_promotion(node->lhs);
     node->ty = node->lhs->ty;
     return;
-  case ND_NEG:
+  case UO_NEG:
     if (!is_numeric(node->lhs->ty))
       error_tok(node->lhs->tok, "invalid operand to unary -");
     node->lhs = integer_promotion(node->lhs);
+    node->ty = node->lhs->ty;
+    return;
+  default:
+    unreachable();
+  }
+}
+
+static void sema_unary(Node *node) {
+  switch (node->unary_op) {
+  case UO_NEG:
+  case UO_BITNOT:
+    sema_unary_arithmetic(node);
+    return;
+  case UO_NOT:
+    node->lhs = sema_value(node->lhs);
+    node->ty = ty_int;
+    return;
+  case UO_ADDR:
+    node->ty = pointer_to(node->lhs->ty);
+    return;
+  case UO_DEREF: {
+    node->lhs = sema_value(node->lhs);
+    Type *base = type_base(node->lhs->ty);
+    if (!base)
+      error_tok(node->tok, "invalid pointer dereference");
+    if (unwrap_atomic(base)->kind == TY_VOID)
+      error_tok(node->tok, "dereferencing a void pointer");
+    node->ty = base;
+    return;
+  }
+  case UO_POST_INC:
+  case UO_POST_DEC:
+    sema_modifiable_lvalue(node->lhs);
     node->ty = node->lhs->ty;
     return;
   default:
@@ -740,10 +773,13 @@ static ValueCategory sema_value_category(Node *node) {
     return VC_LVALUE;
   case ND_VLA_PTR:
     return VC_LVALUE;
-  case ND_DEREF:
-    if (node->ty && unwrap_atomic(node->ty)->kind == TY_FUNC)
-      return VC_FUNCTION;
-    return VC_LVALUE;
+  case ND_UNARY:
+    if (node->unary_op == UO_DEREF) {
+      if (node->ty && unwrap_atomic(node->ty)->kind == TY_FUNC)
+        return VC_FUNCTION;
+      return VC_LVALUE;
+    }
+    return VC_RVALUE;
   case ND_MEMBER:
     if (node->lhs && node->lhs->category == VC_LVALUE)
       return VC_LVALUE;
@@ -811,13 +847,8 @@ void sema_expr(Node *node) {
   case ND_BINARY:
     sema_binary(node);
     break;
-  case ND_BITNOT:
-  case ND_NEG:
-    sema_unary_arithmetic(node);
-    break;
-  case ND_NOT:
-    node->lhs = sema_value(node->lhs);
-    node->ty = ty_int;
+  case ND_UNARY:
+    sema_unary(node);
     break;
   case ND_COND:
     sema_cond(node);
@@ -827,19 +858,6 @@ void sema_expr(Node *node) {
     Type *base = node->lhs ? unwrap_atomic(node->lhs->ty) : NULL;
     int quals = base ? (base->quals & (QUAL_CONST | QUAL_VOLATILE)) : 0;
     node->ty = qualify_type(ty, quals);
-    break;
-  }
-  case ND_ADDR:
-    node->ty = pointer_to(node->lhs->ty);
-    break;
-  case ND_DEREF: {
-    node->lhs = sema_value(node->lhs);
-    Type *base = type_base(node->lhs->ty);
-    if (!base)
-      error_tok(node->tok, "invalid pointer dereference");
-    if (unwrap_atomic(base)->kind == TY_VOID)
-      error_tok(node->tok, "dereferencing a void pointer");
-    node->ty = base;
     break;
   }
   case ND_STMT_EXPR:
@@ -879,11 +897,6 @@ void sema_expr(Node *node) {
   case ND_VA_END:
   case ND_VA_COPY:
     node->ty = ty_void;
-    break;
-  case ND_POST_INC:
-  case ND_POST_DEC:
-    sema_modifiable_lvalue(node->lhs);
-    node->ty = node->lhs->ty;
     break;
   case ND__SEQ:
     node->ty = ty_void;

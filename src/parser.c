@@ -285,8 +285,9 @@ static Node *new_binary(BinaryOp op, Node *lhs, Node *rhs, Token *tok) {
   return node;
 }
 
-static Node *new_unary(NodeKind kind, Node *expr, Token *tok) {
-  Node *node = new_node(kind, tok);
+static Node *new_unary(UnaryOp op, Node *expr, Token *tok) {
+  Node *node = new_node(ND_UNARY, tok);
+  node->unary_op = op;
   node->lhs = expr;
   sema_expr(node);
   return node;
@@ -1164,7 +1165,12 @@ static Node *sizeof_type(Parser *p, Type *ty, Token *tok) {
   return seq;
 }
 
-static Node *new_alloca(Node *sz) { return new_unary(ND_ALLOCA, sz, sz->tok); }
+static Node *new_alloca(Node *sz) {
+  Node *node = new_node(ND_ALLOCA, sz->tok);
+  node->lhs = sz;
+  sema_expr(node);
+  return node;
+}
 
 // (asm-labels | attribute)*
 static void after_declaration(Parser *p, Obj *var) {
@@ -1756,7 +1762,7 @@ static Node *init_desg_expr(InitDesg *desg, Token *tok) {
 
   Node *lhs = init_desg_expr(desg->next, tok);
   Node *rhs = new_num(desg->idx, tok);
-  return new_unary(ND_DEREF, new_binary(BO_ADD, lhs, rhs, tok), tok);
+  return new_unary(UO_DEREF, new_binary(BO_ADD, lhs, rhs, tok), tok);
 }
 
 static void create_lvar_init(Node *seq, Initializer *init, Type *ty,
@@ -2485,7 +2491,7 @@ static Node *parse_prefix(Parser *p, bool allow_cast) {
 
   if (tok->kind == TK_MINUS) {
     advance(p);
-    return new_unary(ND_NEG, parse_expr(p, BP_PREFIX), tok);
+    return new_unary(UO_NEG, parse_expr(p, BP_PREFIX), tok);
   }
 
   if (tok->kind == TK_AMP) {
@@ -2494,23 +2500,23 @@ static Node *parse_prefix(Parser *p, bool allow_cast) {
     // NO TYPE DECAY
     if (lhs->kind == ND_MEMBER && lhs->member->is_bitfield)
       error_tok(tok, "cannot take address of bitfield");
-    return new_unary(ND_ADDR, lhs, tok);
+    return new_unary(UO_ADDR, lhs, tok);
   }
 
   if (tok->kind == TK_STAR) {
     advance(p);
     Node *node = parse_expr(p, BP_PREFIX);
-    return new_unary(ND_DEREF, node, tok);
+    return new_unary(UO_DEREF, node, tok);
   }
 
   if (tok->kind == TK_BANG) {
     advance(p);
-    return new_unary(ND_NOT, parse_expr(p, BP_PREFIX), tok);
+    return new_unary(UO_NOT, parse_expr(p, BP_PREFIX), tok);
   }
 
   if (tok->kind == TK_TILDE) {
     advance(p);
-    return new_unary(ND_BITNOT, parse_expr(p, BP_PREFIX), tok);
+    return new_unary(UO_BITNOT, parse_expr(p, BP_PREFIX), tok);
   }
 
   // Read ++i as i+=1
@@ -2951,13 +2957,6 @@ static Node *struct_ref(Node *node, Token *tok) {
   return node;
 }
 
-static Node *new_post_inc_dec(Node *node, Token *tok, bool is_inc) {
-  Node *r = new_node(is_inc ? ND_POST_INC : ND_POST_DEC, tok);
-  r->lhs = node;
-  sema_expr(r);
-  return r;
-}
-
 // postfix-tail = "[" expr "]"
 //              | "(" func-args ")"
 //              | "." ident
@@ -2974,7 +2973,7 @@ static Node *parse_postfix(Parser *p, Node *node, Token *tok) {
     // x[y] is short for *(x+y)
     Node *idx = expr(p);
     expect(p, TK_RBRACKET);
-    return new_unary(ND_DEREF, new_binary(BO_ADD, node, idx, tok), tok);
+    return new_unary(UO_DEREF, new_binary(BO_ADD, node, idx, tok), tok);
   }
   case TK_DOT: {
     Token *member = advance(p);
@@ -2983,13 +2982,13 @@ static Node *parse_postfix(Parser *p, Node *node, Token *tok) {
   case TK_ARROW: {
     // x->y is short for (*x).y
     Token *member = advance(p);
-    node = new_unary(ND_DEREF, node, tok);
+    node = new_unary(UO_DEREF, node, tok);
     return struct_ref(node, member);
   }
   case TK_INC:
-    return new_post_inc_dec(node, tok, true);
+    return new_unary(UO_POST_INC, node, tok);
   case TK_DEC:
-    return new_post_inc_dec(node, tok, false);
+    return new_unary(UO_POST_DEC, node, tok);
   default:
     error_tok(tok, "invalid postfix operator");
   }
