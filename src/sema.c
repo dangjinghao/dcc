@@ -28,7 +28,6 @@ static Node *new_cast_node(Node *expr, Type *ty, CastKind kind) {
   node->ty = copy_type(ty);
   node->category = VC_RVALUE;
   node->cast_kind = kind;
-  node->next = expr->next;
   return node;
 }
 

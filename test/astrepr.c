@@ -83,3 +83,14 @@ int sem_nested_switch(int x, int y) {
 }
 
 double sem_double_literal(void) { return 1.25; }
+
+/* Argument-list separation probes. */
+int arg_many(int, int, int, int, int, int);
+int arg_pair(int, int);
+
+void sem_empty_args(void) { fixed_zero(); }
+void sem_many_args(void) { arg_many(1, 2, 3, 4, 5, 6); }
+void sem_nested_args(void) { arg_pair(arg_pair(1, 2), arg_pair(3, 4)); }
+void sem_fixed_many(int, double, char, short, long, float);
+void sem_fixed_many_call(void) { sem_fixed_many(1.5, 2, 3, 4, 5, 6); }
+void sem_variadic_promote(float f, unsigned char c) { variadic(1, f, c, 2.5f); }

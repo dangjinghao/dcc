@@ -3005,22 +3005,20 @@ static Node *funcall(Parser *p, Node *fn) {
 
   Type *ty = fn_ty->ptr.base;
 
-  Node head = {};
-  Node *cur = &head;
-  int arg_idx = 0;
+  ExprArray args = {};
 
   while (!check(p, TK_RPAREN)) {
-    if (cur != &head)
+    if (args.len)
       expect(p, TK_COMMA);
 
     Node *arg = assign(p);
     arg = sema_value(arg);
 
-    if (arg_idx >= ty->func.count && ty->func.kind == FUNC_FIXED)
+    if (args.len >= ty->func.count && ty->func.kind == FUNC_FIXED)
       error_tok(peek(p), "too many arguments");
 
-    if (arg_idx < ty->func.count) {
-      arg = sema_assign_convert(ty->func.params[arg_idx], arg);
+    if (args.len < ty->func.count) {
+      arg = sema_assign_convert(ty->func.params[args.len], arg);
     } else if (arg->ty->kind == TY_FLOAT) {
       // If parameter type is omitted (e.g. in "...", it's va function), float
       // arguments are promoted to double.
@@ -3030,11 +3028,10 @@ static Node *funcall(Parser *p, Node *fn) {
       arg = integer_promotion(arg);
     }
 
-    arg_idx++;
-    cur = cur->next = arg;
+    expr_array_push(&args, arg);
   }
 
-  if (arg_idx < ty->func.count)
+  if (args.len < ty->func.count)
     error_tok(peek(p), "too few arguments");
 
   Token *rparen = expect(p, TK_RPAREN);
@@ -3043,7 +3040,7 @@ static Node *funcall(Parser *p, Node *fn) {
   node->lhs = fn;
   node->func_ty = ty;
   node->ty = ty->func.ret;
-  node->args = head.next;
+  node->args = args;
   sema_expr(node);
 
   return node;

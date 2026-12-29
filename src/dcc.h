@@ -352,6 +352,8 @@ typedef enum {
 
 // Ordered sequence of expression nodes for ND__SEQ.
 ARRAY_DEFINE(NodeSeq, Node *, seq_push, 8)
+// Ordered argument list for ND_FUNCALL.
+ARRAY_DEFINE(ExprArray, Node *, expr_array_push, 4)
 
 typedef enum {
   VC_NONE = 0,
@@ -384,7 +386,7 @@ struct Node {
     BinaryOp binary_op : 8;
     UnaryOp unary_op : 8;
   };
-  Node *next; // Next node
+  Node *next; // Next statement in a list
   Type *ty; // Type, e.g. int or pointer to int or function calling return type
   Token *tok; // Representative token
 
@@ -410,7 +412,11 @@ struct Node {
 
   // Function call
   Type *func_ty;
-  Node *args;
+  // ND_FUNCALL arguments or ND__SEQ expressions.
+  union {
+    ExprArray args;
+    NodeSeq *_seq;
+  };
 
   // Goto or labeled statement, or labels-as-values
   char *label;
@@ -443,7 +449,6 @@ struct Node {
   uint64_t val;
   long double fval;
 
-  NodeSeq *_seq;
   Type *compute_ty; // Compound assignment operation type before writeback
 };
 

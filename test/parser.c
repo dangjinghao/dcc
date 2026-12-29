@@ -67,6 +67,19 @@ static Node *check_value_probe(Obj *globals, const char *name,
   return expr;
 }
 
+static ExprArray *check_call_args(Node *call, int count) {
+  check(call && call->kind == ND_FUNCALL && call->args.len == count &&
+            (count == 0 ? call->args.data == NULL : call->args.data != NULL),
+        "call argument count mismatch");
+  return &call->args;
+}
+
+static void check_arg_cast(Node *arg, CastKind kind, TypeKind type) {
+  check(arg && arg->kind == ND_CAST && arg->cast_kind == kind && arg->ty &&
+            arg->ty->kind == type,
+        "argument conversion mismatch");
+}
+
 static Node *check_int_lvalue_conversion(Node *expr, const char *msg) {
   check(expr && expr->kind == ND_CAST && expr->category == VC_RVALUE &&
             expr->cast_kind == CAST_LVALUE_TO_RVALUE && expr->ty &&
@@ -77,6 +90,58 @@ static Node *check_int_lvalue_conversion(Node *expr, const char *msg) {
             child->ty && child->ty->kind == TY_INT,
         msg);
   return child;
+}
+
+static void check_call_api(Obj *globals) {
+  ExprArray *fixed_args =
+      check_call_args(check_probe(globals, "sem_fixed_call"), 1);
+  check_arg_cast(fixed_args->data[0], CAST_FLOATING, TY_INT);
+
+  check_call_args(check_probe(globals, "sem_empty_args"), 0);
+
+  ExprArray *many_args =
+      check_call_args(check_probe(globals, "sem_many_args"), 6);
+  array_for_index(many_args, i) {
+    Node *arg = many_args->data[i];
+    check(arg && arg->kind == ND_NUM && arg->val == (uint64_t)(i + 1) &&
+              arg->next == NULL,
+          "argument order mismatch");
+  }
+
+  ExprArray *nested_args =
+      check_call_args(check_probe(globals, "sem_nested_args"), 2);
+  uint64_t expected = 1;
+  for (int side = 0; side < 2; side++) {
+    ExprArray *inner_args = check_call_args(nested_args->data[side], 2);
+    array_for_index(inner_args, i) {
+      Node *arg = inner_args->data[i];
+      check(arg && arg->kind == ND_NUM && arg->val == expected,
+            "nested call argument mismatch");
+      expected++;
+    }
+  }
+
+  ExprArray *fixed_many_args =
+      check_call_args(check_probe(globals, "sem_fixed_many_call"), 6);
+  const CastKind fixed_casts[] = {
+      CAST_FLOATING, CAST_FLOATING, CAST_INTEGRAL,
+      CAST_INTEGRAL, CAST_INTEGRAL, CAST_FLOATING,
+  };
+  const TypeKind fixed_types[] = {
+      TY_INT, TY_DOUBLE, TY_CHAR, TY_SHORT, TY_LONG, TY_FLOAT,
+  };
+  array_for_index(fixed_many_args, i) {
+    check_arg_cast(fixed_many_args->data[i], fixed_casts[i], fixed_types[i]);
+  }
+
+  ExprArray *variadic_args =
+      check_call_args(check_probe(globals, "sem_variadic_promote"), 4);
+  check(variadic_args->data[0]->kind == ND_NUM &&
+            variadic_args->data[0]->val == 1,
+        "fixed variadic argument mismatch");
+  check_arg_cast(variadic_args->data[1], CAST_FLOATING, TY_DOUBLE);
+  check_arg_cast(variadic_args->data[2], CAST_INTEGRAL, TY_INT);
+  check_arg_cast(variadic_args->data[3], CAST_FLOATING, TY_DOUBLE);
 }
 
 static void check_type_api(void) {
@@ -448,11 +513,7 @@ int main(int argc, char **argv) {
             assign->rhs->cast_kind == CAST_FLOATING,
         "assignment rhs should use floating conversion");
 
-  Node *call = check_probe(tu1.globals, "sem_fixed_call");
-  check(call->kind == ND_FUNCALL && call->args && call->args->kind == ND_CAST &&
-            call->args->cast_kind == CAST_FLOATING && call->args->ty &&
-            call->args->ty->kind == TY_INT,
-        "fixed parameter should be assignment-converted");
+  check_call_api(tu1.globals);
 
   Node *shift = check_probe(tu1.globals, "sem_shift");
   check_binary(shift, BO_SHL, "shift kind/op mismatch");

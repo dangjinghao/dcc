@@ -1576,7 +1576,7 @@ static LLVMValueRef gen_expr_funcall(Node *node) {
   // extract the function type from ponter because LLVM only can recognise
   // this format
   Type *F_ty = node->func_ty;
-  size_t arg_count = next_iter_count(node->args);
+  size_t arg_count = node->args.len;
   if (is_large_agg_type(F_ty->func.ret)) {
     arg_count++;
   }
@@ -1589,7 +1589,8 @@ static LLVMValueRef gen_expr_funcall(Node *node) {
     args[arg_idx++] = large_agg_ptr;
   }
 
-  for (Node *arg = node->args; arg; arg = arg->next) {
+  array_for_index(&node->args, i) {
+    Node *arg = node->args.data[i];
     LLVMValueRef v = gen_expr(arg);
     if (needs_abi_coercion(arg->ty))
       v = coerce_value(v, arg->ty, abi_coerce_arg_type(arg->ty));

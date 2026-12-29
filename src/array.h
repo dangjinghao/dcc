@@ -36,10 +36,13 @@ static inline void *array_grow(void *data, int len, int *cap, int initial,
     int cap;                                                                   \
   } NAME;                                                                      \
   static inline T *PUSH(NAME *arr, T val) {                                    \
-    arr->data = (typeof(arr->data))array_grow(                                 \
-        arr->data, arr->len, &arr->cap, INITIAL_CAP, sizeof(T));               \
+    arr->data = (typeof(arr->data))array_grow(arr->data, arr->len, &arr->cap,  \
+                                              INITIAL_CAP, sizeof(T));         \
     arr->data[arr->len] = val;                                                 \
     return &arr->data[arr->len++];                                             \
   }
+
+#define array_for_index(arr, i)                                                \
+  for (int i = 0, dcc_array_len_ = (arr)->len; i < dcc_array_len_; i++)
 
 #endif

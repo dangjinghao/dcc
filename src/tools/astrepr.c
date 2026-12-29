@@ -208,10 +208,9 @@ static void write_member_child(ReprCtx *ctx, ChildList *cl, Member *mem) {
   write_member(ctx, mem);
 }
 
-// Statement and argument lists both use next today, so they share this
-// traversal; the comment records both relationships for the layout migration.
-static void write_next_list(ReprCtx *ctx, ChildList *cl, Node *n) {
-  for (Node *cur = n; cur; cur = cur->next) {
+// Statement lists are linked through next.
+static void write_stmt_list(ReprCtx *ctx, ChildList *cl, Node *stmt) {
+  for (Node *cur = stmt; cur; cur = cur->next) {
     childlist_add_start(cl);
     write_node(ctx, cur);
   }
@@ -507,11 +506,14 @@ static void write_node(ReprCtx *ctx, Node *n) {
     break;
   case ND_FUNCALL:
     write_node_child(ctx, &cl, n->lhs);
-    write_next_list(ctx, &cl, n->args);
+    array_for_index(&n->args, idx) {
+      childlist_add_start(&cl);
+      write_node(ctx, n->args.data[idx]);
+    }
     break;
   case ND_STMT_EXPR:
   case ND_BLOCK:
-    write_next_list(ctx, &cl, n->body);
+    write_stmt_list(ctx, &cl, n->body);
     break;
   case ND_CAS:
     write_cas(ctx, &cl, n);
