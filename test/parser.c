@@ -122,6 +122,40 @@ static void check_type_api(void) {
         "VLA selects fixed length");
 }
 
+static Node num_node(uint64_t val) {
+  Node node = {};
+  node.kind = ND_NUM;
+  node.ty = ty_int;
+  node.val = val;
+  return node;
+}
+
+static void check_eval_api(void) {
+  Node one = num_node(1);
+  Node zero = num_node(0);
+  Node mod = {};
+  mod.kind = ND_MOD;
+  mod.ty = ty_int;
+  mod.lhs = &one;
+  mod.rhs = &zero;
+
+  Node *bad = NULL;
+  check(eval_ice(&mod, NULL, &bad) == EVAL_INVALID && bad == &mod,
+        "eval_ice with NULL out must reject division by zero");
+
+  Node lhs_zero = num_node(0);
+  Node logand = {};
+  logand.kind = ND_LOGAND;
+  logand.ty = ty_int;
+  logand.lhs = &lhs_zero;
+  logand.rhs = &mod;
+
+  int64_t val = -1;
+  bad = NULL;
+  check(eval_ice(&logand, &val, &bad) == EVAL_OK && val == 0,
+        "short-circuited 0 && (1 % 0) must evaluate to zero");
+}
+
 int main(int argc, char **argv) {
   if (argc != 2) {
     fprintf(stderr, "usage: %s <parser-input>\n", argv[0]);
@@ -129,6 +163,7 @@ int main(int argc, char **argv) {
   }
 
   check_type_api();
+  check_eval_api();
 
   TranslationUnit tu1 = parse_file(argv[1]);
   TranslationUnit tu2 = parse_file(argv[1]);

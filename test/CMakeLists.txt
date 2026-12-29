@@ -156,3 +156,8 @@ _dcc_add_parser_error_test(invalid-static-init-local "not a compile-time constan
 _dcc_add_parser_error_test(invalid-static-init-divzero "not a compile-time constant")
 _dcc_add_parser_error_test(invalid-static-init-shift "not a compile-time constant")
 _dcc_add_parser_error_test(invalid-static-init-comma "not a compile-time constant")
+_dcc_add_parser_error_test(invalid-ice-float-op "not a compile-time constant")
+_dcc_add_parser_error_test(invalid-ice-array-divzero "not a compile-time constant")
+_dcc_add_parser_error_test(invalid-ice-bitfield "not a compile-time constant")
+_dcc_add_parser_error_test(invalid-ice-short-circuit-call "not a compile-time constant")
+_dcc_add_parser_error_test(invalid-ice-vla-storage "variable-sized object")

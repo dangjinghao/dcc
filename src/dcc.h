@@ -558,7 +558,15 @@ void parse(TranslationUnit *tu);
 /// consteval.c
 //
 
-int64_t eval(Node *node);
+typedef enum {
+  EVAL_OK,
+  EVAL_NOT_CONSTANT,
+  EVAL_INVALID,
+} EvalStatus;
+
+EvalStatus eval_ice(Node *node, int64_t *out, Node **failed);
+EvalStatus eval_array_len(Node *node, int64_t *out, Node **failed);
+noreturn void eval_error(Node *node);
 bool is_null_pointer_constant(Node *node);
 void sema_static_initializer(Initializer *init);
 

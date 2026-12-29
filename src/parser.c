@@ -199,7 +199,6 @@ static Node *compound_stmt(Parser *p);
 static Node *stmt(Parser *p);
 static Node *expr_stmt(Parser *p);
 static Node *expr(Parser *p);
-static bool is_const_expr(Node *node);
 static int64_t const_expr(Parser *p);
 static Node *assign(Parser *p);
 static Node *parse_expr(Parser *p, int min_bp);
@@ -895,11 +894,16 @@ static Declarator array_dimensions(Parser *p, Declarator decl) {
   Declarator base = type_suffix(p, decl);
   Type *ty = base.ty;
 
+  int64_t len;
+  Node *bad = NULL;
+  EvalStatus st = eval_array_len(expr, &len, &bad);
+  if (st == EVAL_INVALID)
+    eval_error(bad ? bad : expr);
   Type *arr;
-  if (ty->kind == TY_VLA || !is_const_expr(expr))
+  if (ty->kind == TY_VLA || st == EVAL_NOT_CONSTANT)
     arr = vla_of(ty, expr);
   else
-    arr = array_of(ty, eval(expr));
+    arr = array_of(ty, len);
   arr->quals = quals;
   return (Declarator){.ty = arr};
 }
@@ -1204,6 +1208,11 @@ static Node *declaration(Parser *p, Type *basety, VarAttr *attr,
 
     if (attr && attr->is_inline)
       error_tok(peek(p), "'inline' can only appear on functions");
+
+    if (ty->kind == TY_VLA &&
+        (is_global || (attr && (attr->is_static || attr->is_extern))))
+      error_tok(decl.name,
+                "variable-sized object may not have static storage duration");
 
     if (is_global || (attr && attr->is_extern)) {
       parse_gvar_decl(p, attr, &decl, is_global);
@@ -2204,47 +2213,13 @@ static Node *expr_stmt(Parser *p) {
 // expr = parse_expr(BP_COMMA)
 static Node *expr(Parser *p) { return parse_expr(p, BP_COMMA); }
 
-static bool is_const_expr(Node *node) {
-  switch (node->kind) {
-  case ND_ADD:
-  case ND_SUB:
-  case ND_MUL:
-  case ND_DIV:
-  case ND_BITAND:
-  case ND_BITOR:
-  case ND_BITXOR:
-  case ND_SHL:
-  case ND_SHR:
-  case ND_EQ:
-  case ND_NE:
-  case ND_LT:
-  case ND_LE:
-  case ND_LOGAND:
-  case ND_LOGOR:
-    return is_const_expr(node->lhs) && is_const_expr(node->rhs);
-  case ND_COND:
-    if (!is_const_expr(node->cond))
-      return false;
-    return is_const_expr(eval(node->cond) ? node->then : node->_else);
-  case ND_COMMA:
-    return is_const_expr(node->rhs);
-  case ND_NEG:
-  case ND_NOT:
-  case ND_BITNOT:
-  case ND_CAST:
-    return is_const_expr(node->lhs);
-  case ND_NUM:
-    return true;
-  default:
-    break;
-  }
-
-  return false;
-}
-
 static int64_t const_expr(Parser *p) {
   Node *node = conditional(p);
-  return eval(node);
+  int64_t val;
+  Node *bad = NULL;
+  if (eval_ice(node, &val, &bad) != EVAL_OK)
+    eval_error(bad ? bad : node);
+  return val;
 }
 
 // assign = parse_expr(BP_ASSIGN)
