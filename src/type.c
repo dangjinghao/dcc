@@ -559,7 +559,7 @@ Type *array_of(Type *base, int len) {
   return ty;
 }
 
-Type *vla_of(Type *base, Node *len) {
+Type *vla_of(Type *base, Expr *len) {
   Type *ty = new_type(TY_VLA);
   ty->vla.elem = base;
   ty->vla.len = len;

@@ -26,40 +26,38 @@ static Obj *find_function(Obj *globals, const char *name) {
   return NULL;
 }
 
-static Node *check_probe(Obj *globals, const char *name) {
+static Expr *check_probe(Obj *globals, const char *name) {
   Obj *fn = find_function(globals, name);
   check(fn && fn->fn && fn->fn->body, "missing expression probe");
-  Node *block = fn->fn->body;
-  check(block->kind == ND_BLOCK && block->category == VC_NONE,
-        "block should have no value category");
-  Node *stmt = block->body;
+  Stmt *block = fn->fn->body;
+  check(block->kind == ND_BLOCK, "probe body should be a block statement");
+  Stmt *stmt = block->body;
   while (stmt && stmt->next)
     stmt = stmt->next;
-  check(stmt && (stmt->kind == ND_EXPR_STMT || stmt->kind == ND_RETURN) &&
-            stmt->category == VC_NONE,
-        "statement should have no value category");
-  check(stmt->lhs, "probe missing expression");
-  return stmt->lhs;
+  check(stmt && (stmt->kind == ND_EXPR_STMT || stmt->kind == ND_RETURN),
+        "statement kind mismatch");
+  check(stmt->expr, "probe missing expression");
+  return stmt->expr;
 }
 
-static void check_expr(Obj *globals, const char *name, NodeKind kind,
+static void check_expr(Obj *globals, const char *name, ExprKind kind,
                        ValueCategory category, CastKind cast_kind) {
-  Node *expr = check_probe(globals, name);
+  Expr *expr = check_probe(globals, name);
   check(expr->kind == kind && expr->category == category &&
             expr->cast_kind == cast_kind,
         "expression metadata mismatch");
 }
 
-static Node *check_value_probe(Obj *globals, const char *name,
-                               CastKind cast_kind, NodeKind child_kind,
+static Expr *check_value_probe(Obj *globals, const char *name,
+                               CastKind cast_kind, ExprKind child_kind,
                                ValueCategory child_category,
                                TypeKind child_type, TypeKind value_type) {
-  Node *expr = check_probe(globals, name);
+  Expr *expr = check_probe(globals, name);
   check(expr->kind == ND_CAST && expr->category == VC_RVALUE &&
             expr->cast_kind == cast_kind && expr->ty &&
             expr->ty->kind == value_type,
         "value conversion wrapper mismatch");
-  Node *child = expr->lhs;
+  Expr *child = expr->lhs;
   check(child && child->kind == child_kind &&
             child->category == child_category && child->ty &&
             child->ty->kind == child_type,
@@ -67,25 +65,25 @@ static Node *check_value_probe(Obj *globals, const char *name,
   return expr;
 }
 
-static ExprArray *check_call_args(Node *call, int count) {
+static ExprArray *check_call_args(Expr *call, int count) {
   check(call && call->kind == ND_FUNCALL && call->args.len == count &&
             (count == 0 ? call->args.data == NULL : call->args.data != NULL),
         "call argument count mismatch");
   return &call->args;
 }
 
-static void check_arg_cast(Node *arg, CastKind kind, TypeKind type) {
+static void check_arg_cast(Expr *arg, CastKind kind, TypeKind type) {
   check(arg && arg->kind == ND_CAST && arg->cast_kind == kind && arg->ty &&
             arg->ty->kind == type,
         "argument conversion mismatch");
 }
 
-static Node *check_int_lvalue_conversion(Node *expr, const char *msg) {
+static Expr *check_int_lvalue_conversion(Expr *expr, const char *msg) {
   check(expr && expr->kind == ND_CAST && expr->category == VC_RVALUE &&
             expr->cast_kind == CAST_LVALUE_TO_RVALUE && expr->ty &&
             expr->ty->kind == TY_INT,
         msg);
-  Node *child = expr->lhs;
+  Expr *child = expr->lhs;
   check(child && child->kind == ND_VAR && child->category == VC_LVALUE &&
             child->ty && child->ty->kind == TY_INT,
         msg);
@@ -102,9 +100,8 @@ static void check_call_api(Obj *globals) {
   ExprArray *many_args =
       check_call_args(check_probe(globals, "sem_many_args"), 6);
   array_for_index(many_args, i) {
-    Node *arg = many_args->data[i];
-    check(arg && arg->kind == ND_NUM && arg->val == (uint64_t)(i + 1) &&
-              arg->next == NULL,
+    Expr *arg = many_args->data[i];
+    check(arg && arg->kind == ND_NUM && arg->val == (uint64_t)(i + 1),
           "argument order mismatch");
   }
 
@@ -114,7 +111,7 @@ static void check_call_api(Obj *globals) {
   for (int side = 0; side < 2; side++) {
     ExprArray *inner_args = check_call_args(nested_args->data[side], 2);
     array_for_index(inner_args, i) {
-      Node *arg = inner_args->data[i];
+      Expr *arg = inner_args->data[i];
       check(arg && arg->kind == ND_NUM && arg->val == expected,
             "nested call argument mismatch");
       expected++;
@@ -177,7 +174,7 @@ static void check_type_api(void) {
   check(is_compatible(en, ty_int) && is_compatible(ty_int, en) &&
             !is_same_type(en, ty_int),
         "enum and int compatible but not same");
-  Node len = {};
+  Expr len = {};
   Type *vla = vla_of(ty_int, &len);
   Type *vu = composite_type(vla, array_of(ty_int, -1));
   check(vu && vu->kind == TY_VLA && vu->vla.len == &len,
@@ -187,18 +184,18 @@ static void check_type_api(void) {
         "VLA selects fixed length");
 }
 
-static Node num_node_ty(uint64_t val, Type *ty) {
-  Node node = {};
+static Expr num_node_ty(uint64_t val, Type *ty) {
+  Expr node = {};
   node.kind = ND_NUM;
   node.ty = ty;
   node.val = val;
   return node;
 }
 
-static Node num_node(uint64_t val) { return num_node_ty(val, ty_int); }
+static Expr num_node(uint64_t val) { return num_node_ty(val, ty_int); }
 
-static Node binary_node(BinaryOp op, Type *ty, Node *lhs, Node *rhs) {
-  Node node = {};
+static Expr binary_node(BinaryOp op, Type *ty, Expr *lhs, Expr *rhs) {
+  Expr node = {};
   node.kind = ND_BINARY;
   node.binary_op = op;
   node.ty = ty;
@@ -207,15 +204,15 @@ static Node binary_node(BinaryOp op, Type *ty, Node *lhs, Node *rhs) {
   return node;
 }
 
-static void check_binary(Node *node, BinaryOp op, const char *msg) {
+static void check_binary(Expr *node, BinaryOp op, const char *msg) {
   check(node && node->kind == ND_BINARY && node->binary_op == op, msg);
 }
 
-static void check_unary(Node *node, UnaryOp op, const char *msg) {
+static void check_unary(Expr *node, UnaryOp op, const char *msg) {
   check(node && node->kind == ND_UNARY && node->unary_op == op, msg);
 }
 
-static void check_eval_failure(Node *node, EvalReason reason, const char *msg) {
+static void check_eval_failure(Expr *node, EvalReason reason, const char *msg) {
   int64_t val = -1;
   EvalFailure failure = {};
   check(eval_ice(node, &val, &failure) == EVAL_INVALID &&
@@ -224,9 +221,9 @@ static void check_eval_failure(Node *node, EvalReason reason, const char *msg) {
 }
 
 static void check_eval_api(void) {
-  Node one = num_node(1);
-  Node zero = num_node(0);
-  Node mod = binary_node(BO_MOD, ty_int, &one, &zero);
+  Expr one = num_node(1);
+  Expr zero = num_node(0);
+  Expr mod = binary_node(BO_MOD, ty_int, &one, &zero);
 
   EvalFailure failure = {};
   check(eval_ice(&mod, NULL, &failure) == EVAL_INVALID &&
@@ -235,26 +232,26 @@ static void check_eval_api(void) {
   check_eval_failure(&mod, EVAL_REASON_MOD_ZERO,
                      "remainder by zero reason/location mismatch");
 
-  Node div = binary_node(BO_DIV, ty_int, &one, &zero);
+  Expr div = binary_node(BO_DIV, ty_int, &one, &zero);
   check_eval_failure(&div, EVAL_REASON_DIV_ZERO,
                      "division by zero reason/location mismatch");
 
-  Node max = num_node(2147483647);
-  Node add = binary_node(BO_ADD, ty_int, &max, &one);
+  Expr max = num_node(2147483647);
+  Expr add = binary_node(BO_ADD, ty_int, &max, &one);
   check_eval_failure(&add, EVAL_REASON_INT_OVERFLOW,
                      "signed add overflow reason/location mismatch");
 
-  Node min = num_node(0x80000000ULL);
-  Node neg1 = num_node(0xffffffffffffffffULL);
-  Node sub = binary_node(BO_SUB, ty_int, &min, &one);
+  Expr min = num_node(0x80000000ULL);
+  Expr neg1 = num_node(0xffffffffffffffffULL);
+  Expr sub = binary_node(BO_SUB, ty_int, &min, &one);
   check_eval_failure(&sub, EVAL_REASON_INT_OVERFLOW,
                      "signed sub overflow reason/location mismatch");
 
-  Node mul = binary_node(BO_MUL, ty_int, &max, &max);
+  Expr mul = binary_node(BO_MUL, ty_int, &max, &max);
   check_eval_failure(&mul, EVAL_REASON_INT_OVERFLOW,
                      "signed mul overflow reason/location mismatch");
 
-  Node neg = {};
+  Expr neg = {};
   neg.kind = ND_UNARY;
   neg.unary_op = UO_NEG;
   neg.ty = ty_int;
@@ -262,43 +259,43 @@ static void check_eval_api(void) {
   check_eval_failure(&neg, EVAL_REASON_INT_OVERFLOW,
                      "signed neg overflow reason/location mismatch");
 
-  Node div_overflow = binary_node(BO_DIV, ty_int, &min, &neg1);
+  Expr div_overflow = binary_node(BO_DIV, ty_int, &min, &neg1);
   check_eval_failure(&div_overflow, EVAL_REASON_INT_OVERFLOW,
                      "INT_MIN / -1 overflow reason/location mismatch");
 
-  Node mod_overflow = binary_node(BO_MOD, ty_int, &min, &neg1);
+  Expr mod_overflow = binary_node(BO_MOD, ty_int, &min, &neg1);
   check_eval_failure(&mod_overflow, EVAL_REASON_INT_OVERFLOW,
                      "INT_MIN % -1 overflow reason/location mismatch");
 
-  Node count32 = num_node(32);
-  Node shift_count = binary_node(BO_SHL, ty_int, &one, &count32);
+  Expr count32 = num_node(32);
+  Expr shift_count = binary_node(BO_SHL, ty_int, &one, &count32);
   check_eval_failure(&shift_count, EVAL_REASON_SHIFT_COUNT,
                      "invalid shift count reason/location mismatch");
 
-  Node bit31 = num_node(31);
-  Node left_overflow = binary_node(BO_SHL, ty_int, &one, &bit31);
+  Expr bit31 = num_node(31);
+  Expr left_overflow = binary_node(BO_SHL, ty_int, &one, &bit31);
   check_eval_failure(&left_overflow, EVAL_REASON_LEFT_SHIFT,
                      "invalid left shift reason/location mismatch");
 
-  Node uone = num_node_ty(1, ty_uint);
-  Node umax = num_node_ty(4294967295u, ty_uint);
-  Node uadd = binary_node(BO_ADD, ty_uint, &umax, &uone);
+  Expr uone = num_node_ty(1, ty_uint);
+  Expr umax = num_node_ty(4294967295u, ty_uint);
+  Expr uadd = binary_node(BO_ADD, ty_uint, &umax, &uone);
   int64_t val = -1;
   check(eval_ice(&uadd, &val, &failure) == EVAL_OK && val == 0 &&
             failure.node == NULL && failure.reason == EVAL_REASON_NONE,
         "unsigned add must wrap without overflow");
 
-  Node uc = {};
+  Expr uc = {};
   uc.kind = ND_CAST;
   uc.ty = ty_uchar;
   uc.cast_kind = CAST_EXPLICIT;
-  Node n300 = num_node(300);
+  Expr n300 = num_node(300);
   uc.lhs = &n300;
   check(eval_ice(&uc, &val, &failure) == EVAL_OK && val == 44,
         "explicit cast must preserve narrowing without overflow");
 
-  Node lhs_zero = num_node(0);
-  Node logand = binary_node(BO_LOGAND, ty_int, &lhs_zero, &add);
+  Expr lhs_zero = num_node(0);
+  Expr logand = binary_node(BO_LOGAND, ty_int, &lhs_zero, &add);
   val = -1;
   check(eval_ice(&logand, &val, NULL) == EVAL_OK && val == 0,
         "short-circuited 0 && (2147483647 + 1) must evaluate to zero");
@@ -417,27 +414,27 @@ int main(int argc, char **argv) {
     check(strcmp(param->name, comma_params[i]) == 0,
           "comma parameter declaration order mismatch");
   }
-  Node *stmt = comma->fn->body->body;
+  Stmt *stmt = comma->fn->body->body;
   check(stmt, "comma missing first statement");
   check(stmt->kind == ND_EXPR_STMT, "comma first statement kind mismatch");
-  check(stmt->lhs, "comma missing expression");
-  Node *comma_expr = stmt->lhs;
+  check(stmt->expr, "comma missing expression");
+  Expr *comma_expr = stmt->expr;
   check_binary(comma_expr, BO_COMMA, "comma expression kind/op mismatch");
   check(comma_expr->category == VC_RVALUE && comma_expr->ty &&
             comma_expr->ty->kind == TY_INT,
         "comma expression type mismatch");
-  Node *comma_left = comma_expr->lhs;
-  Node *comma_right = comma_expr->rhs;
+  Expr *comma_left = comma_expr->lhs;
+  Expr *comma_right = comma_expr->rhs;
   check(comma_left && comma_right, "comma expression missing operands");
   check_binary(comma_left, BO_COMMA, "comma expression not left associative");
   check(comma_left->category == VC_RVALUE && comma_left->ty &&
             comma_left->ty->kind == TY_INT,
         "comma left expression type mismatch");
-  Node *a_var = check_int_lvalue_conversion(comma_left->lhs,
+  Expr *a_var = check_int_lvalue_conversion(comma_left->lhs,
                                             "comma left operand mismatch");
-  Node *b_var = check_int_lvalue_conversion(comma_left->rhs,
+  Expr *b_var = check_int_lvalue_conversion(comma_left->rhs,
                                             "comma left operand mismatch");
-  Node *c_var =
+  Expr *c_var =
       check_int_lvalue_conversion(comma_right, "comma right operand mismatch");
   check(a_var->var && strcmp(a_var->var->name, "a") == 0 && b_var->var &&
             strcmp(b_var->var->name, "b") == 0 && c_var->var &&
@@ -471,14 +468,14 @@ int main(int argc, char **argv) {
 
   check_value_probe(tu1.globals, "sem_var", CAST_LVALUE_TO_RVALUE, ND_VAR,
                     VC_LVALUE, TY_INT, TY_INT);
-  Node *deref =
+  Expr *deref =
       check_value_probe(tu1.globals, "sem_deref", CAST_LVALUE_TO_RVALUE,
                         ND_UNARY, VC_LVALUE, TY_INT, TY_INT);
   check_unary(deref->lhs, UO_DEREF, "object deref op mismatch");
   check_value_probe(tu1.globals, "sem_func_designator",
                     CAST_FUNCTION_TO_POINTER, ND_VAR, VC_FUNCTION, TY_FUNC,
                     TY_PTR);
-  Node *func_deref =
+  Expr *func_deref =
       check_value_probe(tu1.globals, "sem_func_deref", CAST_FUNCTION_TO_POINTER,
                         ND_UNARY, VC_FUNCTION, TY_FUNC, TY_PTR);
   check_unary(func_deref->lhs, UO_DEREF, "function deref op mismatch");
@@ -486,12 +483,12 @@ int main(int argc, char **argv) {
                     VC_LVALUE, TY_ARRAY, TY_PTR);
   check_value_probe(tu1.globals, "sem_vla", CAST_ARRAY_TO_POINTER, ND_VAR,
                     VC_LVALUE, TY_VLA, TY_PTR);
-  Node *vol =
+  Expr *vol =
       check_value_probe(tu1.globals, "sem_volatile", CAST_LVALUE_TO_RVALUE,
                         ND_VAR, VC_LVALUE, TY_INT, TY_INT);
   check((vol->lhs->ty->quals & QUAL_VOLATILE) && !vol->ty->quals,
         "volatile read should strip top-level qualifiers");
-  Node *atom =
+  Expr *atom =
       check_value_probe(tu1.globals, "sem_atomic", CAST_LVALUE_TO_RVALUE,
                         ND_VAR, VC_LVALUE, TY_ATOMIC, TY_INT);
   check(!atom->ty->quals, "atomic read should strip atomic");
@@ -502,7 +499,7 @@ int main(int argc, char **argv) {
              CAST_FLOATING);
   check_expr(tu1.globals, "sem_implicit_ptr", ND_CAST, VC_RVALUE, CAST_POINTER);
 
-  Node *assign = check_probe(tu1.globals, "sem_assign_volatile");
+  Expr *assign = check_probe(tu1.globals, "sem_assign_volatile");
   check_binary(assign, BO_ASSIGN, "assignment kind/op mismatch");
   check(assign->ty && assign->ty->kind == TY_INT && !assign->ty->quals,
         "assignment result should strip top-level qualifiers");
@@ -515,7 +512,7 @@ int main(int argc, char **argv) {
 
   check_call_api(tu1.globals);
 
-  Node *shift = check_probe(tu1.globals, "sem_shift");
+  Expr *shift = check_probe(tu1.globals, "sem_shift");
   check_binary(shift, BO_SHL, "shift kind/op mismatch");
   check(shift->category == VC_RVALUE && shift->ty && shift->ty->kind == TY_INT,
         "shift result type mismatch");
@@ -523,25 +520,25 @@ int main(int argc, char **argv) {
             shift->rhs && shift->rhs->ty && shift->rhs->ty->kind == TY_ULONG,
         "shift operand promotion mismatch");
 
-  Node *add = check_probe(tu1.globals, "sem_add_int");
+  Expr *add = check_probe(tu1.globals, "sem_add_int");
   check_binary(add, BO_ADD, "int addition kind/op mismatch");
   check(add->category == VC_RVALUE && add->ty && add->ty->kind == TY_INT,
         "int addition type mismatch");
-  Node *add_lhs = check_int_lvalue_conversion(add->lhs, "int add lhs mismatch");
-  Node *add_rhs = check_int_lvalue_conversion(add->rhs, "int add rhs mismatch");
+  Expr *add_lhs = check_int_lvalue_conversion(add->lhs, "int add lhs mismatch");
+  Expr *add_rhs = check_int_lvalue_conversion(add->rhs, "int add rhs mismatch");
   check(add_lhs->var && strcmp(add_lhs->var->name, "x") == 0 && add_rhs->var &&
             strcmp(add_rhs->var->name, "y") == 0,
         "int add operands mismatch");
 
-  Node *narrow = check_probe(tu1.globals, "sem_narrow_bitfield");
+  Expr *narrow = check_probe(tu1.globals, "sem_narrow_bitfield");
   check(narrow->category == VC_RVALUE && narrow->ty &&
             narrow->ty->kind == TY_INT,
         "narrow unsigned bitfield should promote to int");
-  Node *wide = check_probe(tu1.globals, "sem_wide_bitfield");
+  Expr *wide = check_probe(tu1.globals, "sem_wide_bitfield");
   check(wide->category == VC_RVALUE && wide->ty && wide->ty->kind == TY_UINT,
         "32-bit unsigned bitfield should stay unsigned int");
 
-  Node *compound = check_probe(tu1.globals, "sem_compound_mul");
+  Expr *compound = check_probe(tu1.globals, "sem_compound_mul");
   check_binary(compound, BO_MUL_ASSIGN, "compound multiply kind/op mismatch");
   check(compound->category == VC_RVALUE && compound->ty &&
             compound->ty->kind == TY_INT && !compound->ty->quals &&
@@ -556,27 +553,27 @@ int main(int argc, char **argv) {
             compound->rhs->ty && compound->rhs->ty->kind == TY_DOUBLE,
         "compound multiply rhs should be converted value");
 
-  Node *cond_ptr = check_probe(tu1.globals, "sem_cond_ptr");
+  Expr *cond_ptr = check_probe(tu1.globals, "sem_cond_ptr");
   check(cond_ptr->kind == ND_COND && cond_ptr->ty &&
             cond_ptr->ty->kind == TY_PTR && cond_ptr->ty->ptr.base &&
             cond_ptr->ty->ptr.base->kind == TY_INT &&
             cond_ptr->ty->ptr.base->quals == (QUAL_CONST | QUAL_VOLATILE),
         "conditional common pointer qualifiers mismatch");
-  Node *cond_arr = check_probe(tu1.globals, "sem_cond_array_ptr");
+  Expr *cond_arr = check_probe(tu1.globals, "sem_cond_array_ptr");
   check(cond_arr->kind == ND_COND && cond_arr->ty &&
             cond_arr->ty->kind == TY_PTR && cond_arr->ty->ptr.base &&
             cond_arr->ty->ptr.base->kind == TY_ARRAY &&
             cond_arr->ty->ptr.base->array.len == 3,
         "conditional composite pointer type mismatch");
 
-  Node *diff = check_probe(tu1.globals, "sem_ptr_diff");
+  Expr *diff = check_probe(tu1.globals, "sem_ptr_diff");
   check_binary(diff, BO_SUB, "pointer difference kind/op mismatch");
   check(diff->ty && diff->ty->kind == TY_LONG,
         "pointer difference should have long result");
   check(diff->lhs && diff->lhs->ty && diff->lhs->ty->kind == TY_PTR &&
             diff->rhs && diff->rhs->ty && diff->rhs->ty->kind == TY_PTR,
         "pointer difference operands should keep pointer types");
-  Node *cmp = check_probe(tu1.globals, "sem_ptr_cmp");
+  Expr *cmp = check_probe(tu1.globals, "sem_ptr_cmp");
   check_binary(cmp, BO_LT, "pointer comparison kind/op mismatch");
   check(cmp->lhs && cmp->lhs->ty && cmp->lhs->ty->kind == TY_PTR && cmp->rhs &&
             cmp->rhs->ty && cmp->rhs->ty->kind == TY_PTR,

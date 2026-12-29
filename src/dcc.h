@@ -12,7 +12,8 @@
 typedef struct Type Type;
 typedef struct Token Token;
 typedef struct Literal Literal;
-typedef struct Node Node;
+typedef struct Expr Expr;
+typedef struct Stmt Stmt;
 typedef struct Obj Obj;
 typedef struct Member Member;
 typedef struct Record Record;
@@ -161,7 +162,7 @@ struct Type {
     } array;
     struct {
       Type *elem;
-      Node *len;
+      Expr *len;
       Obj *size;
     } vla;
     struct {
@@ -259,7 +260,7 @@ Type *pointer_to(Type *base);
 Type *func_type(Type *return_ty, Type **params, int param_count,
                 FuncKind func_kind);
 Type *array_of(Type *base, int size);
-Type *vla_of(Type *base, Node *expr);
+Type *vla_of(Type *base, Expr *expr);
 Type *enum_type(void);
 Type *struct_type(void);
 Type *struct_full_type(size_t nmem, Type **members);
@@ -278,6 +279,26 @@ typedef enum {
   ND_BINARY,    // Binary operator; see BinaryOp
   ND_COND,      // ?:
   ND_MEMBER,    // . (struct member access)
+  ND_LABEL_VAL, // [GNU] Labels-as-values
+  ND_FUNCALL,   // Function call
+  ND_STMT_EXPR, // [GNU] Statement expression
+  ND_VAR,       // Variable
+  ND_VLA_PTR,   //  VLA designator
+  ND_NUM,       // Integer or fp
+  ND_CAST,      // Type cast
+  ND_MEMZERO,   // Zero-clear a stack variable
+  ND_CAS,       // Atomic compare-and-swap
+  ND_EXCH,      // Atomic exchange
+  ND_ALLOCA,    // alloca
+  ND_VA_START,  // va_start
+  ND_VA_END,    // va_end
+  ND_VA_COPY,   // va_copy
+  // internal sequenced expression, returns the last expr,
+  // used to replace comma lowering
+  ND__SEQ,
+} ExprKind;
+
+typedef enum {
   ND_RETURN,    // "return"
   ND_IF,        // "if"
   ND_FOR,       // "for" or "while"
@@ -288,26 +309,9 @@ typedef enum {
   ND_GOTO,      // "goto"
   ND_GOTO_EXPR, // [GNU] "goto" labels-as-values
   ND_LABEL,     // Labeled statement
-  ND_LABEL_VAL, // [GNU] Labels-as-values
-  ND_FUNCALL,   // Function call
   ND_EXPR_STMT, // Expression statement
-  ND_STMT_EXPR, // [GNU] Statement expression
-  ND_VAR,       // Variable
-  ND_VLA_PTR,   //  VLA designator
-  ND_NUM,       // Integer or fp
-  ND_CAST,      // Type cast
-  ND_MEMZERO,   // Zero-clear a stack variable
   ND_ASM,       // "asm"
-  ND_CAS,       // Atomic compare-and-swap
-  ND_EXCH,      // Atomic exchange
-  ND_ALLOCA,    // alloca
-  ND_VA_START,  // va_start
-  ND_VA_END,    // va_end
-  ND_VA_COPY,   // va_copy
-  // internal sequenced expression, returns the last expr,
-  // used to replace comma lowering
-  ND__SEQ,
-} NodeKind;
+} StmtKind;
 
 typedef enum {
   BO_ADD,           // +
@@ -351,9 +355,9 @@ typedef enum {
 } UnaryOp;
 
 // Ordered sequence of expression nodes for ND__SEQ.
-ARRAY_DEFINE(NodeSeq, Node *, seq_push, 8)
+ARRAY_DEFINE(ExprSeq, Expr *, seq_push, 8)
 // Ordered argument list for ND_FUNCALL.
-ARRAY_DEFINE(ExprArray, Node *, expr_array_push, 4)
+ARRAY_DEFINE(ExprArray, Expr *, expr_array_push, 4)
 
 typedef enum {
   VC_NONE = 0,
@@ -375,9 +379,9 @@ typedef enum {
   CAST_TO_VOID,
 } CastKind;
 
-// AST node type
-struct Node {
-  NodeKind kind : 16;         // Node kind
+// Expression node type
+struct Expr {
+  ExprKind kind : 16;         // Expression kind
   ValueCategory category : 8; // Value category before decay
   // Active member selected by kind: cast_kind for ND_CAST, unary_op for
   // ND_UNARY, binary_op for ND_BINARY.
@@ -386,26 +390,19 @@ struct Node {
     BinaryOp binary_op : 8;
     UnaryOp unary_op : 8;
   };
-  Node *next; // Next statement in a list
   Type *ty; // Type, e.g. int or pointer to int or function calling return type
   Token *tok; // Representative token
 
-  Node *lhs; // Left-hand side
-  Node *rhs; // Right-hand side
+  Expr *lhs; // Left-hand side
+  Expr *rhs; // Right-hand side
 
-  // "if" or "for" statement
-  Node *cond;
-  Node *then;
-  Node *_else;
-  Node *init;
-  Node *inc;
+  // ND_COND
+  Expr *cond;
+  Expr *then;
+  Expr *_else;
 
-  // "break" and "continue" labels
-  char *break_label;
-  char *cont_label;
-
-  // Block or statement expression
-  Node *body;
+  // ND_STMT_EXPR
+  Stmt *body;
 
   // Struct member access
   Member *member;
@@ -415,32 +412,20 @@ struct Node {
   // ND_FUNCALL arguments or ND__SEQ expressions.
   union {
     ExprArray args;
-    NodeSeq *_seq;
+    ExprSeq *_seq;
   };
 
-  // Goto or labeled statement, or labels-as-values
+  // Labels-as-values
   char *label;
   char *unique_label;
-  Node *goto_next;
   // now it's used in LLVM backend
   // to support static variable in function refers labels-as-values
   Obj *parent_fn;
 
-  // Switch
-  Node *case_next;
-  Node *default_case;
-
-  // Case
-  long begin;
-  long end;
-
-  // "asm" string literal
-  char *asm_str;
-
   // Atomic compare-and-swap
-  Node *cas_addr;
-  Node *cas_old;
-  Node *cas_new;
+  Expr *cas_addr;
+  Expr *cas_old;
+  Expr *cas_new;
 
   // Variable
   Obj *var;
@@ -450,6 +435,49 @@ struct Node {
   long double fval;
 
   Type *compute_ty; // Compound assignment operation type before writeback
+};
+
+// Statement node type
+struct Stmt {
+  StmtKind kind : 16; // Statement kind
+  Token *tok;         // Representative token
+  Stmt *next;         // Next statement in a list
+
+  // Expression statement, return, or computed goto
+  Expr *expr;
+
+  // "if", "for", "do", or "switch" statement
+  Expr *cond;
+  Stmt *then;
+  Stmt *_else;
+  Stmt *init;
+  Expr *inc;
+
+  // "break" and "continue" labels
+  char *break_label;
+  char *cont_label;
+
+  // Block
+  Stmt *body;
+
+  // Case or labeled statement
+  Stmt *stmt;
+
+  // Goto or labeled statement
+  char *label;
+  char *unique_label;
+  Stmt *goto_next; // Label definition chain
+
+  // Switch
+  Stmt *case_next;
+  Stmt *default_case;
+
+  // Case
+  long begin;
+  long end;
+
+  // "asm" string literal
+  char *asm_str;
 };
 
 ARRAY_DEFINE(ObjArray, Obj *, obj_array_push, 16)
@@ -467,7 +495,7 @@ typedef enum {
 } Linkage;
 
 struct Function {
-  Node *body;
+  Stmt *body;
   ObjArray locals;
   int param_count;
 };
@@ -522,7 +550,7 @@ typedef struct ConstValue {
     uint64_t integer;
     long double floating;
     struct {
-      Node *base;
+      Expr *base;
       int64_t offset;
     } addr;
   };
@@ -538,7 +566,7 @@ struct Initializer {
 
   // If it's not an aggregate type and has an initializer,
   // `expr` has an initialization expression.
-  Node *expr;
+  Expr *expr;
   // Cached value for explicit static-initializer leaves; implicit zeros
   // leave this NULL.
   ConstValue *value;
@@ -556,16 +584,16 @@ struct Initializer {
 /// sema.c
 //
 
-Node *new_cast(Node *expr, Type *ty);
-Node *new_explicit_cast(Node *expr, Type *ty);
-void sema_expr(Node *node);
-void sema_stmt(Node *node);
-void sema_init_assign(Node *node);
-void sema_comma_preserve(Node *node);
-Node *sema_value(Node *node);
-Node *integer_promotion(Node *node);
-Node *sema_unary_plus(Node *node);
-Node *sema_assign_convert(Type *dst, Node *expr);
+Expr *new_cast(Expr *expr, Type *ty);
+Expr *new_explicit_cast(Expr *expr, Type *ty);
+void sema_expr(Expr *node);
+void sema_stmt(Stmt *node);
+void sema_init_assign(Expr *node);
+void sema_comma_preserve(Expr *node);
+Expr *sema_value(Expr *node);
+Expr *integer_promotion(Expr *node);
+Expr *sema_unary_plus(Expr *node);
+Expr *sema_assign_convert(Type *dst, Expr *expr);
 
 //
 /// parser.c
@@ -593,14 +621,14 @@ typedef enum {
 } EvalReason;
 
 typedef struct {
-  Node *node;
+  Expr *node;
   EvalReason reason;
 } EvalFailure;
 
-EvalStatus eval_ice(Node *node, int64_t *out, EvalFailure *failure);
-EvalStatus eval_array_len(Node *node, int64_t *out, EvalFailure *failure);
-noreturn void eval_error_reason(Node *node, EvalReason reason);
-bool is_null_pointer_constant(Node *node);
+EvalStatus eval_ice(Expr *node, int64_t *out, EvalFailure *failure);
+EvalStatus eval_array_len(Expr *node, int64_t *out, EvalFailure *failure);
+noreturn void eval_error_reason(Expr *node, EvalReason reason);
+bool is_null_pointer_constant(Expr *node);
 void sema_static_initializer(Initializer *init);
 
 //

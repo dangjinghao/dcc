@@ -81,14 +81,14 @@ static char *eval_reason_message(EvalReason reason) {
   }
 }
 
-noreturn void eval_error_reason(Node *node, EvalReason reason) {
+noreturn void eval_error_reason(Expr *node, EvalReason reason) {
   char *msg = eval_reason_message(reason);
   if (!node || !node->tok)
     error("%s", msg);
   error_tok(node->tok, "%s", msg);
 }
 
-static noreturn void eval_error(Node *node) {
+static noreturn void eval_error(Expr *node) {
   eval_error_reason(node, EVAL_REASON_NONE);
 }
 
@@ -100,12 +100,12 @@ typedef enum {
 
 typedef struct {
   EvalRules rules;
-  Node *bad;
+  Expr *bad;
   EvalReason reason;
 } EvalCtx;
 
 // Keep the first failure location and reason while unwinding.
-static EvalStatus fail_eval_reason(EvalCtx *ctx, Node *node, EvalStatus status,
+static EvalStatus fail_eval_reason(EvalCtx *ctx, Expr *node, EvalStatus status,
                                    EvalReason reason) {
   if (ctx && !ctx->bad) {
     ctx->bad = node;
@@ -114,7 +114,7 @@ static EvalStatus fail_eval_reason(EvalCtx *ctx, Node *node, EvalStatus status,
   return status;
 }
 
-static EvalStatus fail_eval(EvalCtx *ctx, Node *node, EvalStatus status) {
+static EvalStatus fail_eval(EvalCtx *ctx, Expr *node, EvalStatus status) {
   return fail_eval_reason(ctx, node, status, EVAL_REASON_NONE);
 }
 
@@ -130,7 +130,7 @@ static ConstValue make_float(Type *ty, long double val) {
   return v;
 }
 
-static ConstValue make_addr(Type *ty, Node *base, int64_t offset) {
+static ConstValue make_addr(Type *ty, Expr *base, int64_t offset) {
   ConstValue v = {.kind = CONST_ADDR, .ty = ty};
   v.addr.base = base;
   v.addr.offset = offset;
@@ -164,10 +164,10 @@ static bool value_as_float(ConstValue v, Type *ty, long double *out) {
 }
 
 // Internal only: out == NULL checks operands of unevaluated branches.
-static EvalStatus eval_node(Node *node, EvalCtx *ctx, ConstValue *out);
-static EvalStatus eval_lval_addr(Node *node, EvalCtx *ctx, ConstValue *out);
+static EvalStatus eval_node(Expr *node, EvalCtx *ctx, ConstValue *out);
+static EvalStatus eval_lval_addr(Expr *node, EvalCtx *ctx, ConstValue *out);
 
-static bool same_addr_base(Node *a, Node *b) {
+static bool same_addr_base(Expr *a, Expr *b) {
   if (a == b)
     return true;
   if (!a || !b)
@@ -192,7 +192,7 @@ static bool signed_mul_overflow(int64_t a, int64_t b, int64_t min,
 // Shared integer arithmetic for ICE and static evaluation.  Signed overflow
 // and other undefined operations are rejected using width-aware bounds
 // before any host operation that could have UB.
-static EvalStatus eval_int_binary(Node *node, uint64_t a, uint64_t b,
+static EvalStatus eval_int_binary(Expr *node, uint64_t a, uint64_t b,
                                   uint64_t *out, EvalReason *reason) {
   *reason = EVAL_REASON_NONE;
   Type *ty = unwrap_atomic(node->ty);
@@ -326,7 +326,7 @@ static EvalStatus eval_int_binary(Node *node, uint64_t a, uint64_t b,
   }
 }
 
-static EvalStatus eval_int_compare(Node *node, uint64_t a, uint64_t b,
+static EvalStatus eval_int_compare(Expr *node, uint64_t a, uint64_t b,
                                    uint64_t *out) {
   Type *ty = unwrap_atomic(node->lhs->ty);
   if (!ty || !is_integer(ty))
@@ -360,7 +360,7 @@ static EvalStatus eval_int_compare(Node *node, uint64_t a, uint64_t b,
 }
 
 // Evaluate the address expression of an lvalue without reading it.
-static EvalStatus eval_lval_addr(Node *node, EvalCtx *ctx, ConstValue *out) {
+static EvalStatus eval_lval_addr(Expr *node, EvalCtx *ctx, ConstValue *out) {
   if (!node)
     return fail_eval(ctx, node, EVAL_NOT_CONSTANT);
 
@@ -423,8 +423,8 @@ static EvalStatus eval_lval_addr(Node *node, EvalCtx *ctx, ConstValue *out) {
   }
 }
 
-static EvalStatus eval_cast(Node *node, EvalCtx *ctx, ConstValue *out) {
-  Node *lhs = node->lhs;
+static EvalStatus eval_cast(Expr *node, EvalCtx *ctx, ConstValue *out) {
+  Expr *lhs = node->lhs;
   if (!lhs)
     return fail_eval(ctx, node, EVAL_INVALID);
 
@@ -530,7 +530,7 @@ static EvalStatus eval_cast(Node *node, EvalCtx *ctx, ConstValue *out) {
   return fail_eval(ctx, node, EVAL_INVALID);
 }
 
-static EvalStatus eval_compare(Node *node, EvalCtx *ctx, ConstValue *out) {
+static EvalStatus eval_compare(Expr *node, EvalCtx *ctx, ConstValue *out) {
   if (!out) {
     EvalStatus st = eval_node(node->lhs, ctx, NULL);
     if (st != EVAL_OK)
@@ -626,7 +626,7 @@ static EvalStatus eval_compare(Node *node, EvalCtx *ctx, ConstValue *out) {
   return EVAL_OK;
 }
 
-static EvalStatus eval_binary(Node *node, EvalCtx *ctx, ConstValue *out) {
+static EvalStatus eval_binary(Expr *node, EvalCtx *ctx, ConstValue *out) {
   bool is_static = ctx->rules == EVAL_RULES_STATIC;
   bool is_strict = ctx->rules == EVAL_RULES_ICE;
   bool is_float = is_flonum(node->ty);
@@ -727,7 +727,7 @@ static EvalStatus eval_binary(Node *node, EvalCtx *ctx, ConstValue *out) {
   return EVAL_OK;
 }
 
-static EvalStatus eval_logical(Node *node, EvalCtx *ctx, ConstValue *out) {
+static EvalStatus eval_logical(Expr *node, EvalCtx *ctx, ConstValue *out) {
   if (!out) {
     EvalStatus st = eval_node(node->lhs, ctx, NULL);
     if (st != EVAL_OK)
@@ -757,7 +757,7 @@ static EvalStatus eval_logical(Node *node, EvalCtx *ctx, ConstValue *out) {
   return EVAL_OK;
 }
 
-static EvalStatus eval_comma(Node *node, EvalCtx *ctx, ConstValue *out) {
+static EvalStatus eval_comma(Expr *node, EvalCtx *ctx, ConstValue *out) {
   if (!out) {
     EvalStatus st = eval_node(node->lhs, ctx, NULL);
     if (st != EVAL_OK)
@@ -782,7 +782,7 @@ static EvalStatus eval_comma(Node *node, EvalCtx *ctx, ConstValue *out) {
   return EVAL_OK;
 }
 
-static EvalStatus eval_binary_node(Node *node, EvalCtx *ctx, ConstValue *out) {
+static EvalStatus eval_binary_node(Expr *node, EvalCtx *ctx, ConstValue *out) {
   switch (node->binary_op) {
   case BO_ADD:
   case BO_SUB:
@@ -810,7 +810,7 @@ static EvalStatus eval_binary_node(Node *node, EvalCtx *ctx, ConstValue *out) {
   }
 }
 
-static EvalStatus eval_unary(Node *node, EvalCtx *ctx, ConstValue *out) {
+static EvalStatus eval_unary(Expr *node, EvalCtx *ctx, ConstValue *out) {
   if (!out) {
     EvalStatus st = eval_node(node->lhs, ctx, NULL);
     if (st != EVAL_OK)
@@ -866,7 +866,7 @@ static EvalStatus eval_unary(Node *node, EvalCtx *ctx, ConstValue *out) {
   return fail_eval(ctx, node, EVAL_INVALID);
 }
 
-static EvalStatus eval_unary_node(Node *node, EvalCtx *ctx, ConstValue *out) {
+static EvalStatus eval_unary_node(Expr *node, EvalCtx *ctx, ConstValue *out) {
   switch (node->unary_op) {
   case UO_NEG:
   case UO_BITNOT:
@@ -877,7 +877,7 @@ static EvalStatus eval_unary_node(Node *node, EvalCtx *ctx, ConstValue *out) {
     if (ctx->rules != EVAL_RULES_STATIC ||
         (node->unary_op == UO_DEREF && node->ty->kind != TY_ARRAY))
       return fail_eval(ctx, node, EVAL_NOT_CONSTANT);
-    Node *target = node->unary_op == UO_ADDR ? node->lhs : node;
+    Expr *target = node->unary_op == UO_ADDR ? node->lhs : node;
     ConstValue v;
     EvalStatus st = eval_lval_addr(target, ctx, out ? &v : NULL);
     if (st != EVAL_OK)
@@ -893,7 +893,7 @@ static EvalStatus eval_unary_node(Node *node, EvalCtx *ctx, ConstValue *out) {
   }
 }
 
-static EvalStatus eval_node(Node *node, EvalCtx *ctx, ConstValue *out) {
+static EvalStatus eval_node(Expr *node, EvalCtx *ctx, ConstValue *out) {
   if (!node)
     return fail_eval(ctx, node, EVAL_NOT_CONSTANT);
   if (ctx->rules == EVAL_RULES_ICE && (!node->ty || !is_integer(node->ty)))
@@ -937,8 +937,8 @@ static EvalStatus eval_node(Node *node, EvalCtx *ctx, ConstValue *out) {
     if (st != EVAL_OK)
       return st;
     bool truth = value_truth(cond);
-    Node *chosen = truth ? node->then : node->_else;
-    Node *other = truth ? node->_else : node->then;
+    Expr *chosen = truth ? node->then : node->_else;
+    Expr *other = truth ? node->_else : node->then;
     if (ctx->rules != EVAL_RULES_STATIC) {
       st = eval_node(other, ctx, NULL);
       if (st != EVAL_OK)
@@ -1007,7 +1007,7 @@ static EvalStatus eval_node(Node *node, EvalCtx *ctx, ConstValue *out) {
   }
 }
 
-static ConstValue eval_static_expr(Node *node) {
+static ConstValue eval_static_expr(Expr *node) {
   EvalCtx ctx = {.rules = EVAL_RULES_STATIC};
   ConstValue v;
   if (eval_node(node, &ctx, &v) != EVAL_OK)
@@ -1096,7 +1096,7 @@ void sema_static_initializer(Initializer *init) {
 }
 
 static EvalStatus record_failure(EvalFailure *failure, EvalStatus status,
-                                 Node *node, EvalReason reason) {
+                                 Expr *node, EvalReason reason) {
   if (failure) {
     failure->node = node;
     failure->reason = reason;
@@ -1104,7 +1104,7 @@ static EvalStatus record_failure(EvalFailure *failure, EvalStatus status,
   return status;
 }
 
-static EvalStatus eval_constant(Node *node, EvalRules rules, int64_t *out,
+static EvalStatus eval_constant(Expr *node, EvalRules rules, int64_t *out,
                                 EvalFailure *failure) {
   EvalCtx ctx = {.rules = rules};
   ConstValue v;
@@ -1126,7 +1126,7 @@ static EvalStatus eval_constant(Node *node, EvalRules rules, int64_t *out,
                         EVAL_REASON_NONE);
 }
 
-EvalStatus eval_ice(Node *node, int64_t *out, EvalFailure *failure) {
+EvalStatus eval_ice(Expr *node, int64_t *out, EvalFailure *failure) {
   return eval_constant(node, EVAL_RULES_ICE, out, failure);
 }
 
@@ -1134,7 +1134,7 @@ EvalStatus eval_ice(Node *node, int64_t *out, EvalFailure *failure) {
 // evaluated comma in addition to integer ICEs.  Floating subexpressions fall
 // back to runtime VLA evaluation; only direct integer casts of floating
 // literals are accepted as constants.
-EvalStatus eval_array_len(Node *node, int64_t *out, EvalFailure *failure) {
+EvalStatus eval_array_len(Expr *node, int64_t *out, EvalFailure *failure) {
   if (node && node->ty && is_flonum(node->ty))
     return record_failure(failure, EVAL_INVALID, node, EVAL_REASON_NONE);
   return eval_constant(node, EVAL_RULES_GNU_ICE, out, failure);
@@ -1148,7 +1148,7 @@ static bool is_unqualified_void_pointer(Type *ty) {
   return base && base->kind == TY_VOID && base->quals == 0;
 }
 
-bool is_null_pointer_constant(Node *node) {
+bool is_null_pointer_constant(Expr *node) {
   if (!node)
     return false;
 

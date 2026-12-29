@@ -68,14 +68,22 @@ struct InitDesg {
 typedef struct ControlContext ControlContext;
 struct ControlContext {
   ControlContext *prev;
-  Node *node;
+  Stmt *node;
 };
+
+typedef struct {
+  char *label;
+  Token *tok;
+  char **unique_label;
+} PendingGoto;
+
+ARRAY_DEFINE(PendingGotoArray, PendingGoto, pending_goto_array_push, 8)
 
 // Context for the function definition currently being parsed.
 typedef struct {
   Obj *obj;
-  Node *gotos;
-  Node *labels;
+  PendingGotoArray gotos;
+  Stmt *labels;
   ControlContext *control;
 } FunctionContext;
 
@@ -187,32 +195,32 @@ static Type *typeof_specifier(Parser *p);
 static Declarator type_suffix(Parser *p, Declarator decl);
 static Declarator declarator(Parser *p, Type *ty);
 static Declarator declarator_inner(Parser *p, Declarator decl);
-static Node *declaration(Parser *p, Type *basety, VarAttr *attr,
+static Stmt *declaration(Parser *p, Type *basety, VarAttr *attr,
                          bool is_global);
 static void array_initializer2(Parser *p, Initializer *init, int i);
 static void struct_initializer2(Parser *p, Initializer *init, Member *mem);
 static void initializer2(Parser *p, Initializer *init);
 static Initializer *initializer(Parser *p, Type *ty, Type **new_ty);
-static Node *lvar_initializer(Parser *p, Obj *var);
+static Expr *lvar_initializer(Parser *p, Obj *var);
 static void gvar_initializer(Parser *p, Obj *var);
-static Node *compound_stmt(Parser *p);
-static Node *stmt(Parser *p);
-static Node *expr_stmt(Parser *p);
-static Node *expr(Parser *p);
+static Stmt *compound_stmt(Parser *p);
+static Stmt *stmt(Parser *p);
+static Stmt *expr_stmt(Parser *p);
+static Expr *expr(Parser *p);
 static int64_t const_expr(Parser *p);
-static Node *assign(Parser *p);
-static Node *parse_expr(Parser *p, int min_bp);
-static Node *parse_tail(Parser *p, Node *lhs, int min_bp);
-static Node *parse_infix(Parser *p, Node *lhs, Token *tok, int min_bp);
-static Node *parse_prefix(Parser *p, bool allow_cast);
-static Node *parse_postfix(Parser *p, Node *lhs, Token *tok);
-static Node *parse_unary(Parser *p);
-static Node *conditional(Parser *p);
+static Expr *assign(Parser *p);
+static Expr *parse_expr(Parser *p, int min_bp);
+static Expr *parse_tail(Parser *p, Expr *lhs, int min_bp);
+static Expr *parse_infix(Parser *p, Expr *lhs, Token *tok, int min_bp);
+static Expr *parse_prefix(Parser *p, bool allow_cast);
+static Expr *parse_postfix(Parser *p, Expr *lhs, Token *tok);
+static Expr *parse_unary(Parser *p);
+static Expr *conditional(Parser *p);
 static Member *get_struct_member(Type *ty, Token *tok);
 static Type *struct_decl(Parser *p);
 static Type *union_decl(Parser *p);
-static Node *funcall(Parser *p, Node *node);
-static Node *primary(Parser *p);
+static Expr *funcall(Parser *p, Expr *node);
+static Expr *primary(Parser *p);
 static void parse_typedef(Parser *p, Type *basety);
 static void parse_gvar_decl(Parser *p, VarAttr *attr, Declarator *decl,
                             bool is_global);
@@ -264,65 +272,72 @@ static Type *lookup_current_tag(Parser *p, Token *tok) {
   return hashmap_get2(&p->scope->tags, tok->loc, tok->len);
 }
 
-static Node *new_node(NodeKind kind, Token *tok) {
-  Node *node = calloc(1, sizeof(Node));
+static Expr *new_expr(ExprKind kind, Token *tok) {
+  Expr *node = calloc(1, sizeof(Expr));
   node->kind = kind;
   node->tok = tok;
   return node;
 }
 
-static Node *new_binary_node(BinaryOp op, Node *lhs, Node *rhs, Token *tok) {
-  Node *node = new_node(ND_BINARY, tok);
+static Stmt *new_stmt(StmtKind kind, Token *tok) {
+  Stmt *node = calloc(1, sizeof(Stmt));
+  node->kind = kind;
+  node->tok = tok;
+  return node;
+}
+
+static Expr *new_binary_node(BinaryOp op, Expr *lhs, Expr *rhs, Token *tok) {
+  Expr *node = new_expr(ND_BINARY, tok);
   node->binary_op = op;
   node->lhs = lhs;
   node->rhs = rhs;
   return node;
 }
 
-static Node *new_binary(BinaryOp op, Node *lhs, Node *rhs, Token *tok) {
-  Node *node = new_binary_node(op, lhs, rhs, tok);
+static Expr *new_binary(BinaryOp op, Expr *lhs, Expr *rhs, Token *tok) {
+  Expr *node = new_binary_node(op, lhs, rhs, tok);
   sema_expr(node);
   return node;
 }
 
-static Node *new_unary(UnaryOp op, Node *expr, Token *tok) {
-  Node *node = new_node(ND_UNARY, tok);
+static Expr *new_unary(UnaryOp op, Expr *expr, Token *tok) {
+  Expr *node = new_expr(ND_UNARY, tok);
   node->unary_op = op;
   node->lhs = expr;
   sema_expr(node);
   return node;
 }
 
-static Node *new_member_node(Node *lhs, Member *mem, Token *tok) {
-  Node *node = new_node(ND_MEMBER, tok);
+static Expr *new_member_node(Expr *lhs, Member *mem, Token *tok) {
+  Expr *node = new_expr(ND_MEMBER, tok);
   node->lhs = lhs;
   node->member = mem;
   sema_expr(node);
   return node;
 }
 
-static Node *new_expr_stmt(Node *expr, Token *tok) {
-  Node *node = new_node(ND_EXPR_STMT, tok);
-  node->lhs = expr;
+static Stmt *new_expr_stmt(Expr *expr, Token *tok) {
+  Stmt *node = new_stmt(ND_EXPR_STMT, tok);
+  node->expr = expr;
   sema_stmt(node);
   return node;
 }
 
-static Node *new_seq(Token *tok) {
-  Node *node = new_node(ND__SEQ, tok);
-  node->_seq = calloc(1, sizeof(NodeSeq));
+static Expr *new_seq(Token *tok) {
+  Expr *node = new_expr(ND__SEQ, tok);
+  node->_seq = calloc(1, sizeof(ExprSeq));
   if (!node->_seq)
     error("out of memory");
   return node;
 }
 
-static void seq_add_node(Node *seq_node, Node *new_node) {
-  seq_push(seq_node->_seq, new_node);
+static void seq_add_node(Expr *seq_node, Expr *expr) {
+  seq_push(seq_node->_seq, expr);
 }
 
 // used to represent some basic int type constant value
-static Node *new_num(int val, Token *tok) {
-  Node *node = new_node(ND_NUM, tok);
+static Expr *new_num(int val, Token *tok) {
+  Expr *node = new_expr(ND_NUM, tok);
   node->val = (uint64_t)val;
   node->ty = ty_int;
   sema_expr(node);
@@ -330,23 +345,23 @@ static Node *new_num(int val, Token *tok) {
 }
 
 // used to represent some ulong type constant value
-static Node *new_ulong(unsigned long val, Token *tok) {
-  Node *node = new_node(ND_NUM, tok);
+static Expr *new_ulong(unsigned long val, Token *tok) {
+  Expr *node = new_expr(ND_NUM, tok);
   node->val = val;
   node->ty = ty_ulong;
   sema_expr(node);
   return node;
 }
 
-static Node *new_var_node(Obj *var, Token *tok) {
-  Node *node = new_node(ND_VAR, tok);
+static Expr *new_var_node(Obj *var, Token *tok) {
+  Expr *node = new_expr(ND_VAR, tok);
   node->var = var;
   sema_expr(node);
   return node;
 }
 
-static Node *new_vla_ptr(Obj *var, Token *tok) {
-  Node *node = new_node(ND_VLA_PTR, tok);
+static Expr *new_vla_ptr(Obj *var, Token *tok) {
+  Expr *node = new_expr(ND_VLA_PTR, tok);
   node->var = var;
   sema_expr(node);
   return node;
@@ -896,7 +911,7 @@ static Declarator array_dimensions(Parser *p, Declarator decl) {
     return (Declarator){.ty = ty};
   }
 
-  Node *expr = conditional(p);
+  Expr *expr = conditional(p);
   expect(p, TK_RBRACKET);
   Declarator base = type_suffix(p, decl);
   Type *ty = base.ty;
@@ -1110,7 +1125,7 @@ static Type *typeof_specifier(Parser *p) {
   if (is_typename(p, peek(p))) {
     ty = typename(p);
   } else {
-    Node *node = expr(p);
+    Expr *node = expr(p);
     ty = node->ty;
   }
   expect(p, TK_RPAREN);
@@ -1118,7 +1133,7 @@ static Type *typeof_specifier(Parser *p) {
 }
 
 // Generate code for computing a VLA size.
-static void compute_vla_size(Parser *p, Node *seq, Type *ty, Token *tok) {
+static void compute_vla_size(Parser *p, Expr *seq, Type *ty, Token *tok) {
   switch (ty->kind) {
   case TY_PTR:
     compute_vla_size(p, seq, ty->ptr.base, tok);
@@ -1138,35 +1153,35 @@ static void compute_vla_size(Parser *p, Node *seq, Type *ty, Token *tok) {
   Type *elem = ty->vla.elem;
   compute_vla_size(p, seq, elem, tok);
 
-  Node *base_sz;
+  Expr *base_sz;
   if (elem->kind == TY_VLA)
     base_sz = new_var_node(elem->vla.size, tok);
   else
     base_sz = new_num(type_size(elem), tok);
 
   ty->vla.size = new_lvar(p, "", ty_ulong);
-  Node *expr = new_binary(BO_ASSIGN, new_var_node(ty->vla.size, tok),
+  Expr *expr = new_binary(BO_ASSIGN, new_var_node(ty->vla.size, tok),
                           new_binary(BO_MUL, ty->vla.len, base_sz, tok), tok);
   seq_add_node(seq, expr);
 }
 
-static Node *sizeof_type(Parser *p, Type *ty, Token *tok) {
+static Expr *sizeof_type(Parser *p, Type *ty, Token *tok) {
   if (ty->kind != TY_VLA)
     return new_ulong(type_size(ty), tok);
 
   if (ty->vla.size)
     return new_var_node(ty->vla.size, tok);
 
-  Node *seq = new_seq(tok);
+  Expr *seq = new_seq(tok);
   compute_vla_size(p, seq, ty, tok);
-  Node *rhs = new_var_node(ty->vla.size, tok);
+  Expr *rhs = new_var_node(ty->vla.size, tok);
   seq_add_node(seq, rhs);
   sema_expr(seq);
   return seq;
 }
 
-static Node *new_alloca(Node *sz) {
-  Node *node = new_node(ND_ALLOCA, sz->tok);
+static Expr *new_alloca(Expr *sz) {
+  Expr *node = new_expr(ND_ALLOCA, sz->tok);
   node->lhs = sz;
   sema_expr(node);
   return node;
@@ -1191,10 +1206,10 @@ static void after_declaration(Parser *p, Obj *var) {
 // declaration = declspec declarator ("," declarator)* ";"
 // When is_global is true, object declarators produce global variables.
 // When false (inside a function body), they produce locals/VLAs/static-locals.
-static Node *declaration(Parser *p, Type *basety, VarAttr *attr,
+static Stmt *declaration(Parser *p, Type *basety, VarAttr *attr,
                          bool is_global) {
-  Node head = {};
-  Node *cur = &head;
+  Stmt head = {};
+  Stmt *cur = &head;
   bool first = true;
 
   while (!check(p, TK_SEMICOLON)) {
@@ -1216,7 +1231,7 @@ static Node *declaration(Parser *p, Type *basety, VarAttr *attr,
         if (!is_global)
           error_tok(peek(p),
                     "function definition is not allowed in this context");
-        Node *node = new_node(ND_BLOCK, peek(p));
+        Stmt *node = new_stmt(ND_BLOCK, peek(p));
         node->body = head.next;
         return node;
       }
@@ -1255,7 +1270,7 @@ static Node *declaration(Parser *p, Type *basety, VarAttr *attr,
     // Generate code for computing a VLA size. Needed even when ty
     // is not VLA because it may be a pointer to VLA
     // (e.g. int (*foo)[n][m] where n and m are variables.)
-    Node *seq = new_seq(peek(p));
+    Expr *seq = new_seq(peek(p));
     compute_vla_size(p, seq, ty, peek(p));
     sema_expr(seq);
     cur = cur->next = new_expr_stmt(seq, peek(p));
@@ -1267,7 +1282,7 @@ static Node *declaration(Parser *p, Type *basety, VarAttr *attr,
       Obj *var = new_lvar(p, get_ident(decl.name), ty);
       after_declaration(p, var);
       Token *name_tok = decl.name;
-      Node *expr = new_binary(BO_ASSIGN, new_vla_ptr(var, name_tok),
+      Expr *expr = new_binary(BO_ASSIGN, new_vla_ptr(var, name_tok),
                               new_alloca(new_var_node(ty->vla.size, name_tok)),
                               name_tok);
       cur = cur->next = new_expr_stmt(expr, name_tok);
@@ -1280,7 +1295,7 @@ static Node *declaration(Parser *p, Type *basety, VarAttr *attr,
       var->align = attr->align;
 
     if (consume(p, TK_ASSIGN)) {
-      Node *expr = lvar_initializer(p, var);
+      Expr *expr = lvar_initializer(p, var);
       cur = cur->next = new_expr_stmt(expr, peek(p));
     }
 
@@ -1290,7 +1305,7 @@ static Node *declaration(Parser *p, Type *basety, VarAttr *attr,
       error_tok(decl.name, "variable declared void");
   }
 
-  Node *node = new_node(ND_BLOCK, peek(p));
+  Stmt *node = new_stmt(ND_BLOCK, peek(p));
   node->body = head.next;
   expect(p, TK_SEMICOLON);
   return node;
@@ -1659,7 +1674,7 @@ static void initializer2(Parser *p, Initializer *init) {
     // A struct or union can be initialized with an expression of a compatible
     // type. E.g. `struct T x = y;` where y has type `struct T`.
     Token *start = peek(p);
-    Node *expr = sema_value(assign(p));
+    Expr *expr = sema_value(assign(p));
     if (is_compatible_unqualified(init->ty, expr->ty)) {
       init->expr = sema_assign_convert(init->ty, expr);
       return;
@@ -1753,19 +1768,19 @@ static Initializer *initializer(Parser *p, Type *ty, Type **new_ty) {
   return init;
 }
 
-static Node *init_desg_expr(InitDesg *desg, Token *tok) {
+static Expr *init_desg_expr(InitDesg *desg, Token *tok) {
   if (desg->var)
     return new_var_node(desg->var, tok);
 
   if (desg->member)
     return new_member_node(init_desg_expr(desg->next, tok), desg->member, tok);
 
-  Node *lhs = init_desg_expr(desg->next, tok);
-  Node *rhs = new_num(desg->idx, tok);
+  Expr *lhs = init_desg_expr(desg->next, tok);
+  Expr *rhs = new_num(desg->idx, tok);
   return new_unary(UO_DEREF, new_binary(BO_ADD, lhs, rhs, tok), tok);
 }
 
-static void create_lvar_init(Node *seq, Initializer *init, Type *ty,
+static void create_lvar_init(Expr *seq, Initializer *init, Type *ty,
                              InitDesg *desg, Token *tok) {
   if (ty->kind == TY_ARRAY) {
     for (int i = 0; i < ty->array.len; i++) {
@@ -1794,8 +1809,8 @@ static void create_lvar_init(Node *seq, Initializer *init, Type *ty,
     return;
   }
 
-  Node *lhs = init_desg_expr(desg, tok);
-  Node *assign_expr = new_binary_node(BO_ASSIGN, lhs, init->expr, tok);
+  Expr *lhs = init_desg_expr(desg, tok);
+  Expr *assign_expr = new_binary_node(BO_ASSIGN, lhs, init->expr, tok);
   // Initialization is already converted and may target const objects.
   sema_init_assign(assign_expr);
   seq_add_node(seq, assign_expr);
@@ -1812,22 +1827,22 @@ static void create_lvar_init(Node *seq, Initializer *init, Type *ty,
 //   x[0][1] = 7;
 //   x[1][0] = 8;
 //   x[1][1] = 9;
-static Node *lvar_initializer(Parser *p, Obj *var) {
+static Expr *lvar_initializer(Parser *p, Obj *var) {
   Token *tok = peek(p);
   Initializer *init = initializer(p, var->ty, &var->ty);
   InitDesg desg = {NULL, 0, NULL, var};
-  Node *lhs = NULL;
+  Expr *lhs = NULL;
   if (var->ty->kind == TY_ARRAY || var->ty->kind == TY_VLA ||
       is_agg_type(var->ty)) {
     // If a partial initializer list is given, the standard requires
     // that unspecified elements are set to 0. Here, we simply
     // zero-initialize the entire memory region of a variable before
     // initializing it with user-supplied values.
-    lhs = new_node(ND_MEMZERO, tok);
+    lhs = new_expr(ND_MEMZERO, tok);
     lhs->var = var;
     sema_expr(lhs);
   }
-  Node *seq = new_seq(tok);
+  Expr *seq = new_seq(tok);
   if (lhs) {
     seq_add_node(seq, lhs);
   }
@@ -1880,9 +1895,9 @@ static bool is_typename(Parser *p, Token *tok) {
 }
 
 // asm-stmt = "asm" ("volatile" | "inline")* "(" string-literal ")"
-static Node *asm_stmt(Parser *p) {
+static Stmt *asm_stmt(Parser *p) {
   Token *tok = peek(p);
-  Node *node = new_node(ND_ASM, tok);
+  Stmt *node = new_stmt(ND_ASM, tok);
   advance(p);
 
   while (check(p, TK_VOLATILE) || check(p, TK_INLINE))
@@ -1898,7 +1913,7 @@ static Node *asm_stmt(Parser *p) {
   return node;
 }
 
-static void enter_control(Parser *p, ControlContext *ctx, Node *node) {
+static void enter_control(Parser *p, ControlContext *ctx, Stmt *node) {
   ctx->prev = p->fn->control;
   ctx->node = node;
   p->fn->control = ctx;
@@ -1908,12 +1923,12 @@ static void leave_control(Parser *p, ControlContext *ctx) {
   p->fn->control = ctx->prev;
 }
 
-static Node *find_break_target(FunctionContext *fn) {
+static Stmt *find_break_target(FunctionContext *fn) {
   return fn->control ? fn->control->node : NULL;
 }
 
 // Skip switches to find the nearest enclosing loop.
-static Node *find_continue_target(FunctionContext *fn) {
+static Stmt *find_continue_target(FunctionContext *fn) {
   for (ControlContext *ctx = fn->control; ctx; ctx = ctx->prev)
     if (ctx->node->kind == ND_FOR || ctx->node->kind == ND_DO)
       return ctx->node;
@@ -1921,11 +1936,25 @@ static Node *find_continue_target(FunctionContext *fn) {
 }
 
 // Skip loops to find the nearest enclosing switch.
-static Node *find_switch(FunctionContext *fn) {
+static Stmt *find_switch(FunctionContext *fn) {
   for (ControlContext *ctx = fn->control; ctx; ctx = ctx->prev)
     if (ctx->node->kind == ND_SWITCH)
       return ctx->node;
   return NULL;
+}
+
+// Read the current identifier and record a pending label reference.
+static char *parse_label_ref(Parser *p, char **unique_label) {
+  Token *label_tok = peek(p);
+  char *label = get_ident(label_tok);
+  advance(p);
+  PendingGoto goto_ref = {
+      .label = label,
+      .tok = label_tok,
+      .unique_label = unique_label,
+  };
+  pending_goto_array_push(&p->fn->gotos, goto_ref);
+  return label;
 }
 
 // stmt = "return" expr? ";"
@@ -1943,10 +1972,10 @@ static Node *find_switch(FunctionContext *fn) {
 //      | ident ":" stmt
 //      | "{" compound-stmt
 //      | expr-stmt
-static Node *stmt(Parser *p) {
+static Stmt *stmt(Parser *p) {
   Token *tok = peek(p);
   if (tok->kind == TK_RETURN) {
-    Node *node = new_node(ND_RETURN, tok);
+    Stmt *node = new_stmt(ND_RETURN, tok);
     advance(p);
     Type *ty = p->fn->obj->ty->func.ret;
     if (consume(p, TK_SEMICOLON)) {
@@ -1955,7 +1984,7 @@ static Node *stmt(Parser *p) {
       return node;
     }
 
-    Node *exp = expr(p);
+    Expr *exp = expr(p);
     expect(p, TK_SEMICOLON);
     exp = sema_value(exp);
     if (unwrap_atomic(ty)->kind == TY_VOID) {
@@ -1964,12 +1993,12 @@ static Node *stmt(Parser *p) {
     } else {
       exp = sema_assign_convert(ty, exp);
     }
-    node->lhs = exp;
+    node->expr = exp;
     return node;
   }
 
   if (tok->kind == TK_IF) {
-    Node *node = new_node(ND_IF, tok);
+    Stmt *node = new_stmt(ND_IF, tok);
     advance(p);
     expect(p, TK_LPAREN);
     node->cond = expr(p);
@@ -1982,7 +2011,7 @@ static Node *stmt(Parser *p) {
   }
 
   if (tok->kind == TK_SWITCH) {
-    Node *node = new_node(ND_SWITCH, tok);
+    Stmt *node = new_stmt(ND_SWITCH, tok);
     advance(p);
     expect(p, TK_LPAREN);
     node->cond = expr(p);
@@ -1998,11 +2027,11 @@ static Node *stmt(Parser *p) {
   }
 
   if (tok->kind == TK_CASE) {
-    Node *sw = find_switch(p->fn);
+    Stmt *sw = find_switch(p->fn);
     if (!sw)
       error_tok(tok, "stray case");
 
-    Node *node = new_node(ND_CASE, tok);
+    Stmt *node = new_stmt(ND_CASE, tok);
     advance(p);
     int begin = const_expr(p);
     int end;
@@ -2018,7 +2047,7 @@ static Node *stmt(Parser *p) {
 
     expect(p, TK_COLON);
     node->label = new_unique_name(p);
-    node->lhs = stmt(p);
+    node->stmt = stmt(p);
     node->begin = begin;
     node->end = end;
     node->case_next = sw->case_next;
@@ -2027,21 +2056,21 @@ static Node *stmt(Parser *p) {
   }
 
   if (tok->kind == TK_DEFAULT) {
-    Node *sw = find_switch(p->fn);
+    Stmt *sw = find_switch(p->fn);
     if (!sw)
       error_tok(tok, "stray default");
 
-    Node *node = new_node(ND_CASE, tok);
+    Stmt *node = new_stmt(ND_CASE, tok);
     advance(p);
     expect(p, TK_COLON);
     node->label = new_unique_name(p);
-    node->lhs = stmt(p);
+    node->stmt = stmt(p);
     sw->default_case = node;
     return node;
   }
 
   if (tok->kind == TK_FOR) {
-    Node *node = new_node(ND_FOR, tok);
+    Stmt *node = new_stmt(ND_FOR, tok);
     advance(p);
     expect(p, TK_LPAREN);
 
@@ -2076,7 +2105,7 @@ static Node *stmt(Parser *p) {
   }
 
   if (tok->kind == TK_WHILE) {
-    Node *node = new_node(ND_FOR, tok);
+    Stmt *node = new_stmt(ND_FOR, tok);
     advance(p);
     expect(p, TK_LPAREN);
     node->cond = expr(p);
@@ -2095,7 +2124,7 @@ static Node *stmt(Parser *p) {
   }
 
   if (tok->kind == TK_DO) {
-    Node *node = new_node(ND_DO, tok);
+    Stmt *node = new_stmt(ND_DO, tok);
 
     node->break_label = new_unique_name(p);
     node->cont_label = new_unique_name(p);
@@ -2124,28 +2153,25 @@ static Node *stmt(Parser *p) {
     advance(p);
     if (check(p, TK_STAR)) {
       // [GNU] `goto *ptr` jumps to the address specified by `ptr`.
-      Node *node = new_node(ND_GOTO_EXPR, tok);
+      Stmt *node = new_stmt(ND_GOTO_EXPR, tok);
       advance(p);
-      node->lhs = expr(p);
+      node->expr = expr(p);
       expect(p, TK_SEMICOLON);
       sema_stmt(node);
       return node;
     }
 
-    Node *node = new_node(ND_GOTO, tok);
-    node->label = get_ident(peek(p));
-    advance(p);
-    node->goto_next = p->fn->gotos;
-    p->fn->gotos = node;
+    Stmt *node = new_stmt(ND_GOTO, tok);
+    node->label = parse_label_ref(p, &node->unique_label);
     expect(p, TK_SEMICOLON);
     return node;
   }
 
   if (tok->kind == TK_BREAK) {
-    Node *target = find_break_target(p->fn);
+    Stmt *target = find_break_target(p->fn);
     if (!target)
       error_tok(tok, "stray break");
-    Node *node = new_node(ND_GOTO, tok);
+    Stmt *node = new_stmt(ND_GOTO, tok);
     node->unique_label = target->break_label;
     advance(p);
     expect(p, TK_SEMICOLON);
@@ -2153,10 +2179,10 @@ static Node *stmt(Parser *p) {
   }
 
   if (tok->kind == TK_CONTINUE) {
-    Node *target = find_continue_target(p->fn);
+    Stmt *target = find_continue_target(p->fn);
     if (!target)
       error_tok(tok, "stray continue");
-    Node *node = new_node(ND_GOTO, tok);
+    Stmt *node = new_stmt(ND_GOTO, tok);
     node->unique_label = target->cont_label;
     advance(p);
     expect(p, TK_SEMICOLON);
@@ -2164,12 +2190,12 @@ static Node *stmt(Parser *p) {
   }
 
   if (tok->kind == TK_IDENT && lookahead(p, 1)->kind == TK_COLON) {
-    Node *node = new_node(ND_LABEL, tok);
+    Stmt *node = new_stmt(ND_LABEL, tok);
     node->label = strndup(tok->loc, tok->len);
     node->unique_label = new_unique_name(p);
     advance(p);
     advance(p);
-    node->lhs = stmt(p);
+    node->stmt = stmt(p);
     node->goto_next = p->fn->labels;
     p->fn->labels = node;
     return node;
@@ -2184,10 +2210,10 @@ static Node *stmt(Parser *p) {
 }
 
 // compound-stmt = (typedef | declaration | stmt)* "}"
-static Node *compound_stmt(Parser *p) {
-  Node *node = new_node(ND_BLOCK, peek(p));
-  Node head = {};
-  Node *cur = &head;
+static Stmt *compound_stmt(Parser *p) {
+  Stmt *node = new_stmt(ND_BLOCK, peek(p));
+  Stmt head = {};
+  Stmt *cur = &head;
 
   enter_scope(p);
 
@@ -2215,24 +2241,24 @@ static Node *compound_stmt(Parser *p) {
 }
 
 // expr-stmt = expr? ";"
-static Node *expr_stmt(Parser *p) {
+static Stmt *expr_stmt(Parser *p) {
   if (check(p, TK_SEMICOLON)) {
     Token *tok = advance(p);
-    Node *node = new_node(ND_BLOCK, tok);
+    Stmt *node = new_stmt(ND_BLOCK, tok);
     return node;
   }
 
   Token *tok = peek(p);
-  Node *node = new_expr_stmt(expr(p), tok);
+  Stmt *node = new_expr_stmt(expr(p), tok);
   expect(p, TK_SEMICOLON);
   return node;
 }
 
 // expr = parse_expr(BP_COMMA)
-static Node *expr(Parser *p) { return parse_expr(p, BP_COMMA); }
+static Expr *expr(Parser *p) { return parse_expr(p, BP_COMMA); }
 
 static int64_t const_expr(Parser *p) {
-  Node *node = conditional(p);
+  Expr *node = conditional(p);
   int64_t val;
   EvalFailure failure = {};
   if (eval_ice(node, &val, &failure) != EVAL_OK)
@@ -2241,20 +2267,20 @@ static int64_t const_expr(Parser *p) {
 }
 
 // assign = parse_expr(BP_ASSIGN)
-static Node *assign(Parser *p) { return parse_expr(p, BP_ASSIGN); }
+static Expr *assign(Parser *p) { return parse_expr(p, BP_ASSIGN); }
 
 // conditional = parse_expr(BP_CONDITIONAL)
-static Node *conditional(Parser *p) { return parse_expr(p, BP_CONDITIONAL); }
+static Expr *conditional(Parser *p) { return parse_expr(p, BP_CONDITIONAL); }
 
 // Parse `? expr : conditional` after `?` has been consumed.
-static Node *parse_conditional_rhs(Parser *p, Node *cond, Token *tok,
+static Expr *parse_conditional_rhs(Parser *p, Expr *cond, Token *tok,
                                    int min_bp) {
   if (consume(p, TK_COLON)) {
     // [GNU] Compile `a ?: b` as `tmp = a, (tmp ? tmp : b)`.
     cond = sema_value(cond);
     Obj *var = new_lvar(p, "", cond->ty);
-    Node *lhs = new_binary(BO_ASSIGN, new_var_node(var, tok), cond, tok);
-    Node *rhs = new_node(ND_COND, tok);
+    Expr *lhs = new_binary(BO_ASSIGN, new_var_node(var, tok), cond, tok);
+    Expr *rhs = new_expr(ND_COND, tok);
     rhs->cond = new_var_node(var, tok);
     rhs->then = new_var_node(var, tok);
     rhs->_else = parse_expr(p, min_bp);
@@ -2263,7 +2289,7 @@ static Node *parse_conditional_rhs(Parser *p, Node *cond, Token *tok,
     return new_binary(BO_COMMA, lhs, rhs, tok);
   }
 
-  Node *node = new_node(ND_COND, tok);
+  Expr *node = new_expr(ND_COND, tok);
   node->cond = cond;
   node->then = expr(p);
   expect(p, TK_COLON);
@@ -2315,7 +2341,7 @@ static const uint8_t precedence[TK_COUNT] = {
     [TK_DEC] = BP_POSTFIX,
 };
 
-static Node *parse_tail(Parser *p, Node *lhs, int min_bp) {
+static Expr *parse_tail(Parser *p, Expr *lhs, int min_bp) {
   for (;;) {
     Token *tok = peek(p);
     int bp = precedence[tok->kind];
@@ -2333,22 +2359,22 @@ static Node *parse_tail(Parser *p, Node *lhs, int min_bp) {
   }
 }
 
-static Node *parse_expr(Parser *p, int min_bp) {
+static Expr *parse_expr(Parser *p, int min_bp) {
   return parse_tail(p, parse_prefix(p, true), min_bp);
 }
 
 // A unary-expression cannot start with a cast. sizeof, _Alignof, ++ and --
 // take unary-expression operands, while casts and other unary operators
 // take cast-expression operands.
-static Node *parse_unary(Parser *p) {
+static Expr *parse_unary(Parser *p) {
   return parse_tail(p, parse_prefix(p, false), BP_PREFIX);
 }
 
-static Node *parse_infix(Parser *p, Node *lhs, Token *tok, int min_bp) {
+static Expr *parse_infix(Parser *p, Expr *lhs, Token *tok, int min_bp) {
   if (tok->kind == TK_QUESTION)
     return parse_conditional_rhs(p, lhs, tok, min_bp);
 
-  Node *rhs = parse_expr(p, min_bp);
+  Expr *rhs = parse_expr(p, min_bp);
 
   switch (tok->kind) {
   case TK_COMMA:
@@ -2417,7 +2443,7 @@ static Node *parse_infix(Parser *p, Node *lhs, Token *tok, int min_bp) {
 }
 
 // The type-name has already been parsed and the cursor is at "{".
-static Node *parse_compound_literal(Parser *p, Type *ty, Token *start) {
+static Expr *parse_compound_literal(Parser *p, Type *ty, Token *start) {
   Token *init_tok = peek(p);
   if (p->scope->next == NULL) {
     // global scope
@@ -2429,16 +2455,16 @@ static Node *parse_compound_literal(Parser *p, Type *ty, Token *start) {
   }
 
   Obj *var = new_lvar(p, "", ty);
-  Node *lhs = lvar_initializer(p, var);
-  Node *rhs = new_var_node(var, init_tok);
+  Expr *lhs = lvar_initializer(p, var);
+  Expr *rhs = new_var_node(var, init_tok);
   // Keep the original type so outer contexts such as sizeof/_Alignof
   // can decide whether to decay it. Keep using comma, not seq format.
-  Node *node = new_binary_node(BO_COMMA, lhs, rhs, start);
+  Expr *node = new_binary_node(BO_COMMA, lhs, rhs, start);
   sema_comma_preserve(node);
   return node;
 }
 
-static Node *size_or_align_of_node(Node *node, bool is_sizeof, Token *tok) {
+static Expr *size_or_align_of_node(Expr *node, bool is_sizeof, Token *tok) {
   if (is_sizeof) {
     if (node->ty->kind == TY_VLA)
       return new_var_node(node->ty->vla.size, tok);
@@ -2454,7 +2480,7 @@ static Node *size_or_align_of_node(Node *node, bool is_sizeof, Token *tok) {
 //              | primary
 //
 // `allow_cast` is false when parsing a unary-expression operand.
-static Node *parse_prefix(Parser *p, bool allow_cast) {
+static Expr *parse_prefix(Parser *p, bool allow_cast) {
   Token *tok = peek(p);
   if (check(p, TK_LPAREN) && is_typename(p, lookahead(p, 1))) {
     Token *start = advance(p);
@@ -2470,12 +2496,12 @@ static Node *parse_prefix(Parser *p, bool allow_cast) {
       error_tok(start, "expected expression");
 
     // type cast
-    Node *node = new_explicit_cast(parse_expr(p, BP_PREFIX), ty);
+    Expr *node = new_explicit_cast(parse_expr(p, BP_PREFIX), ty);
     node->tok = start;
     Type *base = type_base(ty);
     if (is_pointer_type(ty) && base && base->kind == TY_VLA &&
         !base->vla.size) {
-      Node *seq = new_seq(start);
+      Expr *seq = new_seq(start);
       compute_vla_size(p, seq, ty, start);
       seq_add_node(seq, node);
       sema_expr(seq);
@@ -2496,7 +2522,7 @@ static Node *parse_prefix(Parser *p, bool allow_cast) {
 
   if (tok->kind == TK_AMP) {
     advance(p);
-    Node *lhs = parse_expr(p, BP_PREFIX);
+    Expr *lhs = parse_expr(p, BP_PREFIX);
     // NO TYPE DECAY
     if (lhs->kind == ND_MEMBER && lhs->member->is_bitfield)
       error_tok(tok, "cannot take address of bitfield");
@@ -2505,7 +2531,7 @@ static Node *parse_prefix(Parser *p, bool allow_cast) {
 
   if (tok->kind == TK_STAR) {
     advance(p);
-    Node *node = parse_expr(p, BP_PREFIX);
+    Expr *node = parse_expr(p, BP_PREFIX);
     return new_unary(UO_DEREF, node, tok);
   }
 
@@ -2535,13 +2561,10 @@ static Node *parse_prefix(Parser *p, bool allow_cast) {
   if (tok->kind == TK_LOGAND) {
     if (!p->fn)
       error_tok(tok, "label address used outside of a function");
-    Node *node = new_node(ND_LABEL_VAL, tok);
+    Expr *node = new_expr(ND_LABEL_VAL, tok);
     advance(p);
-    node->label = get_ident(peek(p));
-    advance(p);
-    node->goto_next = p->fn->gotos;
+    node->label = parse_label_ref(p, &node->unique_label);
     node->parent_fn = p->fn->obj;
-    p->fn->gotos = node;
     sema_expr(node);
     return node;
   }
@@ -2939,7 +2962,7 @@ static Member *get_struct_member(Type *ty, Token *tok) {
 // member "a" of the anonymous struct as "x.a".
 //
 // This function takes care of anonymous structs.
-static Node *struct_ref(Node *node, Token *tok) {
+static Expr *struct_ref(Expr *node, Token *tok) {
   if (node->ty->kind != TY_STRUCT && node->ty->kind != TY_UNION)
     error_tok(node->tok, "not a struct nor a union");
 
@@ -2965,13 +2988,13 @@ static Node *struct_ref(Node *node, Token *tok) {
 //              | "--"
 //
 // The Pratt loop has already consumed the postfix operator.
-static Node *parse_postfix(Parser *p, Node *node, Token *tok) {
+static Expr *parse_postfix(Parser *p, Expr *node, Token *tok) {
   switch (tok->kind) {
   case TK_LPAREN:
     return funcall(p, node);
   case TK_LBRACKET: {
     // x[y] is short for *(x+y)
-    Node *idx = expr(p);
+    Expr *idx = expr(p);
     expect(p, TK_RBRACKET);
     return new_unary(UO_DEREF, new_binary(BO_ADD, node, idx, tok), tok);
   }
@@ -2995,7 +3018,7 @@ static Node *parse_postfix(Parser *p, Node *node, Token *tok) {
 }
 
 // funcall = (assign ("," assign)*)? ")"
-static Node *funcall(Parser *p, Node *fn) {
+static Expr *funcall(Parser *p, Expr *fn) {
   fn = sema_value(fn);
 
   Type *fn_ty = unwrap_atomic(fn->ty);
@@ -3011,7 +3034,7 @@ static Node *funcall(Parser *p, Node *fn) {
     if (args.len)
       expect(p, TK_COMMA);
 
-    Node *arg = assign(p);
+    Expr *arg = assign(p);
     arg = sema_value(arg);
 
     if (args.len >= ty->func.count && ty->func.kind == FUNC_FIXED)
@@ -3036,7 +3059,7 @@ static Node *funcall(Parser *p, Node *fn) {
 
   Token *rparen = expect(p, TK_RPAREN);
 
-  Node *node = new_node(ND_FUNCALL, rparen);
+  Expr *node = new_expr(ND_FUNCALL, rparen);
   node->lhs = fn;
   node->func_ty = ty;
   node->ty = ty->func.ret;
@@ -3052,21 +3075,21 @@ static Node *funcall(Parser *p, Node *fn) {
 //               | "default" ":" assign
 // e.g. _Generic(({char a[2];a;}), char [2]:"char [2]",char *: "char
 // *",default:"default" );
-static Node *generic_selection(Parser *p) {
+static Expr *generic_selection(Parser *p) {
   Token *start = expect(p, TK_LPAREN);
 
-  Node *ctrl = assign(p);
+  Expr *ctrl = assign(p);
   ctrl = sema_value(ctrl);
 
   Type *t1 = unqualified_type(ctrl->ty);
-  Node *ret = NULL;
+  Expr *ret = NULL;
 
   while (!check(p, TK_RPAREN)) {
     expect(p, TK_COMMA);
 
     if (consume(p, TK_DEFAULT)) {
       expect(p, TK_COLON);
-      Node *node = assign(p);
+      Expr *node = assign(p);
       if (!ret)
         ret = node;
       continue;
@@ -3074,7 +3097,7 @@ static Node *generic_selection(Parser *p) {
 
     Type *t2 = typename(p);
     expect(p, TK_COLON);
-    Node *node = assign(p);
+    Expr *node = assign(p);
     if (is_compatible(t1, t2))
       ret = node;
   }
@@ -3101,7 +3124,7 @@ static Node *generic_selection(Parser *p) {
 //         | ident
 //         | str
 //         | num
-static Node *primary(Parser *p) {
+static Expr *primary(Parser *p) {
   Token *tok = peek(p);
   Token *start = tok;
   // "(" "{" stmt+ "}" ")"
@@ -3109,7 +3132,7 @@ static Node *primary(Parser *p) {
     // [GNU] statement expression
     if (!p->fn)
       error_tok(tok, "statement expression used outside of a function");
-    Node *node = new_node(ND_STMT_EXPR, tok);
+    Expr *node = new_expr(ND_STMT_EXPR, tok);
     advance(p);
     advance(p);
     node->body = compound_stmt(p)->body;
@@ -3120,7 +3143,7 @@ static Node *primary(Parser *p) {
   // "(" expr ")"
   if (tok->kind == TK_LPAREN) {
     advance(p);
-    Node *node = expr(p);
+    Expr *node = expr(p);
     expect(p, TK_RPAREN);
     return node;
   }
@@ -3135,7 +3158,7 @@ static Node *primary(Parser *p) {
       Token *rparen = expect(p, TK_RPAREN);
 
       if (check(p, TK_LBRACE)) {
-        Node *node = parse_compound_literal(p, ty, lparen);
+        Expr *node = parse_compound_literal(p, ty, lparen);
         node = parse_tail(p, node, BP_PREFIX);
         return size_or_align_of_node(node, is_sizeof, tok);
       }
@@ -3146,7 +3169,7 @@ static Node *primary(Parser *p) {
       return sizeof_type(p, ty, ty->kind == TY_VLA ? rparen : start);
     }
 
-    Node *node = parse_unary(p);
+    Expr *node = parse_unary(p);
     return size_or_align_of_node(node, is_sizeof, tok);
   }
   // "_Generic" generic-selection
@@ -3179,7 +3202,7 @@ static Node *primary(Parser *p) {
   }
 
   if (token_equal(tok, "__builtin_alloca")) {
-    Node *node = new_node(ND_ALLOCA, tok);
+    Expr *node = new_expr(ND_ALLOCA, tok);
     advance(p);
     expect(p, TK_LPAREN);
     node->lhs = assign(p);
@@ -3189,7 +3212,7 @@ static Node *primary(Parser *p) {
   }
 
   if (token_equal(tok, "__builtin_va_start")) {
-    Node *node = new_node(ND_VA_START, tok);
+    Expr *node = new_expr(ND_VA_START, tok);
     advance(p);
     expect(p, TK_LPAREN);
     node->lhs = sema_value(assign(p));
@@ -3201,7 +3224,7 @@ static Node *primary(Parser *p) {
   }
 
   if (token_equal(tok, "__builtin_va_end")) {
-    Node *node = new_node(ND_VA_END, tok);
+    Expr *node = new_expr(ND_VA_END, tok);
     advance(p);
     expect(p, TK_LPAREN);
     node->lhs = sema_value(assign(p));
@@ -3211,7 +3234,7 @@ static Node *primary(Parser *p) {
   }
 
   if (token_equal(tok, "__builtin_va_copy")) {
-    Node *node = new_node(ND_VA_COPY, tok);
+    Expr *node = new_expr(ND_VA_COPY, tok);
     advance(p);
     expect(p, TK_LPAREN);
     node->lhs = sema_value(assign(p));
@@ -3223,7 +3246,7 @@ static Node *primary(Parser *p) {
   }
 
   if (token_equal(tok, "__builtin_compare_and_swap")) {
-    Node *node = new_node(ND_CAS, tok);
+    Expr *node = new_expr(ND_CAS, tok);
     advance(p);
     expect(p, TK_LPAREN);
     node->cas_addr = assign(p);
@@ -3237,7 +3260,7 @@ static Node *primary(Parser *p) {
   }
 
   if (token_equal(tok, "__builtin_atomic_exchange")) {
-    Node *node = new_node(ND_EXCH, tok);
+    Expr *node = new_expr(ND_EXCH, tok);
     advance(p);
     expect(p, TK_LPAREN);
     node->lhs = assign(p);
@@ -3278,7 +3301,7 @@ static Node *primary(Parser *p) {
   }
 
   if (tok->kind == TK_NUM) {
-    Node *node = new_node(ND_NUM, tok);
+    Expr *node = new_expr(ND_NUM, tok);
     node->ty = tok->literal->ty;
     if (is_flonum(tok->literal->ty)) {
       node->fval = tok->literal->fval;
@@ -3328,19 +3351,23 @@ static void create_param_lvars(Parser *p, Type *fty, ParamDeclArray *params) {
 // can refer a label that appears later in the function.
 // So, we need to do this after we parse the entire function.
 static void resolve_goto_labels(FunctionContext *fn) {
-  for (Node *x = fn->gotos; x; x = x->goto_next) {
-    for (Node *y = fn->labels; y; y = y->goto_next) {
+  // Reverse order matches the old prepend-list resolution order.
+  for (int i = fn->gotos.len - 1; i >= 0; i--) {
+    PendingGoto *x = &fn->gotos.data[i];
+    for (Stmt *y = fn->labels; y; y = y->goto_next) {
       if (!strcmp(x->label, y->label)) {
-        x->unique_label = y->unique_label;
+        *x->unique_label = y->unique_label;
         break;
       }
     }
 
-    if (x->unique_label == NULL)
-      error_tok(x->tok + 1, "use of undeclared label");
+    if (*x->unique_label == NULL)
+      error_tok(x->tok, "use of undeclared label");
   }
 
-  fn->gotos = fn->labels = NULL;
+  free(fn->gotos.data);
+  fn->gotos = (PendingGotoArray){};
+  fn->labels = NULL;
 }
 
 // Handle a single variable declarator. Called once per declarator in a
