@@ -1542,15 +1542,21 @@ static LLVMValueRef gen_expr_post_inc_dec(UnaryExpr *node, bool is_inc) {
 }
 
 static LLVMValueRef gen_expr_cond(CondExpr *node) {
-  LLVMValueRef cond = gen_expr(node->cond);
-  cond = cmp_nz(cond);
+  LLVMValueRef cond_value = gen_expr(node->cond);
+  LLVMValueRef cond = cmp_nz(cond_value);
   LLVMBasicBlockRef bb_then = LLVMAppendBasicBlockInContext(C, F, "cond_then");
   LLVMBasicBlockRef bb_else = LLVMAppendBasicBlockInContext(C, F, "cond_else");
   LLVMBasicBlockRef bb_merge =
       LLVMAppendBasicBlockInContext(C, F, "cond_merge");
   LLVMBuildCondBr(B, cond, bb_then, bb_else);
   LLVMPositionBuilderAtEnd(B, bb_then);
-  LLVMValueRef then_v = gen_expr(node->then);
+  LLVMValueRef then_v;
+  if (node->then) {
+    then_v = gen_expr(node->then);
+  } else {
+    // GNU a ?: b reuses the original condition value for the true branch.
+    then_v = cast(cond_value, node->cond->ty, node->base.ty, node->base.tok);
+  }
 
   // update then block which maybe updated by sub-expression
   bb_then = LLVMGetInsertBlock(B);

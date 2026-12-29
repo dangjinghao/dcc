@@ -4,6 +4,17 @@
 #define TYPEOF_IS(expr, type) EQ(typeof(expr), type)
 
 static int calls;
+static int static_arr[2] = {11, 22};
+static int static_cond_true = 1 ?: 9;
+static int static_cond_false = 0 ?: 5;
+static int static_cond_short = 1 ?: (1 / 0);
+static double static_cond_double_true = 1 ?: 2.5;
+static double static_cond_double_false = 0 ?: 2.5;
+static unsigned int static_cond_unsigned = -1 ?: 0U;
+static int *static_ptr_cond = static_arr ?: &static_arr[1];
+static int *static_ptr_false = (int *)0 ?: &static_arr[1];
+static int *static_ptr_null = 0 ?: &static_arr[1];
+static void *static_void_ptr = static_arr ?: (void *)&static_arr[1];
 
 static int cond_once(int value) {
   calls++;
@@ -16,6 +27,17 @@ static int branch_once(int value) {
 }
 
 int main() {
+  ASSERT(1, static_cond_true == 1);
+  ASSERT(5, static_cond_false);
+  ASSERT(1, static_cond_short == 1);
+  ASSERT(1, static_cond_double_true == 1.0);
+  ASSERT(1, static_cond_double_false == 2.5);
+  ASSERT(1, static_cond_unsigned == (unsigned)-1);
+  ASSERT(11, *static_ptr_cond);
+  ASSERT(22, *static_ptr_false);
+  ASSERT(22, *static_ptr_null);
+  ASSERT(1, static_void_ptr == (void *)static_arr);
+
   // Arithmetic conditionals use usual arithmetic conversions.
   int flag = 1;
   TYPEOF_IS(flag ? 1 : 2.5, double);
@@ -99,6 +121,19 @@ int main() {
   int once = 5;
   ASSERT(6, ++once ?: 99);
   ASSERT(6, once);
+  int seven = 7;
+  TYPEOF_IS(seven ?: 2.5, double);
+  ASSERT(1, (seven ?: 2.5) == 7.0);
+  int neg = -1;
+  TYPEOF_IS(neg ?: 0U, unsigned int);
+  ASSERT(1, (neg ?: 0U) == (unsigned)-1);
+  int *gp = &a[1];
+  TYPEOF_IS(gp ?: &a[2], int *);
+  ASSERT(20, *(gp ?: &a[2]));
+  TYPEOF_IS((int *)0 ?: gp, int *);
+  ASSERT(20, *((int *)0 ?: gp));
+  TYPEOF_IS(0 ?: gp, int *);
+  ASSERT(1, (0 ?: gp) == gp);
 
   printf("OK\n");
   return 0;

@@ -457,7 +457,7 @@ struct CompoundAssignExpr {
 struct CondExpr {
   Expr base;
   Expr *cond;
-  Expr *then;
+  Expr *then; // NULL for GNU `cond ?: else` (omitted middle operand)
   Expr *_else;
 };
 

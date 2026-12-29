@@ -513,11 +513,7 @@ static Type *strip_top_cvr(Type *ty) {
   return ret;
 }
 
-static void sema_cond(CondExpr *node) {
-  node->cond = sema_value(node->cond);
-  node->then = sema_value(node->then);
-  node->_else = sema_value(node->_else);
-
+static void sema_cond_rules(CondExpr *node) {
   // C11 6.5.15p2: the first operand shall have scalar type.
   Type *cond_ty = node->cond->ty;
   if (!is_scalar_type(cond_ty))
@@ -600,6 +596,17 @@ static void sema_cond(CondExpr *node) {
   }
 
   error_tok(node->base.tok, "incompatible types in conditional expression");
+}
+
+static void sema_cond(CondExpr *node) {
+  bool omitted_then = !node->then;
+  node->cond = sema_value(node->cond);
+  // GNU a ?: b deduces its type as a ? a : b, then keeps then NULL.
+  node->then = omitted_then ? node->cond : sema_value(node->then);
+  node->_else = sema_value(node->_else);
+  sema_cond_rules(node);
+  if (omitted_then)
+    node->then = NULL;
 }
 
 static void sema_unary_arithmetic(UnaryExpr *node) {

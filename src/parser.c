@@ -2329,24 +2329,13 @@ static Expr *conditional(Parser *p) { return parse_expr(p, BP_CONDITIONAL); }
 // Parse `? expr : conditional` after `?` has been consumed.
 static Expr *parse_conditional_rhs(Parser *p, Expr *cond, Token *tok,
                                    int min_bp) {
-  if (consume(p, TK_COLON)) {
-    // [GNU] Compile `a ?: b` as `tmp = a, (tmp ? tmp : b)`.
-    cond = sema_value(cond);
-    Obj *var = new_lvar(p, NULL, cond->ty);
-    Expr *lhs = new_binary(BO_ASSIGN, new_var_node(var, tok), cond, tok);
-    CondExpr *rhs = new_cond_expr(tok);
-    rhs->cond = new_var_node(var, tok);
-    rhs->then = new_var_node(var, tok);
-    rhs->_else = parse_expr(p, min_bp);
-    sema_expr(&rhs->base);
-    // Use comma to preserve constant evaluation support.
-    return new_binary(BO_COMMA, lhs, &rhs->base, tok);
-  }
-
   CondExpr *node = new_cond_expr(tok);
   node->cond = cond;
-  node->then = expr(p);
-  expect(p, TK_COLON);
+  // GNU a ?: b leaves then NULL instead of synthesizing a temporary.
+  if (!consume(p, TK_COLON)) {
+    node->then = expr(p);
+    expect(p, TK_COLON);
+  }
   node->_else = parse_expr(p, min_bp);
   sema_expr(&node->base);
   return &node->base;

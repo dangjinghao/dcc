@@ -430,6 +430,72 @@ static EvalStatus eval_lval_addr(Expr *node, EvalCtx *ctx, ConstValue *out) {
   }
 }
 
+static EvalStatus convert_const_value(ConstValue v, Type *src_ty, Type *dst_ty,
+                                      EvalCtx *ctx, Expr *self,
+                                      ConstValue *out) {
+  bool is_static = ctx->rules == EVAL_RULES_STATIC;
+  bool is_strict = ctx->rules == EVAL_RULES_ICE;
+  Type *dst = unwrap_atomic(dst_ty);
+  Type *src = unwrap_atomic(src_ty);
+
+  if (dst->kind == TY_BOOL) {
+    *out = make_int(dst_ty, value_truth(v));
+    return EVAL_OK;
+  }
+
+  if (is_flonum(dst)) {
+    if (!is_static)
+      return fail_eval(ctx, self, EVAL_INVALID);
+    long double val;
+    if (!value_as_float(v, src, &val))
+      return fail_eval(ctx, self, EVAL_INVALID);
+    *out = make_float(dst_ty, val);
+    return EVAL_OK;
+  }
+
+  if (is_integer(dst)) {
+    if (v.kind == CONST_INT) {
+      *out = make_int(dst_ty, v.integer);
+      return EVAL_OK;
+    }
+    if (v.kind == CONST_FLOAT) {
+      if (!is_static)
+        return fail_eval(ctx, self, EVAL_INVALID);
+      uint64_t outv;
+      if (!convert_float_constant(v.floating, dst, &outv))
+        return fail_eval(ctx, self, EVAL_INVALID);
+      *out = make_int(dst_ty, outv);
+      return EVAL_OK;
+    }
+    // Pointer-to-integer cast: keep symbol bases as relocations.
+    if (!v.addr.base) {
+      *out = make_int(dst_ty, (uint64_t)v.addr.offset);
+      return EVAL_OK;
+    }
+    if (!is_static)
+      return fail_eval(ctx, self, EVAL_INVALID);
+    int64_t off = (int64_t)convert_int_constant(dst, (uint64_t)v.addr.offset);
+    *out = make_addr(dst_ty, v.addr.base, off);
+    return EVAL_OK;
+  }
+
+  if (is_pointer_type(dst_ty)) {
+    if (is_strict)
+      return fail_eval(ctx, self, EVAL_INVALID);
+    if (v.kind == CONST_ADDR) {
+      v.ty = dst_ty;
+      *out = v;
+      return EVAL_OK;
+    }
+    if (v.kind == CONST_INT) {
+      *out = make_addr(dst_ty, NULL, (int64_t)v.integer);
+      return EVAL_OK;
+    }
+  }
+
+  return fail_eval(ctx, self, EVAL_INVALID);
+}
+
 static EvalStatus eval_cast(CastExpr *node, EvalCtx *ctx, ConstValue *out) {
   Expr *self = &node->base;
   Expr *lhs = node->lhs;
@@ -437,7 +503,6 @@ static EvalStatus eval_cast(CastExpr *node, EvalCtx *ctx, ConstValue *out) {
     return fail_eval(ctx, self, EVAL_INVALID);
 
   bool is_static = ctx->rules == EVAL_RULES_STATIC;
-  bool is_strict = ctx->rules == EVAL_RULES_ICE;
 
   if (node->base.cast_kind == CAST_ARRAY_TO_POINTER ||
       node->base.cast_kind == CAST_FUNCTION_TO_POINTER) {
@@ -478,65 +543,7 @@ static EvalStatus eval_cast(CastExpr *node, EvalCtx *ctx, ConstValue *out) {
   if (!out)
     return EVAL_OK;
 
-  Type *dst = unwrap_atomic(node->base.ty);
-  Type *src = unwrap_atomic(lhs->ty);
-
-  if (dst->kind == TY_BOOL) {
-    *out = make_int(node->base.ty, value_truth(v));
-    return EVAL_OK;
-  }
-
-  if (is_flonum(dst)) {
-    if (!is_static)
-      return fail_eval(ctx, self, EVAL_INVALID);
-    long double val;
-    if (!value_as_float(v, src, &val))
-      return fail_eval(ctx, self, EVAL_INVALID);
-    *out = make_float(node->base.ty, val);
-    return EVAL_OK;
-  }
-
-  if (is_integer(dst)) {
-    if (v.kind == CONST_INT) {
-      *out = make_int(node->base.ty, v.integer);
-      return EVAL_OK;
-    }
-    if (v.kind == CONST_FLOAT) {
-      if (!is_static)
-        return fail_eval(ctx, self, EVAL_INVALID);
-      uint64_t outv;
-      if (!convert_float_constant(v.floating, dst, &outv))
-        return fail_eval(ctx, self, EVAL_INVALID);
-      *out = make_int(node->base.ty, outv);
-      return EVAL_OK;
-    }
-    // Pointer-to-integer cast: keep symbol bases as relocations.
-    if (!v.addr.base) {
-      *out = make_int(node->base.ty, (uint64_t)v.addr.offset);
-      return EVAL_OK;
-    }
-    if (!is_static)
-      return fail_eval(ctx, self, EVAL_INVALID);
-    int64_t off = (int64_t)convert_int_constant(dst, (uint64_t)v.addr.offset);
-    *out = make_addr(node->base.ty, v.addr.base, off);
-    return EVAL_OK;
-  }
-
-  if (is_pointer_type(node->base.ty)) {
-    if (is_strict)
-      return fail_eval(ctx, self, EVAL_INVALID);
-    if (v.kind == CONST_ADDR) {
-      v.ty = node->base.ty;
-      *out = v;
-      return EVAL_OK;
-    }
-    if (v.kind == CONST_INT) {
-      *out = make_addr(node->base.ty, NULL, (int64_t)v.integer);
-      return EVAL_OK;
-    }
-  }
-
-  return fail_eval(ctx, self, EVAL_INVALID);
+  return convert_const_value(v, lhs->ty, node->base.ty, ctx, self, out);
 }
 
 static EvalStatus eval_compare(BinaryExpr *node, EvalCtx *ctx,
@@ -955,9 +962,11 @@ static EvalStatus eval_node(Expr *node, EvalCtx *ctx, ConstValue *out) {
       EvalStatus st = eval_node(cond_node->cond, ctx, NULL);
       if (st != EVAL_OK)
         return st;
-      st = eval_node(cond_node->then, ctx, NULL);
-      if (st != EVAL_OK)
-        return st;
+      if (cond_node->then) {
+        st = eval_node(cond_node->then, ctx, NULL);
+        if (st != EVAL_OK)
+          return st;
+      }
       return eval_node(cond_node->_else, ctx, NULL);
     }
     if (ctx->rules == EVAL_RULES_GNU_ICE && is_flonum(cond_node->base.ty))
@@ -969,13 +978,19 @@ static EvalStatus eval_node(Expr *node, EvalCtx *ctx, ConstValue *out) {
     bool truth = value_truth(cond);
     Expr *chosen = truth ? cond_node->then : cond_node->_else;
     Expr *other = truth ? cond_node->_else : cond_node->then;
-    if (ctx->rules != EVAL_RULES_STATIC) {
+    if (ctx->rules != EVAL_RULES_STATIC && other) {
       st = eval_node(other, ctx, NULL);
       if (st != EVAL_OK)
         return st;
     }
     ConstValue v;
-    st = eval_node(chosen, ctx, &v);
+    if (!chosen) {
+      // GNU a ?: b: convert the already evaluated condition to the result type.
+      st = convert_const_value(cond, cond_node->cond->ty, cond_node->base.ty,
+                               ctx, node, &v);
+    } else {
+      st = eval_node(chosen, ctx, &v);
+    }
     if (st != EVAL_OK)
       return st;
     if (is_integer(cond_node->base.ty)) {
