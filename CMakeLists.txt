@@ -21,6 +21,7 @@ SET(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 set(DCC_CORE_SOURCES src/tokenizer.c
                      src/parser.c
+                     src/consteval.c
                      src/strings.c
                      src/type.c
                      src/sema.c

@@ -490,6 +490,25 @@ struct Obj {
   char *asm_label;
 };
 
+typedef enum {
+  CONST_INT,
+  CONST_FLOAT,
+  CONST_ADDR,
+} ConstValueKind;
+
+typedef struct ConstValue {
+  ConstValueKind kind;
+  Type *ty;
+  union {
+    uint64_t integer;
+    long double floating;
+    struct {
+      Node *base;
+      int64_t offset;
+    } addr;
+  };
+} ConstValue;
+
 // This struct represents a variable initializer. Since initializers
 // can be nested (e.g. `int x[2][2] = {{1, 2}, {3, 4}}`), this struct
 // is a tree data structure.
@@ -501,6 +520,9 @@ struct Initializer {
   // If it's not an aggregate type and has an initializer,
   // `expr` has an initialization expression.
   Node *expr;
+  // Cached value for explicit static-initializer leaves; implicit zeros
+  // leave this NULL.
+  ConstValue *value;
 
   // If it's an initializer for an aggregate type (e.g. array or struct),
   // `children` has initializers for its children.
@@ -531,10 +553,14 @@ Node *sema_assign_convert(Type *dst, Node *expr);
 //
 
 void parse(TranslationUnit *tu);
-bool is_null_pointer_constant(Node *node);
+
+//
+/// consteval.c
+//
+
 int64_t eval(Node *node);
-int64_t eval2(Node *node, Node **label_node);
-double eval_double(Node *node);
+bool is_null_pointer_constant(Node *node);
+void sema_static_initializer(Initializer *init);
 
 //
 // codegen

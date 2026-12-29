@@ -13,6 +13,11 @@
     - LLVM backend
 - Bootstrap support (stage3)
 
+## Plan
+
+- [ ] wasm backend
+- [ ] scheme preprocessor with AST replacement ability and system IO
+
 ## Build
 
 On systems where the host compiler links position-independent executables (`PIE`) by default, including the Debian development container, use `-no-pie` to link the non-position-independent object files that `dcc` generates during bootstrap.

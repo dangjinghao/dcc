@@ -420,90 +420,135 @@ static uint64_t bitfield_mask(int width) {
   return (1ULL << width) - 1;
 }
 
-// Fill a byte buffer with the initial values for a bitfield-containing
-// struct. DCC's flat-bit-counter layout may produce overlapping storage
-// units, so we build a raw byte-level representation instead of typed
-// LLVM struct members.
-//
-// Members whose initializers require relocations (addresses of functions
-// or global variables) are skipped - they will be handled separately as
-// native LLVM constants by init_bitfield_struct_global.
-static void fill_bitfield_buf(Type *ty, Initializer *init, uint8_t *buf) {
+static void write_float_buf(char *buf, long double val, Type *ty) {
   ty = unwrap_atomic(ty);
-  for (Member *m = ty->record->members; m; m = m->next) {
+  if (ty->kind == TY_FLOAT) {
+    float v = (float)val;
+    memcpy(buf, &v, sizeof(v));
+  } else if (ty->kind == TY_DOUBLE) {
+    double v = (double)val;
+    memcpy(buf, &v, sizeof(v));
+  } else if (ty->kind == TY_LDOUBLE) {
+    memcpy(buf, &val, sizeof(val));
+  } else {
+    unreachable();
+  }
+}
+
+static void fill_bitfield_member(Member *m, Initializer *child, uint8_t *buf) {
+  if (!child->value)
+    return;
+  ConstValue *v = child->value;
+  uint64_t raw = v->kind == CONST_INT ? v->integer : (uint64_t)v->floating;
+  int sz = type_size(m->ty);
+  uint64_t mask = bitfield_mask(m->bit_width);
+  uint64_t bits = (raw & mask) << m->bit_offset;
+  uint64_t prev = read_buf((char *)(buf + m->offset), sz);
+  write_buf((char *)(buf + m->offset), prev | bits, sz);
+}
+
+// Fill a byte buffer with the initial values for a bitfield-containing
+// aggregate. DCC's flat-bit-counter layout may produce overlapping storage
+// units, so we build a raw byte-level representation instead of typed LLVM
+// struct members. Relocation values are skipped; collect_relocs_rec handles
+// them separately as native LLVM constants.
+static void fill_init_buf(Type *ty, Initializer *init, uint8_t *buf) {
+  if (!init)
+    return;
+  ty = unwrap_atomic(ty);
+  if (ty->kind == TY_ARRAY) {
+    if (!init->children)
+      return;
+    int elem_size = type_size(ty->array.elem);
+    for (int i = 0; i < ty->array.len; i++)
+      fill_init_buf(ty->array.elem, init->children[i], buf + i * elem_size);
+    return;
+  }
+  if (ty->kind == TY_STRUCT) {
+    if (!init->children)
+      return;
+    for (Member *m = ty->record->members; m; m = m->next) {
+      Initializer *child = init->children[m->idx];
+      if (!child)
+        continue;
+      if (m->is_bitfield)
+        fill_bitfield_member(m, child, buf);
+      else
+        fill_init_buf(m->ty, child, buf + m->offset);
+    }
+    return;
+  }
+  if (ty->kind == TY_UNION) {
+    if (!init->mem || !init->children)
+      return;
+    Member *m = init->mem;
     Initializer *child = init->children[m->idx];
     if (!child)
-      continue;
-
-    if (m->is_bitfield) {
-      if (!child->expr)
-        continue;
-      int64_t val = eval(child->expr);
-      int sz = type_size(m->ty);
-      uint64_t mask = bitfield_mask(m->bit_width);
-      uint64_t bits = ((uint64_t)val & mask) << m->bit_offset;
-
-      uint64_t prev = read_buf((char *)(buf + m->offset), sz);
-      write_buf((char *)(buf + m->offset), prev | bits, sz);
-    } else if (is_agg_type(m->ty) && !child->expr) {
-      fill_bitfield_buf(m->ty, child, buf + m->offset);
-    } else if (child->expr) {
-      Node *var_node = NULL;
-      int64_t val = eval2(child->expr, &var_node);
-      if (var_node) {
-        // Relocation member - skip, handled separately
-        continue;
-      }
-      write_buf((char *)(buf + m->offset), (uint64_t)val, type_size(m->ty));
-    }
+      return;
+    if (m->is_bitfield)
+      fill_bitfield_member(m, child, buf);
+    else
+      fill_init_buf(m->ty, child, buf + m->offset);
+    return;
   }
+
+  if (!init->value)
+    return;
+  ConstValue *v = init->value;
+  if (v->kind == CONST_ADDR) {
+    if (v->addr.base)
+      return; // Relocation handled by collect_relocs_rec.
+    write_buf((char *)buf, (uint64_t)v->addr.offset, type_size(ty));
+    return;
+  }
+  if (is_flonum(ty))
+    write_float_buf((char *)buf, v->floating, ty);
+  else
+    write_buf((char *)buf, v->integer, type_size(ty));
 }
 
 // Generate a relocation initializer for a scalar (non-bitfield) member.
 // Returns NULL if the member does not require a relocation.
 static LLVMValueRef gen_scalar_reloc_init(Type *ty, Initializer *init) {
-  if (!init->expr)
+  if (!init || !init->value || init->value->kind != CONST_ADDR)
+    return NULL;
+  ConstValue *cv = init->value;
+  Node *base = cv->addr.base;
+  if (!base)
     return NULL;
 
   Type *uty = unwrap_atomic(ty);
-  if (uty->kind == TY_DOUBLE || uty->kind == TY_FLOAT)
+  if (is_flonum(uty))
     return NULL;
+  LLVMTypeRef llvm_ty = type_convert(ty);
 
-  Node *var_node = NULL;
-  int64_t eval_val = eval2(init->expr, &var_node);
-  if (!var_node)
-    return NULL;
-
-  if (var_node->kind == ND_LABEL_VAL) {
-    LLVMValueRef target_fn = (LLVMValueRef)var_node->parent_fn->codegen_data;
+  if (base->kind == ND_LABEL_VAL) {
+    LLVMValueRef target_fn = (LLVMValueRef)base->parent_fn->codegen_data;
     assert(target_fn);
-    LLVMBasicBlockRef bb = hashmap_get(&block_labels, var_node->unique_label);
+    LLVMBasicBlockRef bb = hashmap_get(&block_labels, base->unique_label);
     if (!bb) {
-      bb = LLVMAppendBasicBlockInContext(C, target_fn, var_node->unique_label);
-      hashmap_put(&block_labels, var_node->unique_label, bb);
+      bb = LLVMAppendBasicBlockInContext(C, target_fn, base->unique_label);
+      hashmap_put(&block_labels, base->unique_label, bb);
     }
-    return LLVMBlockAddress(target_fn, bb);
+    LLVMValueRef block = LLVMBlockAddress(target_fn, bb);
+    return uty->kind == TY_PTR ? block : LLVMConstPtrToInt(block, llvm_ty);
   }
 
-  assert(var_node->var);
-  LLVMValueRef target_val = (LLVMValueRef)var_node->var->codegen_data;
+  assert(base->kind == ND_VAR);
+  LLVMValueRef target_val = (LLVMValueRef)base->var->codegen_data;
   assert(target_val);
-  assert(ty->kind == TY_PTR || ty->kind == TY_ARRAY || ty->kind == TY_VLA ||
-         ty->kind == TY_ATOMIC);
-  LLVMValueRef byte_offset =
-      LLVMConstInt(LLVMInt64TypeInContext(C), (uint64_t)eval_val, true);
-  LLVMValueRef i8_ptr =
-      LLVMConstGEP2(LLVMInt8TypeInContext(C), target_val, &byte_offset, 1);
-  return LLVMConstBitCast(i8_ptr, LLVMPointerTypeInContext(C, 0));
+  LLVMValueRef i8_ptr = target_val;
+  if (uty->kind == TY_PTR || cv->addr.offset != 0) {
+    LLVMValueRef byte_offset = LLVMConstInt(LLVMInt64TypeInContext(C),
+                                            (uint64_t)cv->addr.offset, true);
+    i8_ptr =
+        LLVMConstGEP2(LLVMInt8TypeInContext(C), target_val, &byte_offset, 1);
+  }
+  if (uty->kind == TY_PTR)
+    return LLVMConstBitCast(i8_ptr, llvm_ty);
+  return LLVMConstPtrToInt(i8_ptr, llvm_ty);
 }
 
-// Build a global initializer for a bitfield-containing struct.
-//
-// Non-bitfield members whose initializers require relocations (addresses
-// of functions/globals) are emitted as native LLVM constants (ptr, etc.)
-// at their byte offset, while bitfields and non-relocation members form
-// [k x i8] byte-array gaps. The result is a packed unnamed struct that
-// matches the parser-computed byte layout exactly.
 typedef struct {
   int offset;
   int size;
@@ -513,33 +558,52 @@ typedef struct {
 // Growable array of relocation entries in emission order.
 ARRAY_DEFINE(RelocArray, RelocEntry, reloc_array_push, 8)
 
-// Recursively collect relocation entries from a type tree, including
-// nested aggregate members (structs/unions embedded within the outer
-// bitfield struct). base_offset tracks the cumulative offset from the
-// outermost struct.
+// Recursively collect relocation entries from a type tree, including nested
+// arrays and aggregate members within the outer bitfield struct.
 static void collect_relocs_rec(Type *ty, Initializer *init, int base_offset,
                                RelocArray *relocs) {
+  if (!init)
+    return;
   ty = unwrap_atomic(ty);
-  for (Member *m = ty->record->members; m; m = m->next) {
+  if (ty->kind == TY_ARRAY) {
+    if (!init->children)
+      return;
+    int elem_size = type_size(ty->array.elem);
+    for (int i = 0; i < ty->array.len; i++)
+      collect_relocs_rec(ty->array.elem, init->children[i],
+                         base_offset + i * elem_size, relocs);
+    return;
+  }
+  if (ty->kind == TY_STRUCT) {
+    if (!init->children)
+      return;
+    for (Member *m = ty->record->members; m; m = m->next) {
+      Initializer *child = init->children[m->idx];
+      if (!child || m->is_bitfield)
+        continue;
+      collect_relocs_rec(m->ty, child, base_offset + m->offset, relocs);
+    }
+    return;
+  }
+  if (ty->kind == TY_UNION) {
+    if (!init->mem || !init->children)
+      return;
+    Member *m = init->mem;
     Initializer *child = init->children[m->idx];
     if (!child || m->is_bitfield)
-      continue;
-    if (is_agg_type(m->ty) && !child->expr) {
-      collect_relocs_rec(m->ty, child, base_offset + m->offset, relocs);
-      continue;
-    }
-    LLVMValueRef val = gen_scalar_reloc_init(m->ty, child);
-    if (val) {
-      reloc_array_push(
-          relocs, (RelocEntry){base_offset + m->offset, type_size(m->ty), val});
-    }
+      return;
+    collect_relocs_rec(m->ty, child, base_offset + m->offset, relocs);
+    return;
   }
+  LLVMValueRef val = gen_scalar_reloc_init(ty, init);
+  if (val)
+    reloc_array_push(relocs, (RelocEntry){base_offset, type_size(ty), val});
 }
 
 static LLVMValueRef init_bitfield_struct_global(Type *ty, Initializer *init) {
   int sz = type_size(ty);
   uint8_t *buf = calloc(sz, 1);
-  fill_bitfield_buf(ty, init, buf);
+  fill_init_buf(ty, init, buf);
 
   RelocArray reloc_list = {};
   collect_relocs_rec(ty, init, 0, &reloc_list);
@@ -633,57 +697,44 @@ static LLVMValueRef init_global_data(Type *ty, Initializer *init) {
       init_val = LLVMConstNamedStruct(type_convert(ty), cv_array, member_count);
       free(cv_array);
     }
-  } else if (!init->expr) {
+  } else if (!init->value) {
     init_val = LLVMConstNull(llvm_ty);
-  } else if (uty->kind == TY_DOUBLE || uty->kind == TY_FLOAT) {
-    init_val = LLVMConstReal(llvm_ty, eval_double(init->expr));
   } else {
-    // integer family and ptr
-    Node *var_node = NULL;
-    int64_t eval_val = eval2(init->expr, &var_node);
-    if (var_node) {
-      if (var_node->kind == ND_LABEL_VAL) {
-        LLVMValueRef target_fn =
-            (LLVMValueRef)var_node->parent_fn->codegen_data;
-        assert(target_fn);
-        LLVMBasicBlockRef bb =
-            hashmap_get(&block_labels, var_node->unique_label);
-        if (!bb) {
-          bb = LLVMAppendBasicBlockInContext(C, target_fn,
-                                             var_node->unique_label);
-          hashmap_put(&block_labels, var_node->unique_label, bb);
+    ConstValue *v = init->value;
+    if (is_flonum(uty)) {
+      init_val = LLVMConstReal(llvm_ty, (double)v->floating);
+    } else if (v->kind == CONST_ADDR) {
+      Node *base = v->addr.base;
+      int64_t offset = v->addr.offset;
+      if (!base) {
+        if (uty->kind == TY_PTR) {
+          if (offset == 0) {
+            init_val = LLVMConstNull(llvm_ty);
+          } else {
+            LLVMValueRef bits = LLVMConstInt(LLVMInt64TypeInContext(C),
+                                             (uint64_t)offset, false);
+            init_val = LLVMConstIntToPtr(bits, llvm_ty);
+          }
+        } else {
+          init_val = LLVMConstInt(llvm_ty, (uint64_t)offset, !is_unsigned(ty));
         }
-        init_val = LLVMBlockAddress(target_fn, bb);
-      } else if (uty->kind == TY_PTR) {
-        // pointer initialization with relocation
-        assert(var_node->var);
-        LLVMValueRef target_val = (LLVMValueRef)var_node->var->codegen_data;
-        assert(target_val);
-        LLVMValueRef byte_offset =
-            LLVMConstInt(LLVMInt64TypeInContext(C), (uint64_t)eval_val, true);
-        LLVMValueRef i8_ptr = LLVMConstGEP2(LLVMInt8TypeInContext(C),
-                                            target_val, &byte_offset, 1);
-        init_val = LLVMConstBitCast(i8_ptr, llvm_ty);
       } else {
-        // cast pointer to integer initialization with relocation
-        assert(var_node->var);
-        LLVMValueRef target_val = (LLVMValueRef)var_node->var->codegen_data;
-        assert(target_val);
-        if (eval_val != 0) {
-          LLVMValueRef byte_offset =
-              LLVMConstInt(LLVMInt64TypeInContext(C), (uint64_t)eval_val, true);
-          target_val = LLVMConstGEP2(LLVMInt8TypeInContext(C), target_val,
-                                     &byte_offset, 1);
-        }
-        init_val = LLVMConstPtrToInt(target_val, type_convert(ty));
+        init_val = gen_scalar_reloc_init(ty, init);
       }
-    } else if (uty->kind == TY_PTR) {
-      // Pointer constants are address bit patterns, independent of is_unsigned.
-      init_val = LLVMConstInt(LLVMInt64TypeInContext(C), eval_val, false);
-      init_val = LLVMBuildIntToPtr(B, init_val, llvm_ty, "");
+    } else if (v->kind == CONST_INT) {
+      if (uty->kind == TY_PTR) {
+        if (v->integer == 0) {
+          init_val = LLVMConstNull(llvm_ty);
+        } else {
+          LLVMValueRef bits =
+              LLVMConstInt(LLVMInt64TypeInContext(C), v->integer, false);
+          init_val = LLVMConstIntToPtr(bits, llvm_ty);
+        }
+      } else {
+        init_val = LLVMConstInt(llvm_ty, v->integer, !is_unsigned(ty));
+      }
     } else {
-      // int family
-      init_val = LLVMConstInt(llvm_ty, eval_val, !is_unsigned(ty));
+      init_val = LLVMConstReal(llvm_ty, (double)v->floating);
     }
   }
   return init_val;
