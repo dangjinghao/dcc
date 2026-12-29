@@ -12,3 +12,4 @@ after_blank
 */
 after_comment
 $foo_变量1 变量_$2 _x1$y 123
+L'\x80000000' L"\xffffffff"

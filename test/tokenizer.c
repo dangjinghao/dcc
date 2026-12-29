@@ -28,7 +28,7 @@ int main(int argc, char **argv) {
   }
 
   TokenArray list = tokenize_file(argv[1]);
-  check(list.data && list.len == 18 && list.cap >= list.len,
+  check(list.data && list.len == 20 && list.cap >= list.len,
         "tokenize_file failed");
   Token *tok = list.data;
 
@@ -71,15 +71,33 @@ int main(int argc, char **argv) {
     check_location(&tok[13 + i], "marker.c", 84, "mixed identifier location");
   }
   check(tok[16].kind == TK_NUM && tok[16].len == 3, "digit not identifier");
-  check(tok[17].kind == TK_EOF && !tok[17].literal, "EOF");
-  check_location(&tok[17], "marker.c", 85, "EOF location");
+  check(tok[17].kind == TK_NUM && tok[17].literal &&
+            tok[17].literal->ty &&
+            type_size(tok[17].literal->ty) == (int)sizeof(int) &&
+            (uint32_t)tok[17].literal->val == 0x80000000u,
+        "wide char hex escape");
+  uint32_t wide_str[] = {0xffffffffu, 0};
+  check(tok[18].kind == TK_STR && tok[18].literal && tok[18].literal->ty &&
+            type_size(tok[18].literal->ty) == (int)sizeof(wide_str) &&
+            tok[18].literal->str &&
+            memcmp(tok[18].literal->str, wide_str, sizeof(wide_str)) == 0,
+        "wide string hex escape");
+  check(tok[19].kind == TK_EOF && !tok[19].literal, "EOF");
+  check_location(&tok[19], "marker.c", 86, "EOF location");
 
   // Tokens keep their source mapping after the same path is tokenized again.
   TokenArray list2 = tokenize_file(argv[1]);
-  check(list2.data && list2.len == 18 && list2.cap >= list2.len,
+  check(list2.data && list2.len == 20 && list2.cap >= list2.len,
         "second tokenize_file failed");
   Token *tok2 = list2.data;
-  check(tok2[17].kind == TK_EOF && !tok2[17].literal, "second EOF");
+  check(tok2[19].kind == TK_EOF && !tok2[19].literal, "second EOF");
+  check(tok2[17].kind == TK_NUM && tok2[17].literal &&
+            (uint32_t)tok2[17].literal->val == 0x80000000u,
+        "second wide char hex escape");
+  check(tok2[18].kind == TK_STR && tok2[18].literal &&
+            tok2[18].literal->str &&
+            memcmp(tok2[18].literal->str, wide_str, sizeof(wide_str)) == 0,
+        "second wide string hex escape");
   check(tok2[6].kind == TK_STR && tok2[6].literal && tok2[6].literal->str &&
             memcmp(tok2[6].literal->str, "abcd", 5) == 0,
         "second narrow string");

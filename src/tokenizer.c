@@ -275,7 +275,8 @@ static int read_escaped_char(char *p, char **new_pos) {
     if (!isxdigit(*p))
       error_at(p, "invalid hex escape sequence");
 
-    int c = 0;
+    // Accumulate unsigned so wide escapes do not overflow signed left shifts.
+    uint32_t c = 0;
     for (; isxdigit(*p); p++)
       c = (c << 4) + from_hex(*p);
     *new_pos = p;
