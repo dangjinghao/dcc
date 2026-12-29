@@ -6,16 +6,9 @@
 #define array_string_item(X) [X] = #X
 
 static char *ExprKind_string[] = {
-    array_string_item(ND_NULL_EXPR), array_string_item(ND_UNARY),
-    array_string_item(ND_BINARY),    array_string_item(ND_COND),
-    array_string_item(ND_MEMBER),    array_string_item(ND_LABEL_VAL),
-    array_string_item(ND_FUNCALL),   array_string_item(ND_STMT_EXPR),
-    array_string_item(ND_VAR),       array_string_item(ND_VLA_PTR),
-    array_string_item(ND_NUM),       array_string_item(ND_CAST),
-    array_string_item(ND_MEMZERO),   array_string_item(ND_CAS),
-    array_string_item(ND_EXCH),      array_string_item(ND_ALLOCA),
-    array_string_item(ND_VA_START),  array_string_item(ND_VA_END),
-    array_string_item(ND_VA_COPY),   array_string_item(ND__SEQ),
+#define X(kind, type, name) array_string_item(kind),
+    EXPR_KINDS(X)
+#undef X
 };
 
 static char *StmtKind_string[] = {
@@ -357,22 +350,31 @@ static char *expr_label(Expr *n) {
   char *label = ExprKind_string[n->kind];
 
   switch (n->kind) {
-  case ND_UNARY:
-    label = format("%s %s", kind, UnaryOp_string[n->unary_op]);
+  case ND_UNARY: {
+    UnaryExpr *unary = as_unary_expr(n);
+    label = format("%s %s", kind, UnaryOp_string[unary->base.unary_op]);
     break;
-  case ND_BINARY:
-    label = format("%s %s", kind, BinaryOp_string[n->binary_op]);
+  }
+  case ND_BINARY: {
+    BinaryExpr *binary = as_binary_expr(n);
+    label = format("%s %s", kind, BinaryOp_string[binary->base.binary_op]);
     break;
+  }
   case ND_NUM:
-    if (n->ty && is_flonum(n->ty))
-      label = format("%s %Lg", kind, n->fval);
-    else
-      label = format("%s %llu", kind, (unsigned long long)n->val);
+    if (n->ty && is_flonum(n->ty)) {
+      FloatExpr *num = as_float_expr(n);
+      label = format("%s %Lg", kind, num->fval);
+    } else {
+      IntegerExpr *num = as_integer_expr(n);
+      label = format("%s %llu", kind, (unsigned long long)num->val);
+    }
     break;
-  case ND_VAR:
-    if (n->var && n->var->name)
-      label = format("%s %s", kind, n->var->name);
+  case ND_VAR: {
+    VarExpr *var = as_var_expr(n);
+    if (var->var && var->var->name)
+      label = format("%s %s", kind, var->var->name);
     break;
+  }
   default:
     break;
   }
@@ -381,29 +383,21 @@ static char *expr_label(Expr *n) {
     label = format("%s %s", label, ValueCategory_string[n->category]);
 
   switch (n->kind) {
-  case ND_CAST:
-    label = format("%s %s", label, CastKind_string[n->cast_kind]);
+  case ND_CAST: {
+    CastExpr *cast = as_cast_expr(n);
+    label = format("%s %s", label, CastKind_string[cast->base.cast_kind]);
     break;
-  case ND_BINARY:
-    switch (n->binary_op) {
-    case BO_ADD_ASSIGN:
-    case BO_SUB_ASSIGN:
-    case BO_MUL_ASSIGN:
-    case BO_DIV_ASSIGN:
-    case BO_MOD_ASSIGN:
-    case BO_BITAND_ASSIGN:
-    case BO_BITOR_ASSIGN:
-    case BO_BITXOR_ASSIGN:
-    case BO_SHL_ASSIGN:
-    case BO_SHR_ASSIGN:
-      if (n->compute_ty)
+  }
+  case ND_BINARY: {
+    BinaryExpr *binary = as_binary_expr(n);
+    if (is_compound_assign_op(binary->base.binary_op)) {
+      CompoundAssignExpr *compound = as_compound_assign_expr(n);
+      if (compound->compute_ty)
         label = format("%s compute=%s", label,
-                       TypeKind_string[n->compute_ty->kind]);
-      break;
-    default:
-      break;
+                       TypeKind_string[compound->compute_ty->kind]);
     }
     break;
+  }
   default:
     break;
   }
@@ -427,7 +421,7 @@ static char *stmt_label(Stmt *n) {
   return label;
 }
 
-static void write_cas(ReprCtx *ctx, ChildList *cl, Expr *n) {
+static void write_cas(ReprCtx *ctx, ChildList *cl, CasExpr *n) {
   if (!n->cas_addr && !n->cas_old && !n->cas_new)
     return;
   childlist_add_start(cl);
@@ -468,54 +462,107 @@ static void write_expr(ReprCtx *ctx, Expr *n) {
   case ND_LABEL_VAL:
     // label/unique_label/parent_fn are not syntax-tree children.
     break;
-  case ND_VAR:
-  case ND_VLA_PTR:
-  case ND_MEMZERO:
-    write_obj_child(ctx, &cl, n->var);
+  case ND_VAR: {
+    VarExpr *var = as_var_expr(n);
+    write_obj_child(ctx, &cl, var->var);
     break;
-  case ND_BINARY:
-  case ND_EXCH:
-  case ND_VA_START:
-  case ND_VA_COPY:
-    write_expr_child(ctx, &cl, n->lhs);
-    write_expr_child(ctx, &cl, n->rhs);
+  }
+  case ND_VLA_PTR: {
+    VlaPtrExpr *var = as_vla_ptr_expr(n);
+    write_obj_child(ctx, &cl, var->var);
     break;
-  case ND_UNARY:
-  case ND_CAST:
-  case ND_ALLOCA:
-  case ND_VA_END:
-    write_expr_child(ctx, &cl, n->lhs);
+  }
+  case ND_MEMZERO: {
+    MemzeroExpr *memzero = as_memzero_expr(n);
+    write_obj_child(ctx, &cl, memzero->var);
     break;
-  case ND_COND:
-    write_expr_child(ctx, &cl, n->cond);
-    write_expr_child(ctx, &cl, n->then);
-    write_expr_child(ctx, &cl, n->_else);
+  }
+  case ND_BINARY: {
+    BinaryExpr *binary = as_binary_expr(n);
+    write_expr_child(ctx, &cl, binary->lhs);
+    write_expr_child(ctx, &cl, binary->rhs);
     break;
-  case ND_MEMBER:
-    write_expr_child(ctx, &cl, n->lhs);
-    write_member_child(ctx, &cl, n->member);
+  }
+  case ND_EXCH: {
+    ExchExpr *exch = as_exch_expr(n);
+    write_expr_child(ctx, &cl, exch->lhs);
+    write_expr_child(ctx, &cl, exch->rhs);
     break;
-  case ND_FUNCALL:
-    write_expr_child(ctx, &cl, n->lhs);
-    array_for_index(&n->args, idx) {
+  }
+  case ND_VA_START: {
+    VaStartExpr *va = as_va_start_expr(n);
+    write_expr_child(ctx, &cl, va->lhs);
+    write_expr_child(ctx, &cl, va->rhs);
+    break;
+  }
+  case ND_VA_COPY: {
+    VaCopyExpr *va = as_va_copy_expr(n);
+    write_expr_child(ctx, &cl, va->lhs);
+    write_expr_child(ctx, &cl, va->rhs);
+    break;
+  }
+  case ND_UNARY: {
+    UnaryExpr *unary = as_unary_expr(n);
+    write_expr_child(ctx, &cl, unary->lhs);
+    break;
+  }
+  case ND_CAST: {
+    CastExpr *cast = as_cast_expr(n);
+    write_expr_child(ctx, &cl, cast->lhs);
+    break;
+  }
+  case ND_ALLOCA: {
+    AllocaExpr *alloca = as_alloca_expr(n);
+    write_expr_child(ctx, &cl, alloca->lhs);
+    break;
+  }
+  case ND_VA_END: {
+    VaEndExpr *va = as_va_end_expr(n);
+    write_expr_child(ctx, &cl, va->lhs);
+    break;
+  }
+  case ND_COND: {
+    CondExpr *cond = as_cond_expr(n);
+    write_expr_child(ctx, &cl, cond->cond);
+    write_expr_child(ctx, &cl, cond->then);
+    write_expr_child(ctx, &cl, cond->_else);
+    break;
+  }
+  case ND_MEMBER: {
+    MemberExpr *member = as_member_expr(n);
+    write_expr_child(ctx, &cl, member->lhs);
+    write_member_child(ctx, &cl, member->member);
+    break;
+  }
+  case ND_FUNCALL: {
+    FuncallExpr *call = as_funcall_expr(n);
+    write_expr_child(ctx, &cl, call->lhs);
+    array_for_index(&call->args, idx) {
       childlist_add_start(&cl);
-      write_expr(ctx, n->args.data[idx]);
+      write_expr(ctx, call->args.data[idx]);
     }
     break;
-  case ND_STMT_EXPR:
-    write_stmt_list(ctx, &cl, n->body);
+  }
+  case ND_STMT_EXPR: {
+    StmtExpr *stmt_expr = as_stmt_expr(n);
+    write_stmt_list(ctx, &cl, stmt_expr->body);
     break;
-  case ND_CAS:
-    write_cas(ctx, &cl, n);
+  }
+  case ND_CAS: {
+    CasExpr *cas = as_cas_expr(n);
+    write_cas(ctx, &cl, cas);
     break;
-  case ND__SEQ:
-    if (n->_seq) {
-      for (int idx = 0; idx < n->_seq->len; idx++) {
+  }
+  case ND__SEQ: {
+    SeqExpr *seq = as_seq_expr(n);
+    if (seq->_seq) {
+      for (int idx = 0; idx < seq->_seq->len; idx++) {
         childlist_add_start(&cl);
-        write_expr(ctx, n->_seq->data[idx]);
+        write_expr(ctx, seq->_seq->data[idx]);
       }
     }
     break;
+  }
   }
 
   childlist_close(&cl);

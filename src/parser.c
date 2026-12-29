@@ -272,13 +272,6 @@ static Type *lookup_current_tag(Parser *p, Token *tok) {
   return hashmap_get2(&p->scope->tags, tok->loc, tok->len);
 }
 
-static Expr *new_expr(ExprKind kind, Token *tok) {
-  Expr *node = calloc(1, sizeof(Expr));
-  node->kind = kind;
-  node->tok = tok;
-  return node;
-}
-
 // Allocate each concrete statement type with its common header initialized.
 #define X(K, T, F)                                                             \
   static T *new_##F(Token *tok) {                                              \
@@ -291,11 +284,17 @@ STMT_KINDS(X)
 #undef X
 
 static Expr *new_binary_node(BinaryOp op, Expr *lhs, Expr *rhs, Token *tok) {
-  Expr *node = new_expr(ND_BINARY, tok);
-  node->binary_op = op;
+  BinaryExpr *node;
+  if (is_compound_assign_op(op)) {
+    CompoundAssignExpr *compound = new_compound_assign_expr(tok);
+    node = &compound->base;
+  } else {
+    node = new_binary_expr(tok);
+  }
+  node->base.binary_op = op;
   node->lhs = lhs;
   node->rhs = rhs;
-  return node;
+  return &node->base;
 }
 
 static Expr *new_binary(BinaryOp op, Expr *lhs, Expr *rhs, Token *tok) {
@@ -305,19 +304,19 @@ static Expr *new_binary(BinaryOp op, Expr *lhs, Expr *rhs, Token *tok) {
 }
 
 static Expr *new_unary(UnaryOp op, Expr *expr, Token *tok) {
-  Expr *node = new_expr(ND_UNARY, tok);
-  node->unary_op = op;
+  UnaryExpr *node = new_unary_expr(tok);
+  node->base.unary_op = op;
   node->lhs = expr;
-  sema_expr(node);
-  return node;
+  sema_expr(&node->base);
+  return &node->base;
 }
 
 static Expr *new_member_node(Expr *lhs, Member *mem, Token *tok) {
-  Expr *node = new_expr(ND_MEMBER, tok);
+  MemberExpr *node = new_member_expr(tok);
   node->lhs = lhs;
   node->member = mem;
-  sema_expr(node);
-  return node;
+  sema_expr(&node->base);
+  return &node->base;
 }
 
 static Stmt *make_expr_stmt(Expr *expr, Token *tok) {
@@ -328,47 +327,48 @@ static Stmt *make_expr_stmt(Expr *expr, Token *tok) {
 }
 
 static Expr *new_seq(Token *tok) {
-  Expr *node = new_expr(ND__SEQ, tok);
+  SeqExpr *node = new_seq_expr(tok);
   node->_seq = calloc(1, sizeof(ExprSeq));
   if (!node->_seq)
     error("out of memory");
-  return node;
+  return &node->base;
 }
 
 static void seq_add_node(Expr *seq_node, Expr *expr) {
-  seq_push(seq_node->_seq, expr);
+  SeqExpr *seq = as_seq_expr(seq_node);
+  seq_push(seq->_seq, expr);
 }
 
 // used to represent some basic int type constant value
 static Expr *new_num(int val, Token *tok) {
-  Expr *node = new_expr(ND_NUM, tok);
+  IntegerExpr *node = new_integer_expr(tok);
   node->val = (uint64_t)val;
-  node->ty = ty_int;
-  sema_expr(node);
-  return node;
+  node->base.ty = ty_int;
+  sema_expr(&node->base);
+  return &node->base;
 }
 
 // used to represent some ulong type constant value
 static Expr *new_ulong(unsigned long val, Token *tok) {
-  Expr *node = new_expr(ND_NUM, tok);
+  IntegerExpr *node = new_integer_expr(tok);
   node->val = val;
-  node->ty = ty_ulong;
-  sema_expr(node);
-  return node;
+  node->base.ty = ty_ulong;
+  sema_expr(&node->base);
+  return &node->base;
 }
 
 static Expr *new_var_node(Obj *var, Token *tok) {
-  Expr *node = new_expr(ND_VAR, tok);
+  VarExpr *node = new_var_expr(tok);
   node->var = var;
-  sema_expr(node);
-  return node;
+  sema_expr(&node->base);
+  return &node->base;
 }
 
 static Expr *new_vla_ptr(Obj *var, Token *tok) {
-  Expr *node = new_expr(ND_VLA_PTR, tok);
+  VlaPtrExpr *node = new_vla_ptr_expr(tok);
   node->var = var;
-  sema_expr(node);
-  return node;
+  sema_expr(&node->base);
+  return &node->base;
 }
 
 static VarScope *push_scope(Parser *p, char *name) {
@@ -1185,10 +1185,10 @@ static Expr *sizeof_type(Parser *p, Type *ty, Token *tok) {
 }
 
 static Expr *new_alloca(Expr *sz) {
-  Expr *node = new_expr(ND_ALLOCA, sz->tok);
+  AllocaExpr *node = new_alloca_expr(sz->tok);
   node->lhs = sz;
-  sema_expr(node);
-  return node;
+  sema_expr(&node->base);
+  return &node->base;
 }
 
 // (asm-labels | attribute)*
@@ -1842,9 +1842,10 @@ static Expr *lvar_initializer(Parser *p, Obj *var) {
     // that unspecified elements are set to 0. Here, we simply
     // zero-initialize the entire memory region of a variable before
     // initializing it with user-supplied values.
-    lhs = new_expr(ND_MEMZERO, tok);
-    lhs->var = var;
-    sema_expr(lhs);
+    MemzeroExpr *memzero = new_memzero_expr(tok);
+    memzero->var = var;
+    sema_expr(&memzero->base);
+    lhs = &memzero->base;
   }
   Expr *seq = new_seq(tok);
   if (lhs) {
@@ -2310,22 +2311,22 @@ static Expr *parse_conditional_rhs(Parser *p, Expr *cond, Token *tok,
     cond = sema_value(cond);
     Obj *var = new_lvar(p, "", cond->ty);
     Expr *lhs = new_binary(BO_ASSIGN, new_var_node(var, tok), cond, tok);
-    Expr *rhs = new_expr(ND_COND, tok);
+    CondExpr *rhs = new_cond_expr(tok);
     rhs->cond = new_var_node(var, tok);
     rhs->then = new_var_node(var, tok);
     rhs->_else = parse_expr(p, min_bp);
-    sema_expr(rhs);
+    sema_expr(&rhs->base);
     // Use comma to preserve constant evaluation support.
-    return new_binary(BO_COMMA, lhs, rhs, tok);
+    return new_binary(BO_COMMA, lhs, &rhs->base, tok);
   }
 
-  Expr *node = new_expr(ND_COND, tok);
+  CondExpr *node = new_cond_expr(tok);
   node->cond = cond;
   node->then = expr(p);
   expect(p, TK_COLON);
   node->_else = parse_expr(p, min_bp);
-  sema_expr(node);
-  return node;
+  sema_expr(&node->base);
+  return &node->base;
 }
 
 // Left-associative operators use bp+1 on the right; right-associative
@@ -2554,8 +2555,11 @@ static Expr *parse_prefix(Parser *p, bool allow_cast) {
     advance(p);
     Expr *lhs = parse_expr(p, BP_PREFIX);
     // NO TYPE DECAY
-    if (lhs->kind == ND_MEMBER && lhs->member->is_bitfield)
-      error_tok(tok, "cannot take address of bitfield");
+    if (lhs->kind == ND_MEMBER) {
+      MemberExpr *member = as_member_expr(lhs);
+      if (member->member->is_bitfield)
+        error_tok(tok, "cannot take address of bitfield");
+    }
     return new_unary(UO_ADDR, lhs, tok);
   }
 
@@ -2591,12 +2595,12 @@ static Expr *parse_prefix(Parser *p, bool allow_cast) {
   if (tok->kind == TK_LOGAND) {
     if (!p->fn)
       error_tok(tok, "label address used outside of a function");
-    Expr *node = new_expr(ND_LABEL_VAL, tok);
+    LabelValExpr *node = new_label_val_expr(tok);
     advance(p);
     node->label = parse_label_ref(p, &node->unique_label);
     node->parent_fn = p->fn->obj;
-    sema_expr(node);
-    return node;
+    sema_expr(&node->base);
+    return &node->base;
   }
 
   return primary(p);
@@ -3089,14 +3093,14 @@ static Expr *funcall(Parser *p, Expr *fn) {
 
   Token *rparen = expect(p, TK_RPAREN);
 
-  Expr *node = new_expr(ND_FUNCALL, rparen);
+  FuncallExpr *node = new_funcall_expr(rparen);
   node->lhs = fn;
   node->func_ty = ty;
-  node->ty = ty->func.ret;
+  node->base.ty = ty->func.ret;
   node->args = args;
-  sema_expr(node);
+  sema_expr(&node->base);
 
-  return node;
+  return &node->base;
 }
 
 // generic-selection = "(" assign "," generic-assoc ("," generic-assoc)* ")"
@@ -3162,13 +3166,13 @@ static Expr *primary(Parser *p) {
     // [GNU] statement expression
     if (!p->fn)
       error_tok(tok, "statement expression used outside of a function");
-    Expr *node = new_expr(ND_STMT_EXPR, tok);
+    StmtExpr *node = new_stmt_expr(tok);
     advance(p);
     advance(p);
     node->body = as_block_stmt(compound_stmt(p))->body;
-    sema_expr(node);
+    sema_expr(&node->base);
     expect(p, TK_RPAREN);
-    return node;
+    return &node->base;
   }
   // "(" expr ")"
   if (tok->kind == TK_LPAREN) {
@@ -3232,51 +3236,51 @@ static Expr *primary(Parser *p) {
   }
 
   if (token_equal(tok, "__builtin_alloca")) {
-    Expr *node = new_expr(ND_ALLOCA, tok);
+    AllocaExpr *node = new_alloca_expr(tok);
     advance(p);
     expect(p, TK_LPAREN);
     node->lhs = assign(p);
     expect(p, TK_RPAREN);
-    sema_expr(node);
-    return node;
+    sema_expr(&node->base);
+    return &node->base;
   }
 
   if (token_equal(tok, "__builtin_va_start")) {
-    Expr *node = new_expr(ND_VA_START, tok);
+    VaStartExpr *node = new_va_start_expr(tok);
     advance(p);
     expect(p, TK_LPAREN);
     node->lhs = sema_value(assign(p));
     expect(p, TK_COMMA);
     node->rhs = sema_value(assign(p)); // unused in LLVM backend
     expect(p, TK_RPAREN);
-    sema_expr(node);
-    return node;
+    sema_expr(&node->base);
+    return &node->base;
   }
 
   if (token_equal(tok, "__builtin_va_end")) {
-    Expr *node = new_expr(ND_VA_END, tok);
+    VaEndExpr *node = new_va_end_expr(tok);
     advance(p);
     expect(p, TK_LPAREN);
     node->lhs = sema_value(assign(p));
     expect(p, TK_RPAREN);
-    sema_expr(node);
-    return node;
+    sema_expr(&node->base);
+    return &node->base;
   }
 
   if (token_equal(tok, "__builtin_va_copy")) {
-    Expr *node = new_expr(ND_VA_COPY, tok);
+    VaCopyExpr *node = new_va_copy_expr(tok);
     advance(p);
     expect(p, TK_LPAREN);
     node->lhs = sema_value(assign(p));
     expect(p, TK_COMMA);
     node->rhs = sema_value(assign(p));
     expect(p, TK_RPAREN);
-    sema_expr(node);
-    return node;
+    sema_expr(&node->base);
+    return &node->base;
   }
 
   if (token_equal(tok, "__builtin_compare_and_swap")) {
-    Expr *node = new_expr(ND_CAS, tok);
+    CasExpr *node = new_cas_expr(tok);
     advance(p);
     expect(p, TK_LPAREN);
     node->cas_addr = assign(p);
@@ -3285,20 +3289,20 @@ static Expr *primary(Parser *p) {
     expect(p, TK_COMMA);
     node->cas_new = assign(p);
     expect(p, TK_RPAREN);
-    sema_expr(node);
-    return node;
+    sema_expr(&node->base);
+    return &node->base;
   }
 
   if (token_equal(tok, "__builtin_atomic_exchange")) {
-    Expr *node = new_expr(ND_EXCH, tok);
+    ExchExpr *node = new_exch_expr(tok);
     advance(p);
     expect(p, TK_LPAREN);
     node->lhs = assign(p);
     expect(p, TK_COMMA);
     node->rhs = assign(p);
     expect(p, TK_RPAREN);
-    sema_expr(node);
-    return node;
+    sema_expr(&node->base);
+    return &node->base;
   }
 
   if (tok->kind == TK_IDENT) {
@@ -3331,16 +3335,20 @@ static Expr *primary(Parser *p) {
   }
 
   if (tok->kind == TK_NUM) {
-    Expr *node = new_expr(ND_NUM, tok);
-    node->ty = tok->literal->ty;
     if (is_flonum(tok->literal->ty)) {
+      FloatExpr *node = new_float_expr(tok);
+      node->base.ty = tok->literal->ty;
       node->fval = tok->literal->fval;
-    } else {
-      node->val = tok->literal->val;
+      sema_expr(&node->base);
+      advance(p);
+      return &node->base;
     }
-    sema_expr(node);
+    IntegerExpr *node = new_integer_expr(tok);
+    node->base.ty = tok->literal->ty;
+    node->val = tok->literal->val;
+    sema_expr(&node->base);
     advance(p);
-    return node;
+    return &node->base;
   }
 
   error_tok(tok, "expected a primary expression");

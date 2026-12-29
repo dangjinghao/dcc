@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <stdnoreturn.h>
 //
 /// MISC
@@ -274,29 +275,35 @@ Type *type_usual_arithmetic_conversion(Type *t1, Type *t2);
 /// parser.c
 //
 
+// Expression kinds with their concrete node types and helper suffixes. ND_NUM
+// has two concrete types selected by type; ND_BINARY compound assignments use
+// CompoundAssignExpr with a BinaryExpr first member.
+#define EXPR_KINDS(X)                                                          \
+  X(ND_NULL_EXPR, NullExpr, null_expr)                                         \
+  X(ND_UNARY, UnaryExpr, unary_expr)                                           \
+  X(ND_BINARY, BinaryExpr, binary_expr)                                        \
+  X(ND_COND, CondExpr, cond_expr)                                              \
+  X(ND_MEMBER, MemberExpr, member_expr)                                        \
+  X(ND_LABEL_VAL, LabelValExpr, label_val_expr)                                \
+  X(ND_FUNCALL, FuncallExpr, funcall_expr)                                     \
+  X(ND_STMT_EXPR, StmtExpr, stmt_expr)                                         \
+  X(ND_VAR, VarExpr, var_expr)                                                 \
+  X(ND_VLA_PTR, VlaPtrExpr, vla_ptr_expr)                                      \
+  X(ND_NUM, IntegerExpr, integer_expr)                                         \
+  X(ND_CAST, CastExpr, cast_expr)                                              \
+  X(ND_MEMZERO, MemzeroExpr, memzero_expr)                                     \
+  X(ND_CAS, CasExpr, cas_expr)                                                 \
+  X(ND_EXCH, ExchExpr, exch_expr)                                              \
+  X(ND_ALLOCA, AllocaExpr, alloca_expr)                                        \
+  X(ND_VA_START, VaStartExpr, va_start_expr)                                   \
+  X(ND_VA_END, VaEndExpr, va_end_expr)                                         \
+  X(ND_VA_COPY, VaCopyExpr, va_copy_expr)                                      \
+  X(ND__SEQ, SeqExpr, seq_expr)
+
 typedef enum {
-  ND_NULL_EXPR, // Do nothing
-  ND_UNARY,     // Unary operator; see UnaryOp
-  ND_BINARY,    // Binary operator; see BinaryOp
-  ND_COND,      // ?:
-  ND_MEMBER,    // . (struct member access)
-  ND_LABEL_VAL, // [GNU] Labels-as-values
-  ND_FUNCALL,   // Function call
-  ND_STMT_EXPR, // [GNU] Statement expression
-  ND_VAR,       // Variable
-  ND_VLA_PTR,   //  VLA designator
-  ND_NUM,       // Integer or fp
-  ND_CAST,      // Type cast
-  ND_MEMZERO,   // Zero-clear a stack variable
-  ND_CAS,       // Atomic compare-and-swap
-  ND_EXCH,      // Atomic exchange
-  ND_ALLOCA,    // alloca
-  ND_VA_START,  // va_start
-  ND_VA_END,    // va_end
-  ND_VA_COPY,   // va_copy
-  // internal sequenced expression, returns the last expr,
-  // used to replace comma lowering
-  ND__SEQ,
+#define X(K, T, F) K,
+  EXPR_KINDS(X)
+#undef X
 } ExprKind;
 
 // Statement kinds with their concrete node types and helper suffixes.
@@ -351,6 +358,24 @@ typedef enum {
   BO_SHR_ASSIGN,    // >>=
 } BinaryOp;
 
+static inline bool is_compound_assign_op(BinaryOp op) {
+  switch (op) {
+  case BO_ADD_ASSIGN:
+  case BO_SUB_ASSIGN:
+  case BO_MUL_ASSIGN:
+  case BO_DIV_ASSIGN:
+  case BO_MOD_ASSIGN:
+  case BO_BITAND_ASSIGN:
+  case BO_BITOR_ASSIGN:
+  case BO_BITXOR_ASSIGN:
+  case BO_SHL_ASSIGN:
+  case BO_SHR_ASSIGN:
+    return true;
+  default:
+    return false;
+  }
+}
+
 typedef enum {
   UO_NEG,      // unary -
   UO_BITNOT,   // ~
@@ -386,7 +411,7 @@ typedef enum {
   CAST_TO_VOID,
 } CastKind;
 
-// Expression node type
+// Expression node common header. Concrete expression structs start with Expr.
 struct Expr {
   ExprKind kind : 16;         // Expression kind
   ValueCategory category : 8; // Value category before decay
@@ -399,50 +424,193 @@ struct Expr {
   };
   Type *ty; // Type, e.g. int or pointer to int or function calling return type
   Token *tok; // Representative token
+};
 
-  Expr *lhs; // Left-hand side
-  Expr *rhs; // Right-hand side
+#define X(K, T, F) typedef struct T T;
+EXPR_KINDS(X)
+#undef X
+typedef struct FloatExpr FloatExpr;
+typedef struct CompoundAssignExpr CompoundAssignExpr;
 
-  // ND_COND
+// Concrete expression structs keep only the fields required by their kind.
+struct NullExpr {
+  Expr base;
+};
+
+struct UnaryExpr {
+  Expr base;
+  Expr *lhs;
+};
+
+struct BinaryExpr {
+  Expr base;
+  Expr *lhs;
+  Expr *rhs;
+};
+
+// Compound assignment uses the ordinary binary layout plus its operation type.
+struct CompoundAssignExpr {
+  BinaryExpr base;
+  Type *compute_ty; // Operation type before writeback
+};
+
+struct CondExpr {
+  Expr base;
   Expr *cond;
   Expr *then;
   Expr *_else;
+};
 
-  // ND_STMT_EXPR
-  Stmt *body;
-
-  // Struct member access
+struct MemberExpr {
+  Expr base;
+  Expr *lhs;
   Member *member;
+};
 
-  // Function call
-  Type *func_ty;
-  // ND_FUNCALL arguments or ND__SEQ expressions.
-  union {
-    ExprArray args;
-    ExprSeq *_seq;
-  };
-
-  // Labels-as-values
+struct LabelValExpr {
+  Expr base;
   char *label;
   char *unique_label;
-  // now it's used in LLVM backend
-  // to support static variable in function refers labels-as-values
+  // Used in LLVM backend for static variables in a function that refer to
+  // labels-as-values.
   Obj *parent_fn;
+};
 
-  // Atomic compare-and-swap
+struct FuncallExpr {
+  Expr base;
+  Expr *lhs;
+  Type *func_ty;
+  ExprArray args;
+};
+
+struct StmtExpr {
+  Expr base;
+  Stmt *body;
+};
+
+struct VarExpr {
+  Expr base;
+  Obj *var;
+};
+
+struct VlaPtrExpr {
+  Expr base;
+  Obj *var;
+};
+
+struct IntegerExpr {
+  Expr base;
+  uint64_t val;
+};
+
+struct FloatExpr {
+  Expr base;
+  long double fval;
+};
+
+struct CastExpr {
+  Expr base;
+  Expr *lhs;
+};
+
+struct MemzeroExpr {
+  Expr base;
+  Obj *var;
+};
+
+struct CasExpr {
+  Expr base;
   Expr *cas_addr;
   Expr *cas_old;
   Expr *cas_new;
-
-  // Variable
-  Obj *var;
-
-  // Numeric literal
-  uint64_t val;
-  long double fval;
-
-  Type *compute_ty; // Compound assignment operation type before writeback
 };
+
+struct ExchExpr {
+  Expr base;
+  Expr *lhs;
+  Expr *rhs;
+};
+
+struct AllocaExpr {
+  Expr base;
+  Expr *lhs;
+};
+
+struct VaStartExpr {
+  Expr base;
+  Expr *lhs;
+  Expr *rhs; // Kept for the frontend tree; unused by the LLVM backend.
+};
+
+struct VaEndExpr {
+  Expr base;
+  Expr *lhs;
+};
+
+struct VaCopyExpr {
+  Expr base;
+  Expr *lhs;
+  Expr *rhs;
+};
+
+struct SeqExpr {
+  Expr base;
+  ExprSeq *_seq;
+};
+
+// Allocate each concrete expression type with its common header initialized.
+#define X(K, T, F)                                                             \
+  static inline T *new_##F(Token *tok) {                                       \
+    T *node = calloc(1, sizeof(T));                                            \
+    if (!node)                                                                 \
+      error("out of memory");                                                  \
+    node->base.kind = K;                                                       \
+    node->base.tok = tok;                                                      \
+    return node;                                                               \
+  }
+EXPR_KINDS(X)
+#undef X
+
+// ND_NUM and compound assignment select a distinct concrete allocation.
+static inline FloatExpr *new_float_expr(Token *tok) {
+  FloatExpr *node = calloc(1, sizeof(FloatExpr));
+  if (!node)
+    error("out of memory");
+  node->base.kind = ND_NUM;
+  node->base.tok = tok;
+  return node;
+}
+
+static inline CompoundAssignExpr *new_compound_assign_expr(Token *tok) {
+  CompoundAssignExpr *node = calloc(1, sizeof(CompoundAssignExpr));
+  if (!node)
+    error("out of memory");
+  node->base.base.kind = ND_BINARY;
+  node->base.base.tok = tok;
+  return node;
+}
+
+// Checked downcasts for generic Expr pointers. as_binary_expr also accepts
+// compound assignments because CompoundAssignExpr starts with BinaryExpr.
+#define X(K, T, F)                                                             \
+  static inline T *as_##F(Expr *node) {                                        \
+    assert(node && node->kind == K &&                                          \
+           (K != ND_NUM || !node->ty || !is_flonum(node->ty)));                \
+    return (T *)node;                                                          \
+  }
+EXPR_KINDS(X)
+#undef X
+
+static inline FloatExpr *as_float_expr(Expr *node) {
+  assert(node && node->kind == ND_NUM && node->ty && is_flonum(node->ty));
+  return (FloatExpr *)node;
+}
+
+static inline CompoundAssignExpr *as_compound_assign_expr(Expr *node) {
+  assert(node && node->kind == ND_BINARY &&
+         is_compound_assign_op(node->binary_op));
+  return (CompoundAssignExpr *)node;
+}
 
 // Statement node common header. Concrete statement structs start with Stmt.
 struct Stmt {

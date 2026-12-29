@@ -21,14 +21,12 @@ static CastKind classify_implicit_cast(Type *src, Type *dst) {
 }
 
 static Expr *new_cast_node(Expr *expr, Type *ty, CastKind kind) {
-  Expr *node = calloc(1, sizeof(Expr));
-  node->kind = ND_CAST;
-  node->tok = expr->tok;
+  CastExpr *node = new_cast_expr(expr->tok);
   node->lhs = expr;
-  node->ty = copy_type(ty);
-  node->category = VC_RVALUE;
-  node->cast_kind = kind;
-  return node;
+  node->base.ty = copy_type(ty);
+  node->base.category = VC_RVALUE;
+  node->base.cast_kind = kind;
+  return &node->base;
 }
 
 // Apply array/function decay and lvalue conversion as value casts.
@@ -69,11 +67,16 @@ Expr *new_explicit_cast(Expr *expr, Type *ty) {
 // Integer promotion and usual arithmetic conversions (C11 6.3.1.8).
 
 static Member *bitfield_member(Expr *node) {
-  if (node && node->kind == ND_CAST && node->cast_kind == CAST_LVALUE_TO_RVALUE)
-    node = node->lhs;
-  if (node && node->kind == ND_MEMBER && node->member &&
-      node->member->is_bitfield)
-    return node->member;
+  if (node && node->kind == ND_CAST) {
+    CastExpr *cast = as_cast_expr(node);
+    if (cast->base.cast_kind == CAST_LVALUE_TO_RVALUE)
+      node = cast->lhs;
+  }
+  if (node && node->kind == ND_MEMBER) {
+    MemberExpr *member = as_member_expr(node);
+    if (member->member && member->member->is_bitfield)
+      return member->member;
+  }
   return NULL;
 }
 
@@ -184,15 +187,21 @@ static void sema_modifiable_lvalue(Expr *node) {
     return;
   bool lvalue = node->category == VC_LVALUE;
   Type *ty = node->ty;
-  if (!lvalue && node->kind == ND_BINARY && node->binary_op == BO_COMMA) {
-    // Legacy comma lvalue extension; inspect the actual rhs object so its
-    // qualifiers are not hidden by the comma's lvalue-to-rvalue conversion.
-    Expr *rhs = node->rhs;
-    if (rhs && rhs->kind == ND_CAST && rhs->cast_kind == CAST_LVALUE_TO_RVALUE)
-      rhs = rhs->lhs;
-    lvalue = rhs && rhs->category == VC_LVALUE;
-    if (rhs)
-      ty = rhs->ty;
+  if (!lvalue && node->kind == ND_BINARY) {
+    BinaryExpr *binary = as_binary_expr(node);
+    if (binary->base.binary_op == BO_COMMA) {
+      // Legacy comma lvalue extension; inspect the actual rhs object so its
+      // qualifiers are not hidden by the comma's lvalue-to-rvalue conversion.
+      Expr *rhs = binary->rhs;
+      if (rhs && rhs->kind == ND_CAST) {
+        CastExpr *cast = as_cast_expr(rhs);
+        if (cast->base.cast_kind == CAST_LVALUE_TO_RVALUE)
+          rhs = cast->lhs;
+      }
+      lvalue = rhs && rhs->category == VC_LVALUE;
+      if (rhs)
+        ty = rhs->ty;
+    }
   }
   if (!lvalue || !is_modifiable_lvalue_type(ty))
     error_tok(node->tok, "not a modifiable lvalue");
@@ -322,15 +331,16 @@ static Expr *sema_pointer_offset(Expr *ptr, Expr *offset, Token *tok) {
   return integer_promotion(offset);
 }
 
-static bool sema_pointer_arithmetic(Expr *node) {
+static bool sema_pointer_arithmetic(BinaryExpr *node) {
+  BinaryOp op = node->base.binary_op;
   bool lptr = is_pointer_type(node->lhs->ty);
   bool rptr = is_pointer_type(node->rhs->ty);
   if (!lptr && !rptr)
     return false;
 
-  if (node->binary_op == BO_ADD) {
+  if (op == BO_ADD) {
     if (lptr && rptr)
-      error_tok(node->tok,
+      error_tok(node->base.tok,
                 "invalid pointer arithmetic: cannot add two pointers");
     // Canonicalize `integer + pointer` to `pointer + integer`.
     if (!lptr) {
@@ -338,8 +348,8 @@ static bool sema_pointer_arithmetic(Expr *node) {
       node->lhs = node->rhs;
       node->rhs = tmp;
     }
-    node->rhs = sema_pointer_offset(node->lhs, node->rhs, node->tok);
-    node->ty = node->lhs->ty;
+    node->rhs = sema_pointer_offset(node->lhs, node->rhs, node->base.tok);
+    node->base.ty = node->lhs->ty;
     return true;
   }
 
@@ -348,20 +358,20 @@ static bool sema_pointer_arithmetic(Expr *node) {
     Type *lb = type_base(node->lhs->ty);
     Type *rb = type_base(node->rhs->ty);
     if (!is_pointer_arithmetic_base(lb) || !is_pointer_arithmetic_base(rb))
-      error_tok(node->tok,
+      error_tok(node->base.tok,
                 "invalid pointer subtraction: incomplete pointer type");
     if (!is_compatible_unqualified(lb, rb))
-      error_tok(node->tok,
+      error_tok(node->base.tok,
                 "invalid pointer subtraction: incompatible pointer types");
     // Keep both pointer children; LLVM computes the signed byte difference.
-    node->ty = ty_long;
+    node->base.ty = ty_long;
     return true;
   }
   if (!lptr)
-    error_tok(node->tok,
+    error_tok(node->base.tok,
               "invalid pointer arithmetic: pointer must be left operand");
-  node->rhs = sema_pointer_offset(node->lhs, node->rhs, node->tok);
-  node->ty = node->lhs->ty;
+  node->rhs = sema_pointer_offset(node->lhs, node->rhs, node->base.tok);
+  node->base.ty = node->lhs->ty;
   return true;
 }
 
@@ -375,67 +385,69 @@ static Type *sema_compound_arith_conv(Type *lhs_ty, Expr **rhs) {
   return ty;
 }
 
-static void sema_compound_assign(Expr *node) {
-  sema_modifiable_lvalue(node->lhs);
-  node->rhs = sema_value(node->rhs);
-  node->ty = unqualified_type(node->lhs->ty);
-  Type *lhs_ty = node->lhs->ty;
-  Type *rhs_ty = node->rhs->ty;
+static void sema_compound_assign(CompoundAssignExpr *node) {
+  BinaryExpr *bin = &node->base;
+  sema_modifiable_lvalue(bin->lhs);
+  bin->rhs = sema_value(bin->rhs);
+  bin->base.ty = unqualified_type(bin->lhs->ty);
+  Type *lhs_ty = bin->lhs->ty;
+  Type *rhs_ty = bin->rhs->ty;
 
-  switch (node->binary_op) {
+  switch (bin->base.binary_op) {
   case BO_ADD_ASSIGN:
   case BO_SUB_ASSIGN:
     if (is_pointer_type(lhs_ty)) {
       if (is_pointer_type(rhs_ty))
-        error_tok(node->tok, "invalid operands to compound assignment");
-      node->rhs = sema_pointer_offset(node->lhs, node->rhs, node->tok);
-      node->compute_ty = node->ty;
+        error_tok(bin->base.tok, "invalid operands to compound assignment");
+      bin->rhs = sema_pointer_offset(bin->lhs, bin->rhs, bin->base.tok);
+      node->compute_ty = bin->base.ty;
       return;
     }
     if (is_pointer_type(rhs_ty))
-      error_tok(node->tok, "invalid operands to compound assignment");
+      error_tok(bin->base.tok, "invalid operands to compound assignment");
     // fallthrough
   case BO_MUL_ASSIGN:
   case BO_DIV_ASSIGN:
     if (!is_numeric(lhs_ty) || !is_numeric(rhs_ty))
-      error_tok(node->tok, "invalid operands to compound assignment");
-    Type *lhs_op_ty = is_integer(lhs_ty) ? integer_promoted_type(node->lhs)
+      error_tok(bin->base.tok, "invalid operands to compound assignment");
+    Type *lhs_op_ty = is_integer(lhs_ty) ? integer_promoted_type(bin->lhs)
                                          : unqualified_type(lhs_ty);
-    node->compute_ty = sema_compound_arith_conv(lhs_op_ty, &node->rhs);
+    node->compute_ty = sema_compound_arith_conv(lhs_op_ty, &bin->rhs);
     return;
   case BO_MOD_ASSIGN:
   case BO_BITAND_ASSIGN:
   case BO_BITOR_ASSIGN:
   case BO_BITXOR_ASSIGN:
     if (!is_integer(lhs_ty) || !is_integer(rhs_ty))
-      error_tok(node->tok, "invalid operands to compound assignment");
+      error_tok(bin->base.tok, "invalid operands to compound assignment");
     node->compute_ty =
-        sema_compound_arith_conv(integer_promoted_type(node->lhs), &node->rhs);
+        sema_compound_arith_conv(integer_promoted_type(bin->lhs), &bin->rhs);
     return;
   case BO_SHL_ASSIGN:
   case BO_SHR_ASSIGN:
     if (!is_integer(lhs_ty) || !is_integer(rhs_ty))
-      error_tok(node->tok, "invalid operands to compound assignment");
+      error_tok(bin->base.tok, "invalid operands to compound assignment");
     // Shift count is promoted on its own; codegen aligns it to lhs width.
-    node->rhs = integer_promotion(node->rhs);
-    node->compute_ty = integer_promoted_type(node->lhs);
+    bin->rhs = integer_promotion(bin->rhs);
+    node->compute_ty = integer_promoted_type(bin->lhs);
     return;
   default:
     unreachable();
   }
 }
 
-static void sema_comparison(Expr *node) {
+static void sema_comparison(BinaryExpr *node) {
   node->lhs = sema_value(node->lhs);
   node->rhs = sema_value(node->rhs);
-  node->ty = ty_int;
-  bool equality = node->binary_op == BO_EQ || node->binary_op == BO_NE;
+  node->base.ty = ty_int;
+  BinaryOp op = node->base.binary_op;
+  bool equality = op == BO_EQ || op == BO_NE;
   bool lptr = is_pointer_type(node->lhs->ty);
   bool rptr = is_pointer_type(node->rhs->ty);
 
   if (!lptr && !rptr) {
     if (!is_numeric(node->lhs->ty) || !is_numeric(node->rhs->ty))
-      error_tok(node->tok, "invalid operands");
+      error_tok(node->base.tok, "invalid operands");
     sema_usual_arith_conv(&node->lhs, &node->rhs);
     return;
   }
@@ -449,8 +461,8 @@ static void sema_comparison(Expr *node) {
     return;
   }
   if (!lptr || !rptr)
-    error_tok(node->tok, "invalid pointer comparison: pointer can only be "
-                         "compared with pointer");
+    error_tok(node->base.tok, "invalid pointer comparison: pointer can only be "
+                              "compared with pointer");
 
   Type *lb = type_base(node->lhs->ty);
   Type *rb = type_base(node->rhs->ty);
@@ -459,12 +471,13 @@ static void sema_comparison(Expr *node) {
                    (rb->kind == TY_VOID && is_object_type(lb))))
     return;
   if (!is_compatible_unqualified(lb, rb))
-    error_tok(node->tok,
+    error_tok(node->base.tok,
               "invalid pointer comparison: incompatible pointer types");
   // Keep ordered comparisons of two void pointers for GNU compatibility.
   if (!equality && (unwrap_atomic(lb)->kind == TY_FUNC ||
                     unwrap_atomic(rb)->kind == TY_FUNC))
-    error_tok(node->tok, "invalid pointer comparison: function pointer types");
+    error_tok(node->base.tok,
+              "invalid pointer comparison: function pointer types");
 }
 
 static bool is_scalar_type(Type *ty) {
@@ -477,10 +490,10 @@ static Expr *sema_cond_convert(Expr *expr, Type *ty) {
   return new_cast(expr, ty);
 }
 
-static void sema_cond_convert_branches(Expr *node, Type *ty) {
+static void sema_cond_convert_branches(CondExpr *node, Type *ty) {
   node->then = sema_cond_convert(node->then, ty);
   node->_else = sema_cond_convert(node->_else, ty);
-  node->ty = ty;
+  node->base.ty = ty;
 }
 
 static Type *strip_top_cvr(Type *ty) {
@@ -519,7 +532,7 @@ static Type *strip_top_cvr(Type *ty) {
   return ret;
 }
 
-static void sema_cond(Expr *node) {
+static void sema_cond(CondExpr *node) {
   node->cond = sema_value(node->cond);
   node->then = sema_value(node->then);
   node->_else = sema_value(node->_else);
@@ -541,14 +554,14 @@ static void sema_cond(Expr *node) {
   // with a non-void counterpart; result is void).
   if (unwrap_atomic(then_ty)->kind == TY_VOID ||
       unwrap_atomic(else_ty)->kind == TY_VOID) {
-    node->ty = ty_void;
+    node->base.ty = ty_void;
     return;
   }
 
   // C11 6.5.15p5: compatible struct or union types.
   if (is_agg_type(then_ty) && is_agg_type(else_ty) &&
       is_compatible_unqualified(then_ty, else_ty)) {
-    node->ty = unqualified_type(then_ty);
+    node->base.ty = unqualified_type(then_ty);
     return;
   }
 
@@ -578,14 +591,14 @@ static void sema_cond(Expr *node) {
       Type *other = t_void ? e_base : t_base;
       bool other_void = unwrap_atomic(other)->kind == TY_VOID;
       if (!other_void && !is_object_type(other))
-        error_tok(node->tok,
+        error_tok(node->base.tok,
                   "incompatible pointer types in conditional expression");
       base = ty_void;
     } else {
       Type *composite =
           composite_type(strip_top_cvr(t_base), strip_top_cvr(e_base));
       if (!composite)
-        error_tok(node->tok,
+        error_tok(node->base.tok,
                   "incompatible pointer types in conditional expression");
       base = composite;
     }
@@ -596,76 +609,76 @@ static void sema_cond(Expr *node) {
   }
 
   if (is_pointer_type(then_ty) || is_pointer_type(else_ty))
-    error_tok(node->tok,
+    error_tok(node->base.tok,
               "pointer/integer type mismatch in conditional expression");
 
   // C11 6.5.15p5: both arithmetic -> usual arithmetic conversions.
   if (is_numeric(then_ty) && is_numeric(else_ty)) {
-    node->ty = sema_usual_arith_conv(&node->then, &node->_else);
+    node->base.ty = sema_usual_arith_conv(&node->then, &node->_else);
     return;
   }
 
-  error_tok(node->tok, "incompatible types in conditional expression");
+  error_tok(node->base.tok, "incompatible types in conditional expression");
 }
 
-static void sema_unary_arithmetic(Expr *node) {
+static void sema_unary_arithmetic(UnaryExpr *node) {
   node->lhs = sema_value(node->lhs);
-  switch (node->unary_op) {
+  switch (node->base.unary_op) {
   case UO_BITNOT:
     if (!is_integer(node->lhs->ty))
       error_tok(node->lhs->tok,
                 "invalid argument type (non-integer) for ~ operation");
     node->lhs = integer_promotion(node->lhs);
-    node->ty = node->lhs->ty;
+    node->base.ty = node->lhs->ty;
     return;
   case UO_NEG:
     if (!is_numeric(node->lhs->ty))
       error_tok(node->lhs->tok, "invalid operand to unary -");
     node->lhs = integer_promotion(node->lhs);
-    node->ty = node->lhs->ty;
+    node->base.ty = node->lhs->ty;
     return;
   default:
     unreachable();
   }
 }
 
-static void sema_unary(Expr *node) {
-  switch (node->unary_op) {
+static void sema_unary(UnaryExpr *node) {
+  switch (node->base.unary_op) {
   case UO_NEG:
   case UO_BITNOT:
     sema_unary_arithmetic(node);
     return;
   case UO_NOT:
     node->lhs = sema_value(node->lhs);
-    node->ty = ty_int;
+    node->base.ty = ty_int;
     return;
   case UO_ADDR:
-    node->ty = pointer_to(node->lhs->ty);
+    node->base.ty = pointer_to(node->lhs->ty);
     return;
   case UO_DEREF: {
     node->lhs = sema_value(node->lhs);
     Type *base = type_base(node->lhs->ty);
     if (!base)
-      error_tok(node->tok, "invalid pointer dereference");
+      error_tok(node->base.tok, "invalid pointer dereference");
     if (unwrap_atomic(base)->kind == TY_VOID)
-      error_tok(node->tok, "dereferencing a void pointer");
-    node->ty = base;
+      error_tok(node->base.tok, "dereferencing a void pointer");
+    node->base.ty = base;
     return;
   }
   case UO_POST_INC:
   case UO_POST_DEC:
     sema_modifiable_lvalue(node->lhs);
-    node->ty = node->lhs->ty;
+    node->base.ty = node->lhs->ty;
     return;
   default:
     unreachable();
   }
 }
 
-static void sema_binary_arithmetic(Expr *node) {
+static void sema_binary_arithmetic(BinaryExpr *node) {
   node->lhs = sema_value(node->lhs);
   node->rhs = sema_value(node->rhs);
-  switch (node->binary_op) {
+  switch (node->base.binary_op) {
   case BO_ADD:
   case BO_SUB:
     if (sema_pointer_arithmetic(node))
@@ -674,48 +687,53 @@ static void sema_binary_arithmetic(Expr *node) {
   case BO_MUL:
   case BO_DIV:
     if (!is_numeric(node->lhs->ty) || !is_numeric(node->rhs->ty))
-      error_tok(node->tok, "invalid operands");
-    node->ty = sema_usual_arith_conv(&node->lhs, &node->rhs);
+      error_tok(node->base.tok, "invalid operands");
+    node->base.ty = sema_usual_arith_conv(&node->lhs, &node->rhs);
     return;
   case BO_MOD:
   case BO_BITAND:
   case BO_BITOR:
   case BO_BITXOR:
     sema_integer_binary_check(node->lhs, node->rhs);
-    node->ty = sema_usual_arith_conv(&node->lhs, &node->rhs);
+    node->base.ty = sema_usual_arith_conv(&node->lhs, &node->rhs);
     return;
   case BO_SHL:
   case BO_SHR:
     sema_integer_binary_check(node->lhs, node->rhs);
     node->lhs = integer_promotion(node->lhs);
     node->rhs = integer_promotion(node->rhs);
-    node->ty = node->lhs->ty;
+    node->base.ty = node->lhs->ty;
     return;
   default:
     unreachable();
   }
 }
 
-static void sema_assignment(Expr *node) {
+static void sema_assignment(BinaryExpr *node) {
   // Internal VLA slot stores the runtime base address, not a C assignment.
   if (node->lhs->kind == ND_VLA_PTR) {
     node->rhs = sema_value(node->rhs);
-    node->ty = unqualified_type(node->lhs->ty);
+    node->base.ty = unqualified_type(node->lhs->ty);
     return;
   }
   sema_modifiable_lvalue(node->lhs);
   node->rhs = sema_assign_convert(node->lhs->ty, node->rhs);
-  node->ty = unqualified_type(node->lhs->ty);
+  node->base.ty = unqualified_type(node->lhs->ty);
 }
 
-static void sema_comma(Expr *node) {
+static void sema_comma(BinaryExpr *node) {
   node->lhs = sema_value(node->lhs);
   node->rhs = sema_value(node->rhs);
-  node->ty = node->rhs->ty;
+  node->base.ty = node->rhs->ty;
 }
 
 static void sema_binary(Expr *node) {
-  switch (node->binary_op) {
+  if (is_compound_assign_op(node->binary_op)) {
+    sema_compound_assign(as_compound_assign_expr(node));
+    return;
+  }
+  BinaryExpr *binary = as_binary_expr(node);
+  switch (binary->base.binary_op) {
   case BO_ADD:
   case BO_SUB:
   case BO_MUL:
@@ -726,37 +744,25 @@ static void sema_binary(Expr *node) {
   case BO_BITXOR:
   case BO_SHL:
   case BO_SHR:
-    sema_binary_arithmetic(node);
+    sema_binary_arithmetic(binary);
     return;
   case BO_EQ:
   case BO_NE:
   case BO_LT:
   case BO_LE:
-    sema_comparison(node);
+    sema_comparison(binary);
     return;
   case BO_LOGAND:
   case BO_LOGOR:
-    node->lhs = sema_value(node->lhs);
-    node->rhs = sema_value(node->rhs);
-    node->ty = ty_int;
+    binary->lhs = sema_value(binary->lhs);
+    binary->rhs = sema_value(binary->rhs);
+    binary->base.ty = ty_int;
     return;
   case BO_ASSIGN:
-    sema_assignment(node);
+    sema_assignment(binary);
     return;
   case BO_COMMA:
-    sema_comma(node);
-    return;
-  case BO_ADD_ASSIGN:
-  case BO_SUB_ASSIGN:
-  case BO_MUL_ASSIGN:
-  case BO_DIV_ASSIGN:
-  case BO_MOD_ASSIGN:
-  case BO_BITAND_ASSIGN:
-  case BO_BITOR_ASSIGN:
-  case BO_BITXOR_ASSIGN:
-  case BO_SHL_ASSIGN:
-  case BO_SHR_ASSIGN:
-    sema_compound_assign(node);
+    sema_comma(binary);
     return;
   default:
     unreachable();
@@ -765,30 +771,39 @@ static void sema_binary(Expr *node) {
 
 static ValueCategory sema_value_category(Expr *node) {
   switch (node->kind) {
-  case ND_VAR:
-    if (node->var && node->var->ty &&
-        unwrap_atomic(node->var->ty)->kind == TY_FUNC)
+  case ND_VAR: {
+    VarExpr *var = as_var_expr(node);
+    if (var->var && var->var->ty &&
+        unwrap_atomic(var->var->ty)->kind == TY_FUNC)
       return VC_FUNCTION;
     return VC_LVALUE;
+  }
   case ND_VLA_PTR:
     return VC_LVALUE;
-  case ND_UNARY:
-    if (node->unary_op == UO_DEREF) {
-      if (node->ty && unwrap_atomic(node->ty)->kind == TY_FUNC)
+  case ND_UNARY: {
+    UnaryExpr *unary = as_unary_expr(node);
+    if (unary->base.unary_op == UO_DEREF) {
+      if (unary->base.ty && unwrap_atomic(unary->base.ty)->kind == TY_FUNC)
         return VC_FUNCTION;
       return VC_LVALUE;
     }
     return VC_RVALUE;
-  case ND_MEMBER:
-    if (node->lhs && node->lhs->category == VC_LVALUE)
+  }
+  case ND_MEMBER: {
+    MemberExpr *member = as_member_expr(node);
+    if (member->lhs && member->lhs->category == VC_LVALUE)
       return VC_LVALUE;
     return VC_RVALUE;
-  case ND_BINARY:
-    if (node->binary_op == BO_COMMA)
-      return node->rhs ? node->rhs->category : VC_NONE;
+  }
+  case ND_BINARY: {
+    BinaryExpr *binary = as_binary_expr(node);
+    if (binary->base.binary_op == BO_COMMA)
+      return binary->rhs ? binary->rhs->category : VC_NONE;
     return VC_RVALUE;
+  }
   case ND_STMT_EXPR: {
-    Stmt *stmt = node->body;
+    StmtExpr *stmt_expr = as_stmt_expr(node);
+    Stmt *stmt = stmt_expr->body;
     if (!stmt)
       return VC_NONE;
     while (stmt->next)
@@ -800,10 +815,12 @@ static ValueCategory sema_value_category(Expr *node) {
     }
     return VC_NONE;
   }
-  case ND__SEQ:
-    if (!node->_seq || node->_seq->len == 0)
+  case ND__SEQ: {
+    SeqExpr *seq = as_seq_expr(node);
+    if (!seq->_seq || seq->_seq->len == 0)
       return VC_NONE;
-    return node->_seq->data[node->_seq->len - 1]->category;
+    return seq->_seq->data[seq->_seq->len - 1]->category;
+  }
   case ND_NULL_EXPR:
   case ND_MEMZERO:
     return VC_NONE;
@@ -827,10 +844,16 @@ void sema_expr(Expr *node) {
   case ND_CAST:
   case ND_FUNCALL:
     break;
-  case ND_VAR:
-  case ND_VLA_PTR:
-    node->ty = node->var->ty;
+  case ND_VAR: {
+    VarExpr *var = as_var_expr(node);
+    var->base.ty = var->var->ty;
     break;
+  }
+  case ND_VLA_PTR: {
+    VlaPtrExpr *var = as_vla_ptr_expr(node);
+    var->base.ty = var->var->ty;
+    break;
+  }
   case ND_LABEL_VAL:
     node->ty = pointer_to(ty_void);
     break;
@@ -838,69 +861,80 @@ void sema_expr(Expr *node) {
     sema_binary(node);
     break;
   case ND_UNARY:
-    sema_unary(node);
+    sema_unary(as_unary_expr(node));
     break;
   case ND_COND:
-    sema_cond(node);
+    sema_cond(as_cond_expr(node));
     break;
   case ND_MEMBER: {
-    Type *ty = node->member->ty;
-    Type *base = node->lhs ? unwrap_atomic(node->lhs->ty) : NULL;
+    MemberExpr *member = as_member_expr(node);
+    Type *ty = member->member->ty;
+    Type *base = member->lhs ? unwrap_atomic(member->lhs->ty) : NULL;
     int quals = base ? (base->quals & (QUAL_CONST | QUAL_VOLATILE)) : 0;
-    node->ty = qualify_type(ty, quals);
+    member->base.ty = qualify_type(ty, quals);
     break;
   }
-  case ND_STMT_EXPR:
-    if (node->body) {
-      Stmt *stmt = node->body;
+  case ND_STMT_EXPR: {
+    StmtExpr *stmt_expr = as_stmt_expr(node);
+    if (stmt_expr->body) {
+      Stmt *stmt = stmt_expr->body;
       while (stmt->next)
         stmt = stmt->next;
       if (stmt->kind == ND_EXPR_STMT) {
         Expr *expr = as_expr_stmt(stmt)->expr;
         if (expr) {
-          node->ty = expr->ty;
+          stmt_expr->base.ty = expr->ty;
           break;
         }
       }
     }
-    node->ty = ty_void;
+    stmt_expr->base.ty = ty_void;
     break;
-  case ND_CAS:
-    node->cas_addr = sema_value(node->cas_addr);
-    node->cas_old = sema_value(node->cas_old);
-    node->cas_new = sema_value(node->cas_new);
-    node->ty = ty_bool;
-    if (!is_pointer_type(node->cas_addr->ty))
-      error_tok(node->cas_addr->tok, "pointer expected");
-    if (!is_pointer_type(node->cas_old->ty))
-      error_tok(node->cas_old->tok, "pointer expected");
+  }
+  case ND_CAS: {
+    CasExpr *cas = as_cas_expr(node);
+    cas->cas_addr = sema_value(cas->cas_addr);
+    cas->cas_old = sema_value(cas->cas_old);
+    cas->cas_new = sema_value(cas->cas_new);
+    cas->base.ty = ty_bool;
+    if (!is_pointer_type(cas->cas_addr->ty))
+      error_tok(cas->cas_addr->tok, "pointer expected");
+    if (!is_pointer_type(cas->cas_old->ty))
+      error_tok(cas->cas_old->tok, "pointer expected");
     break;
-  case ND_EXCH:
-    node->lhs = sema_value(node->lhs);
-    node->rhs = sema_value(node->rhs);
-    if (!is_pointer_type(node->lhs->ty))
-      error_tok(node->lhs->tok, "pointer expected");
-    node->ty = unwrap_atomic(node->lhs->ty)->ptr.base;
+  }
+  case ND_EXCH: {
+    ExchExpr *exch = as_exch_expr(node);
+    exch->lhs = sema_value(exch->lhs);
+    exch->rhs = sema_value(exch->rhs);
+    if (!is_pointer_type(exch->lhs->ty))
+      error_tok(exch->lhs->tok, "pointer expected");
+    exch->base.ty = unwrap_atomic(exch->lhs->ty)->ptr.base;
     break;
-  case ND_ALLOCA:
-    node->lhs = sema_value(node->lhs);
-    node->ty = pointer_to(ty_void);
+  }
+  case ND_ALLOCA: {
+    AllocaExpr *alloca = as_alloca_expr(node);
+    alloca->lhs = sema_value(alloca->lhs);
+    alloca->base.ty = pointer_to(ty_void);
     break;
+  }
   case ND_VA_START:
   case ND_VA_END:
   case ND_VA_COPY:
     node->ty = ty_void;
     break;
-  case ND__SEQ:
-    node->ty = ty_void;
-    for (size_t idx = 0; idx < node->_seq->len; idx++) {
-      Expr *n = node->_seq->data[idx];
-      if (idx + 1 < node->_seq->len)
+  case ND__SEQ: {
+    SeqExpr *seq = as_seq_expr(node);
+    seq->base.ty = ty_void;
+    for (size_t idx = 0; idx < seq->_seq->len; idx++) {
+      Expr *n = seq->_seq->data[idx];
+      if (idx + 1 < seq->_seq->len)
         n = sema_value(n);
-      node->_seq->data[idx] = n;
-      node->ty = n->ty;
+      seq->_seq->data[idx] = n;
+      seq->base.ty = n->ty;
     }
     break;
+  }
   case ND_NULL_EXPR:
   case ND_MEMZERO:
     break;
@@ -955,12 +989,14 @@ void sema_stmt(Stmt *node) {
 // Initialization assignments are already converted and may target const
 // objects.
 void sema_init_assign(Expr *node) {
-  node->ty = unqualified_type(node->lhs->ty);
-  node->category = VC_RVALUE;
+  BinaryExpr *binary = as_binary_expr(node);
+  binary->base.ty = unqualified_type(binary->lhs->ty);
+  binary->base.category = VC_RVALUE;
 }
 
 // Compound literals keep the right operand's array/lvalue type for outer uses.
 void sema_comma_preserve(Expr *node) {
-  node->ty = node->rhs->ty;
-  node->category = sema_value_category(node);
+  BinaryExpr *binary = as_binary_expr(node);
+  binary->base.ty = binary->rhs->ty;
+  binary->base.category = sema_value_category(node);
 }
