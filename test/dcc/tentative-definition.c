@@ -20,6 +20,11 @@ static int internal_zero;
 static int internal_zero;
 static int internal_known[2];
 static int internal_known[];
+static int internal_late[];
+static int internal_late[3];
+static const char doc[];
+static const char *doc_ptr = doc;
+static const char doc[] = "CPython";
 
 int main() {
   ASSERT(0, zero);
@@ -31,6 +36,11 @@ int main() {
   ASSERT(8, sizeof(known_after));
   ASSERT(16, sizeof(keep_type));
   ASSERT(8, sizeof(internal_known));
+  ASSERT(12, sizeof(internal_late));
+  ASSERT(0, internal_late[0]);
+  ASSERT(8, sizeof(doc));
+  ASSERT(0, strcmp(doc_ptr, "CPython"));
+  ASSERT(1, doc_ptr == doc);
   ASSERT(0, internal_zero);
   printf("OK\n");
   return 0;

@@ -454,6 +454,24 @@ static bool is_incomplete_type(Type *ty) {
   return ty->kind != TY_VLA && type_size(ty) < 0;
 }
 
+// GNU compatibility: a file-scope static array with a missing bound and a
+// complete element type may be completed by a later declaration/initializer.
+static bool is_completable_array_type(Type *ty) {
+  if (ty->kind != TY_ARRAY || ty->array.len >= 0)
+    return false;
+  for (;;) {
+    Type *elem = unwrap_atomic(ty->array.elem);
+    if (elem->kind == TY_ARRAY) {
+      if (elem->array.len < 0)
+        return false;
+      ty = elem;
+      continue;
+    }
+    return elem->kind != TY_FUNC && elem->kind != TY_VLA &&
+           elem->kind != TY_VOID && !is_incomplete_type(elem);
+  }
+}
+
 static Initializer *new_initializer(Type *ty, bool is_flexible) {
   Initializer *init = calloc(1, sizeof(Initializer));
   init->ty = ty;
@@ -3470,7 +3488,8 @@ static void parse_gvar_decl(Parser *p, VarAttr *attr, Declarator *decl,
   }
 
   if (is_global && !attr->is_extern && !has_init &&
-      var->linkage == LINK_INTERNAL && is_incomplete_type(var->ty))
+      var->linkage == LINK_INTERNAL && is_incomplete_type(var->ty) &&
+      !is_completable_array_type(var->ty))
     error_tok(tok, "tentative definition of %s has incomplete type", name_str);
 
   if (has_init) {
