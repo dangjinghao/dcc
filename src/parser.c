@@ -1095,6 +1095,7 @@ static Type *enum_specifier(Parser *p) {
   int i = 0;
   int val = 0;
   bool increment = false;
+  bool has_negative = false;
   while (!consume_end(p)) {
     if (i++ > 0)
       expect(p, TK_COMMA);
@@ -1111,13 +1112,16 @@ static Type *enum_specifier(Parser *p) {
       val++;
     }
     increment = true;
+    if (val < 0)
+      has_negative = true;
 
     VarScope *sc = push_scope(p, name);
     sc->enum_ty = ty;
     sc->enum_val = val;
   }
 
-  ty->enumeration->integer_ty = ty_int;
+  // Match GCC/Clang: enums with any negative value use int, otherwise uint.
+  ty->enumeration->integer_ty = has_negative ? ty_int : ty_uint;
   return ty;
 }
 

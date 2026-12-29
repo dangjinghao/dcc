@@ -82,9 +82,8 @@ static Member *bitfield_member(Expr *node) {
 
 static Type *integer_promoted_type(Expr *node) {
   Member *mem = bitfield_member(node);
-  if (mem && unwrap_atomic(mem->ty)->kind == TY_UINT &&
+  if (mem && is_compatible_unqualified(mem->ty, ty_uint) &&
       mem->bit_width < type_size(ty_int) * 8)
-    // Narrow unsigned bit-fields fit in int; 32-bit ones stay unsigned.
     return ty_int;
   return type_integer_promotion(node->ty);
 }

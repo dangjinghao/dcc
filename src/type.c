@@ -107,8 +107,16 @@ bool is_integer(Type *ty) {
   return ty && basic_types[ty->kind].rank > 0;
 }
 
+static Type *enum_integer_type(Type *ty) {
+  return ty->enumeration && ty->enumeration->integer_ty
+             ? ty->enumeration->integer_ty
+             : ty_int;
+}
+
 bool is_unsigned(Type *ty) {
   ty = unwrap_atomic(ty);
+  if (ty->kind == TY_ENUM)
+    return is_unsigned(enum_integer_type(ty));
   return basic_types[ty->kind].is_unsigned;
 }
 
@@ -129,12 +137,6 @@ bool is_large_agg_type(Type *ty) {
   if (!is_agg_type(ty))
     return false;
   return type_size(ty) > 16;
-}
-
-static Type *enum_integer_type(Type *ty) {
-  return ty->enumeration && ty->enumeration->integer_ty
-             ? ty->enumeration->integer_ty
-             : ty_int;
 }
 
 int type_size(Type *ty) {

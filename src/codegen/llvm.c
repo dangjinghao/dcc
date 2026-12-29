@@ -799,9 +799,8 @@ static int get_type_id(Type *ty) {
     return is_unsigned(ty) ? U16 : I16;
   case TY_INT:
   case TY_UINT:
-    return is_unsigned(ty) ? U32 : I32;
   case TY_ENUM:
-    return I32;
+    return is_unsigned(ty) ? U32 : I32;
   case TY_LONG:
   case TY_ULONG:
   case TY_LLONG:
