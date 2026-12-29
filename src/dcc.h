@@ -564,9 +564,23 @@ typedef enum {
   EVAL_INVALID,
 } EvalStatus;
 
-EvalStatus eval_ice(Node *node, int64_t *out, Node **failed);
-EvalStatus eval_array_len(Node *node, int64_t *out, Node **failed);
-noreturn void eval_error(Node *node);
+typedef enum {
+  EVAL_REASON_NONE,
+  EVAL_REASON_INT_OVERFLOW,
+  EVAL_REASON_DIV_ZERO,
+  EVAL_REASON_MOD_ZERO,
+  EVAL_REASON_SHIFT_COUNT,
+  EVAL_REASON_LEFT_SHIFT,
+} EvalReason;
+
+typedef struct {
+  Node *node;
+  EvalReason reason;
+} EvalFailure;
+
+EvalStatus eval_ice(Node *node, int64_t *out, EvalFailure *failure);
+EvalStatus eval_array_len(Node *node, int64_t *out, EvalFailure *failure);
+noreturn void eval_error_reason(Node *node, EvalReason reason);
 bool is_null_pointer_constant(Node *node);
 void sema_static_initializer(Initializer *init);
 

@@ -1,2 +1,2 @@
-// expected-error: not a compile-time constant
+// expected-error: division by zero
 int x = 1 / 0;

@@ -33,6 +33,14 @@ static int int_bit_width(Type *ty) {
   return size > 0 ? size * 8 : 0;
 }
 
+static int64_t int_min_value(int width) {
+  return width == 64 ? INT64_MIN : -((int64_t)1 << (width - 1));
+}
+
+static int64_t int_max_value(int width) {
+  return width == 64 ? INT64_MAX : ((int64_t)1 << (width - 1)) - 1;
+}
+
 static long double round_float(Type *ty, long double val) {
   ty = unwrap_atomic(ty);
   if (ty->kind == TY_FLOAT)
@@ -56,10 +64,32 @@ static bool convert_float_constant(long double val, Type *ty, uint64_t *out) {
   return true;
 }
 
-noreturn void eval_error(Node *node) {
+static char *eval_reason_message(EvalReason reason) {
+  switch (reason) {
+  case EVAL_REASON_INT_OVERFLOW:
+    return "integer overflow";
+  case EVAL_REASON_DIV_ZERO:
+    return "division by zero";
+  case EVAL_REASON_MOD_ZERO:
+    return "remainder by zero";
+  case EVAL_REASON_SHIFT_COUNT:
+    return "invalid shift count";
+  case EVAL_REASON_LEFT_SHIFT:
+    return "invalid left shift";
+  default:
+    return "not a compile-time constant";
+  }
+}
+
+noreturn void eval_error_reason(Node *node, EvalReason reason) {
+  char *msg = eval_reason_message(reason);
   if (!node || !node->tok)
-    error("not a compile-time constant");
-  error_tok(node->tok, "not a compile-time constant");
+    error("%s", msg);
+  error_tok(node->tok, "%s", msg);
+}
+
+static noreturn void eval_error(Node *node) {
+  eval_error_reason(node, EVAL_REASON_NONE);
 }
 
 typedef enum {
@@ -71,12 +101,21 @@ typedef enum {
 typedef struct {
   EvalRules rules;
   Node *bad;
+  EvalReason reason;
 } EvalCtx;
 
-static EvalStatus fail_eval(EvalCtx *ctx, Node *node, EvalStatus status) {
-  if (ctx && !ctx->bad)
+// Keep the first failure location and reason while unwinding.
+static EvalStatus fail_eval_reason(EvalCtx *ctx, Node *node, EvalStatus status,
+                                   EvalReason reason) {
+  if (ctx && !ctx->bad) {
     ctx->bad = node;
+    ctx->reason = reason;
+  }
   return status;
+}
+
+static EvalStatus fail_eval(EvalCtx *ctx, Node *node, EvalStatus status) {
+  return fail_eval_reason(ctx, node, status, EVAL_REASON_NONE);
 }
 
 static ConstValue make_int(Type *ty, uint64_t val) {
@@ -141,10 +180,21 @@ static bool same_addr_base(Node *a, Node *b) {
   return false;
 }
 
-// Shared integer arithmetic for ICE and static evaluation.  Operations that
-// would have undefined behavior in the host are rejected before executing them.
+static bool signed_mul_overflow(int64_t a, int64_t b, int64_t min,
+                                int64_t max) {
+  if (a == 0 || b == 0)
+    return false;
+  if (a > 0)
+    return b > 0 ? a > max / b : b < min / a;
+  return b > 0 ? a < min / b : a < max / b;
+}
+
+// Shared integer arithmetic for ICE and static evaluation.  Signed overflow
+// and other undefined operations are rejected using width-aware bounds
+// before any host operation that could have UB.
 static EvalStatus eval_int_binary(Node *node, uint64_t a, uint64_t b,
-                                  uint64_t *out) {
+                                  uint64_t *out, EvalReason *reason) {
+  *reason = EVAL_REASON_NONE;
   Type *ty = unwrap_atomic(node->ty);
   if (!ty || !is_integer(ty))
     return EVAL_INVALID;
@@ -154,31 +204,69 @@ static EvalStatus eval_int_binary(Node *node, uint64_t a, uint64_t b,
 
   switch (node->kind) {
   case ND_ADD:
-    *out = a + b;
-    return EVAL_OK;
   case ND_SUB:
-    *out = a - b;
+  case ND_MUL: {
+    if (is_unsigned(ty)) {
+      // Unsigned arithmetic wraps modulo the target type width.
+      uint64_t ua = convert_int_constant(ty, a);
+      uint64_t ub = convert_int_constant(ty, b);
+      if (node->kind == ND_ADD)
+        *out = ua + ub;
+      else if (node->kind == ND_SUB)
+        *out = ua - ub;
+      else
+        *out = ua * ub;
+      return EVAL_OK;
+    }
+    int64_t sa = convert_int_signed(ty, a);
+    int64_t sb = convert_int_signed(ty, b);
+    int64_t min = int_min_value(width);
+    int64_t max = int_max_value(width);
+    int64_t result;
+    if (node->kind == ND_ADD) {
+      if ((sb > 0 && sa > max - sb) || (sb < 0 && sa < min - sb))
+        goto overflow;
+      result = sa + sb;
+    } else if (node->kind == ND_SUB) {
+      if ((sb < 0 && sa > max + sb) || (sb > 0 && sa < min + sb))
+        goto overflow;
+      result = sa - sb;
+    } else {
+      if (signed_mul_overflow(sa, sb, min, max))
+        goto overflow;
+      result = sa * sb;
+    }
+    *out = (uint64_t)result;
     return EVAL_OK;
-  case ND_MUL:
-    *out = a * b;
-    return EVAL_OK;
+  overflow:
+    *reason = EVAL_REASON_INT_OVERFLOW;
+    return EVAL_INVALID;
+  }
   case ND_DIV:
   case ND_MOD:
     if (is_unsigned(ty)) {
-      a = convert_int_constant(ty, a);
-      b = convert_int_constant(ty, b);
-      if (!b)
+      uint64_t ua = convert_int_constant(ty, a);
+      uint64_t ub = convert_int_constant(ty, b);
+      if (!ub) {
+        *reason =
+            node->kind == ND_DIV ? EVAL_REASON_DIV_ZERO : EVAL_REASON_MOD_ZERO;
         return EVAL_INVALID;
-      *out = node->kind == ND_DIV ? a / b : a % b;
+      }
+      *out = node->kind == ND_DIV ? ua / ub : ua % ub;
       return EVAL_OK;
     } else {
       int64_t sa = convert_int_signed(ty, a);
       int64_t sb = convert_int_signed(ty, b);
-      if (!sb)
+      if (!sb) {
+        *reason =
+            node->kind == ND_DIV ? EVAL_REASON_DIV_ZERO : EVAL_REASON_MOD_ZERO;
         return EVAL_INVALID;
-      int64_t min = width == 64 ? INT64_MIN : -((int64_t)1 << (width - 1));
-      if (sa == min && sb == -1)
+      }
+      int64_t min = int_min_value(width);
+      if (sa == min && sb == -1) {
+        *reason = EVAL_REASON_INT_OVERFLOW;
         return EVAL_INVALID;
+      }
       *out = node->kind == ND_DIV ? (uint64_t)(sa / sb) : (uint64_t)(sa % sb);
       return EVAL_OK;
     }
@@ -194,30 +282,41 @@ static EvalStatus eval_int_binary(Node *node, uint64_t a, uint64_t b,
   case ND_SHL:
   case ND_SHR: {
     uint64_t shift = b;
-    if (shift >= (uint64_t)width)
+    if (shift >= (uint64_t)width) {
+      *reason = EVAL_REASON_SHIFT_COUNT;
       return EVAL_INVALID;
+    }
     if (node->kind == ND_SHL) {
       if (!is_unsigned(ty)) {
         int64_t sa = convert_int_signed(ty, a);
-        if (sa < 0)
+        if (sa < 0) {
+          *reason = EVAL_REASON_LEFT_SHIFT;
           return EVAL_INVALID;
-        uint64_t max = width == 64 ? (uint64_t)INT64_MAX
-                                   : (((uint64_t)1 << (width - 1)) - 1);
-        if (shift && (uint64_t)sa > (max >> shift))
+        }
+        uint64_t max = (uint64_t)int_max_value(width);
+        if (shift && (uint64_t)sa > (max >> shift)) {
+          *reason = EVAL_REASON_LEFT_SHIFT;
           return EVAL_INVALID;
+        }
+        *out = (uint64_t)sa << (unsigned)shift;
+      } else {
+        *out = convert_int_constant(ty, a) << (unsigned)shift;
       }
-      *out = a << (unsigned)shift;
       return EVAL_OK;
     }
     if (is_unsigned(ty)) {
       *out = convert_int_constant(ty, a) >> (unsigned)shift;
-    } else if (shift == 0) {
-      *out = a;
-    } else if ((int64_t)a >= 0) {
-      *out = a >> (unsigned)shift;
     } else {
-      // Arithmetic right shift without relying on the host's signed shift.
-      *out = (a >> (unsigned)shift) | (~(uint64_t)0 << (64 - (unsigned)shift));
+      uint64_t ua = convert_int_constant(ty, a);
+      if (shift == 0) {
+        *out = ua;
+      } else if ((int64_t)ua >= 0) {
+        *out = ua >> (unsigned)shift;
+      } else {
+        // Arithmetic right shift without relying on the host's signed shift.
+        *out =
+            (ua >> (unsigned)shift) | (~(uint64_t)0 << (64 - (unsigned)shift));
+      }
     }
     return EVAL_OK;
   }
@@ -566,7 +665,7 @@ static EvalStatus eval_binary(Node *node, EvalCtx *ctx, ConstValue *out) {
       break;
     case ND_DIV:
       if (b == 0)
-        return fail_eval(ctx, node, EVAL_INVALID);
+        return fail_eval_reason(ctx, node, EVAL_INVALID, EVAL_REASON_DIV_ZERO);
       val = a / b;
       break;
     default:
@@ -613,9 +712,10 @@ static EvalStatus eval_binary(Node *node, EvalCtx *ctx, ConstValue *out) {
     return fail_eval(ctx, node, EVAL_INVALID);
 
   uint64_t val;
-  st = eval_int_binary(node, l.integer, r.integer, &val);
+  EvalReason reason;
+  st = eval_int_binary(node, l.integer, r.integer, &val, &reason);
   if (st != EVAL_OK)
-    return fail_eval(ctx, node, st);
+    return fail_eval_reason(ctx, node, st, reason);
   *out = make_int(node->ty, val);
   return EVAL_OK;
 }
@@ -651,7 +751,22 @@ static EvalStatus eval_unary(Node *node, EvalCtx *ctx, ConstValue *out) {
   if (v.kind != CONST_INT)
     return fail_eval(ctx, node, EVAL_INVALID);
   if (node->kind == ND_NEG) {
-    *out = make_int(node->ty, 0 - v.integer);
+    Type *ty = unwrap_atomic(node->ty);
+    if (!ty || !is_integer(ty))
+      return fail_eval(ctx, node, EVAL_INVALID);
+    int width = int_bit_width(ty);
+    if (width <= 0)
+      return fail_eval(ctx, node, EVAL_INVALID);
+    if (is_unsigned(ty)) {
+      uint64_t ua = convert_int_constant(ty, v.integer);
+      *out = make_int(node->ty, (uint64_t)0 - ua);
+      return EVAL_OK;
+    }
+    int64_t sa = convert_int_signed(ty, v.integer);
+    if (sa == int_min_value(width))
+      return fail_eval_reason(ctx, node, EVAL_INVALID,
+                              EVAL_REASON_INT_OVERFLOW);
+    *out = make_int(node->ty, (uint64_t)0 - (uint64_t)sa);
     return EVAL_OK;
   }
   if (node->kind == ND_BITNOT) {
@@ -881,7 +996,8 @@ static ConstValue eval_static_expr(Node *node) {
   EvalCtx ctx = {.rules = EVAL_RULES_STATIC};
   ConstValue v;
   if (eval_node(node, &ctx, &v) != EVAL_OK)
-    eval_error(ctx.bad ? ctx.bad : node);
+    eval_error_reason(ctx.bad ? ctx.bad : node,
+                      ctx.bad ? ctx.reason : EVAL_REASON_NONE);
   return v;
 }
 
@@ -964,45 +1080,49 @@ void sema_static_initializer(Initializer *init) {
   eval_static_init(init, false);
 }
 
+static EvalStatus record_failure(EvalFailure *failure, EvalStatus status,
+                                 Node *node, EvalReason reason) {
+  if (failure) {
+    failure->node = node;
+    failure->reason = reason;
+  }
+  return status;
+}
+
 static EvalStatus eval_constant(Node *node, EvalRules rules, int64_t *out,
-                                Node **failed) {
+                                EvalFailure *failure) {
   EvalCtx ctx = {.rules = rules};
   ConstValue v;
   EvalStatus st = eval_node(node, &ctx, &v);
-  if (failed)
-    *failed = ctx.bad;
   if (st != EVAL_OK)
-    return st;
+    return record_failure(failure, st, ctx.bad ? ctx.bad : node,
+                          ctx.bad ? ctx.reason : EVAL_REASON_NONE);
   if (v.kind == CONST_INT) {
     if (out)
       *out = (int64_t)v.integer;
-    return EVAL_OK;
+    return record_failure(failure, EVAL_OK, NULL, EVAL_REASON_NONE);
   }
   if (rules == EVAL_RULES_GNU_ICE && v.kind == CONST_ADDR && !v.addr.base) {
     if (out)
       *out = v.addr.offset;
-    return EVAL_OK;
+    return record_failure(failure, EVAL_OK, NULL, EVAL_REASON_NONE);
   }
-  if (failed)
-    *failed = ctx.bad ? ctx.bad : node;
-  return EVAL_INVALID;
+  return record_failure(failure, EVAL_INVALID, ctx.bad ? ctx.bad : node,
+                        EVAL_REASON_NONE);
 }
 
-EvalStatus eval_ice(Node *node, int64_t *out, Node **failed) {
-  return eval_constant(node, EVAL_RULES_ICE, out, failed);
+EvalStatus eval_ice(Node *node, int64_t *out, EvalFailure *failure) {
+  return eval_constant(node, EVAL_RULES_ICE, out, failure);
 }
 
 // GNU array bounds historically allow constant pointer arithmetic and an
 // evaluated comma in addition to integer ICEs.  Floating subexpressions fall
 // back to runtime VLA evaluation; only direct integer casts of floating
 // literals are accepted as constants.
-EvalStatus eval_array_len(Node *node, int64_t *out, Node **failed) {
-  if (node && node->ty && is_flonum(node->ty)) {
-    if (failed)
-      *failed = node;
-    return EVAL_INVALID;
-  }
-  return eval_constant(node, EVAL_RULES_GNU_ICE, out, failed);
+EvalStatus eval_array_len(Node *node, int64_t *out, EvalFailure *failure) {
+  if (node && node->ty && is_flonum(node->ty))
+    return record_failure(failure, EVAL_INVALID, node, EVAL_REASON_NONE);
+  return eval_constant(node, EVAL_RULES_GNU_ICE, out, failure);
 }
 
 static bool is_unqualified_void_pointer(Type *ty) {

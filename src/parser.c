@@ -895,10 +895,10 @@ static Declarator array_dimensions(Parser *p, Declarator decl) {
   Type *ty = base.ty;
 
   int64_t len;
-  Node *bad = NULL;
-  EvalStatus st = eval_array_len(expr, &len, &bad);
+  EvalFailure failure = {};
+  EvalStatus st = eval_array_len(expr, &len, &failure);
   if (st == EVAL_INVALID)
-    eval_error(bad ? bad : expr);
+    eval_error_reason(failure.node ? failure.node : expr, failure.reason);
   Type *arr;
   if (ty->kind == TY_VLA || st == EVAL_NOT_CONSTANT)
     arr = vla_of(ty, expr);
@@ -1068,19 +1068,27 @@ static Type *enum_specifier(Parser *p) {
   // Read an enum-list.
   int i = 0;
   int val = 0;
+  bool increment = false;
   while (!consume_end(p)) {
     if (i++ > 0)
       expect(p, TK_COMMA);
 
-    char *name = get_ident(peek(p));
+    Token *name_tok = peek(p);
+    char *name = get_ident(name_tok);
     advance(p);
 
-    if (consume(p, TK_ASSIGN))
+    if (consume(p, TK_ASSIGN)) {
       val = const_expr(p);
+    } else if (increment) {
+      if (val == INT32_MAX)
+        error_tok(name_tok, "integer overflow in enumerator");
+      val++;
+    }
+    increment = true;
 
     VarScope *sc = push_scope(p, name);
     sc->enum_ty = ty;
-    sc->enum_val = val++;
+    sc->enum_val = val;
   }
 
   ty->enumeration->integer_ty = ty_int;
@@ -2216,9 +2224,9 @@ static Node *expr(Parser *p) { return parse_expr(p, BP_COMMA); }
 static int64_t const_expr(Parser *p) {
   Node *node = conditional(p);
   int64_t val;
-  Node *bad = NULL;
-  if (eval_ice(node, &val, &bad) != EVAL_OK)
-    eval_error(bad ? bad : node);
+  EvalFailure failure = {};
+  if (eval_ice(node, &val, &failure) != EVAL_OK)
+    eval_error_reason(failure.node ? failure.node : node, failure.reason);
   return val;
 }
 

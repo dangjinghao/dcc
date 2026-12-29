@@ -122,38 +122,111 @@ static void check_type_api(void) {
         "VLA selects fixed length");
 }
 
-static Node num_node(uint64_t val) {
+static Node num_node_ty(uint64_t val, Type *ty) {
   Node node = {};
   node.kind = ND_NUM;
-  node.ty = ty_int;
+  node.ty = ty;
   node.val = val;
   return node;
+}
+
+static Node num_node(uint64_t val) { return num_node_ty(val, ty_int); }
+
+static Node binary_node(NodeKind kind, Type *ty, Node *lhs, Node *rhs) {
+  Node node = {};
+  node.kind = kind;
+  node.ty = ty;
+  node.lhs = lhs;
+  node.rhs = rhs;
+  return node;
+}
+
+static void check_eval_failure(Node *node, EvalReason reason, const char *msg) {
+  int64_t val = -1;
+  EvalFailure failure = {};
+  check(eval_ice(node, &val, &failure) == EVAL_INVALID &&
+            failure.node == node && failure.reason == reason,
+        msg);
 }
 
 static void check_eval_api(void) {
   Node one = num_node(1);
   Node zero = num_node(0);
-  Node mod = {};
-  mod.kind = ND_MOD;
-  mod.ty = ty_int;
-  mod.lhs = &one;
-  mod.rhs = &zero;
+  Node mod = binary_node(ND_MOD, ty_int, &one, &zero);
 
-  Node *bad = NULL;
-  check(eval_ice(&mod, NULL, &bad) == EVAL_INVALID && bad == &mod,
-        "eval_ice with NULL out must reject division by zero");
+  EvalFailure failure = {};
+  check(eval_ice(&mod, NULL, &failure) == EVAL_INVALID &&
+            failure.node == &mod && failure.reason == EVAL_REASON_MOD_ZERO,
+        "eval_ice with NULL out must reject remainder by zero");
+  check_eval_failure(&mod, EVAL_REASON_MOD_ZERO,
+                     "remainder by zero reason/location mismatch");
+
+  Node div = binary_node(ND_DIV, ty_int, &one, &zero);
+  check_eval_failure(&div, EVAL_REASON_DIV_ZERO,
+                     "division by zero reason/location mismatch");
+
+  Node max = num_node(2147483647);
+  Node add = binary_node(ND_ADD, ty_int, &max, &one);
+  check_eval_failure(&add, EVAL_REASON_INT_OVERFLOW,
+                     "signed add overflow reason/location mismatch");
+
+  Node min = num_node(0x80000000ULL);
+  Node neg1 = num_node(0xffffffffffffffffULL);
+  Node sub = binary_node(ND_SUB, ty_int, &min, &one);
+  check_eval_failure(&sub, EVAL_REASON_INT_OVERFLOW,
+                     "signed sub overflow reason/location mismatch");
+
+  Node mul = binary_node(ND_MUL, ty_int, &max, &max);
+  check_eval_failure(&mul, EVAL_REASON_INT_OVERFLOW,
+                     "signed mul overflow reason/location mismatch");
+
+  Node neg = {};
+  neg.kind = ND_NEG;
+  neg.ty = ty_int;
+  neg.lhs = &min;
+  check_eval_failure(&neg, EVAL_REASON_INT_OVERFLOW,
+                     "signed neg overflow reason/location mismatch");
+
+  Node div_overflow = binary_node(ND_DIV, ty_int, &min, &neg1);
+  check_eval_failure(&div_overflow, EVAL_REASON_INT_OVERFLOW,
+                     "INT_MIN / -1 overflow reason/location mismatch");
+
+  Node mod_overflow = binary_node(ND_MOD, ty_int, &min, &neg1);
+  check_eval_failure(&mod_overflow, EVAL_REASON_INT_OVERFLOW,
+                     "INT_MIN % -1 overflow reason/location mismatch");
+
+  Node count32 = num_node(32);
+  Node shift_count = binary_node(ND_SHL, ty_int, &one, &count32);
+  check_eval_failure(&shift_count, EVAL_REASON_SHIFT_COUNT,
+                     "invalid shift count reason/location mismatch");
+
+  Node bit31 = num_node(31);
+  Node left_overflow = binary_node(ND_SHL, ty_int, &one, &bit31);
+  check_eval_failure(&left_overflow, EVAL_REASON_LEFT_SHIFT,
+                     "invalid left shift reason/location mismatch");
+
+  Node uone = num_node_ty(1, ty_uint);
+  Node umax = num_node_ty(4294967295u, ty_uint);
+  Node uadd = binary_node(ND_ADD, ty_uint, &umax, &uone);
+  int64_t val = -1;
+  check(eval_ice(&uadd, &val, &failure) == EVAL_OK && val == 0 &&
+            failure.node == NULL && failure.reason == EVAL_REASON_NONE,
+        "unsigned add must wrap without overflow");
+
+  Node uc = {};
+  uc.kind = ND_CAST;
+  uc.ty = ty_uchar;
+  uc.cast_kind = CAST_EXPLICIT;
+  Node n300 = num_node(300);
+  uc.lhs = &n300;
+  check(eval_ice(&uc, &val, &failure) == EVAL_OK && val == 44,
+        "explicit cast must preserve narrowing without overflow");
 
   Node lhs_zero = num_node(0);
-  Node logand = {};
-  logand.kind = ND_LOGAND;
-  logand.ty = ty_int;
-  logand.lhs = &lhs_zero;
-  logand.rhs = &mod;
-
-  int64_t val = -1;
-  bad = NULL;
-  check(eval_ice(&logand, &val, &bad) == EVAL_OK && val == 0,
-        "short-circuited 0 && (1 % 0) must evaluate to zero");
+  Node logand = binary_node(ND_LOGAND, ty_int, &lhs_zero, &add);
+  val = -1;
+  check(eval_ice(&logand, &val, NULL) == EVAL_OK && val == 0,
+        "short-circuited 0 && (2147483647 + 1) must evaluate to zero");
 }
 
 int main(int argc, char **argv) {
