@@ -36,7 +36,6 @@ static Node *new_cast_node(Node *expr, Type *ty, CastKind kind) {
 Node *sema_value(Node *node) {
   if (!node)
     return NULL;
-  add_type(node);
   if (!node->ty)
     return node;
 
@@ -98,7 +97,7 @@ Node *integer_promotion(Node *node) {
   return new_cast(node, promoted);
 }
 
-Type *sema_usual_arith_conv(Node **lhs, Node **rhs) {
+static Type *sema_usual_arith_conv(Node **lhs, Node **rhs) {
   if (!is_flonum((*lhs)->ty) && !is_flonum((*rhs)->ty)) {
     *lhs = integer_promotion(*lhs);
     *rhs = integer_promotion(*rhs);
@@ -181,10 +180,9 @@ static bool is_modifiable_lvalue_type(Type *ty) {
   return is_complete_object_type(ty) && !type_has_const(ty);
 }
 
-void sema_modifiable_lvalue(Node *node) {
+static void sema_modifiable_lvalue(Node *node) {
   if (!node || node->kind == ND_VLA_PTR)
     return;
-  add_type(node);
   bool lvalue = node->category == VC_LVALUE;
   Type *ty = node->ty;
   if (!lvalue && node->kind == ND_COMMA) {
@@ -378,7 +376,7 @@ static Type *sema_compound_arith_conv(Type *lhs_ty, Node **rhs) {
   return ty;
 }
 
-void sema_compound_assign(Node *node) {
+static void sema_compound_assign(Node *node) {
   sema_modifiable_lvalue(node->lhs);
   node->rhs = sema_value(node->rhs);
   node->ty = unqualified_type(node->lhs->ty);
@@ -428,7 +426,7 @@ void sema_compound_assign(Node *node) {
   }
 }
 
-void sema_comparison(Node *node) {
+static void sema_comparison(Node *node) {
   node->lhs = sema_value(node->lhs);
   node->rhs = sema_value(node->rhs);
   node->ty = ty_int;
@@ -522,7 +520,7 @@ static Type *strip_top_cvr(Type *ty) {
   return ret;
 }
 
-void sema_cond(Node *node) {
+static void sema_cond(Node *node) {
   node->cond = sema_value(node->cond);
   node->then = sema_value(node->then);
   node->_else = sema_value(node->_else);
@@ -611,7 +609,7 @@ void sema_cond(Node *node) {
   error_tok(node->tok, "incompatible types in conditional expression");
 }
 
-void sema_arithmetic(Node *node) {
+static void sema_arithmetic(Node *node) {
   node->lhs = sema_value(node->lhs);
   node->rhs = sema_value(node->rhs);
   switch (node->kind) {
@@ -658,7 +656,7 @@ void sema_arithmetic(Node *node) {
   }
 }
 
-ValueCategory sema_value_category(Node *node) {
+static ValueCategory sema_value_category(Node *node) {
   switch (node->kind) {
   case ND_VAR:
     if (node->var && node->var->ty &&
@@ -709,4 +707,206 @@ ValueCategory sema_value_category(Node *node) {
   default:
     return VC_RVALUE;
   }
+}
+
+// Type a single expression node whose children are already typed. All parser
+// construction paths call this once after attaching children, so semantics
+// stay bottom-up without traversing unrelated statement fields.
+void sema_expr(Node *node) {
+  if (!node)
+    return;
+
+  switch (node->kind) {
+  case ND_NUM:
+    if (!node->ty)
+      unreachable();
+    break;
+  case ND_CAST:
+  case ND_FUNCALL:
+    break;
+  case ND_VAR:
+  case ND_VLA_PTR:
+    node->ty = node->var->ty;
+    break;
+  case ND_LABEL_VAL:
+    node->ty = pointer_to(ty_void);
+    break;
+  case ND_ADD:
+  case ND_SUB:
+  case ND_MUL:
+  case ND_DIV:
+  case ND_MOD:
+  case ND_BITAND:
+  case ND_BITOR:
+  case ND_BITXOR:
+  case ND_BITNOT:
+  case ND_SHL:
+  case ND_SHR:
+  case ND_NEG:
+    sema_arithmetic(node);
+    break;
+  case ND_ASSIGN:
+    // Internal VLA slot stores the runtime base address, not a C assignment.
+    if (node->lhs->kind == ND_VLA_PTR) {
+      node->rhs = sema_value(node->rhs);
+      node->ty = unqualified_type(node->lhs->ty);
+      break;
+    }
+    sema_modifiable_lvalue(node->lhs);
+    node->rhs = sema_assign_convert(node->lhs->ty, node->rhs);
+    node->ty = unqualified_type(node->lhs->ty);
+    break;
+  case ND_SA_ADD:
+  case ND_SA_SUB:
+  case ND_SA_MUL:
+  case ND_SA_DIV:
+  case ND_SA_MOD:
+  case ND_SA_BITAND:
+  case ND_SA_BITOR:
+  case ND_SA_BITXOR:
+  case ND_SA_SHL:
+  case ND_SA_SHR:
+    sema_compound_assign(node);
+    break;
+  case ND_EQ:
+  case ND_NE:
+  case ND_LT:
+  case ND_LE:
+    sema_comparison(node);
+    break;
+  case ND_NOT:
+  case ND_LOGAND:
+  case ND_LOGOR:
+    node->lhs = sema_value(node->lhs);
+    node->rhs = sema_value(node->rhs);
+    node->ty = ty_int;
+    break;
+  case ND_COND:
+    sema_cond(node);
+    break;
+  case ND_COMMA:
+    node->lhs = sema_value(node->lhs);
+    node->rhs = sema_value(node->rhs);
+    node->ty = node->rhs->ty;
+    break;
+  case ND_MEMBER: {
+    Type *ty = node->member->ty;
+    Type *base = node->lhs ? unwrap_atomic(node->lhs->ty) : NULL;
+    int quals = base ? (base->quals & (QUAL_CONST | QUAL_VOLATILE)) : 0;
+    node->ty = qualify_type(ty, quals);
+    break;
+  }
+  case ND_ADDR:
+    node->ty = pointer_to(node->lhs->ty);
+    break;
+  case ND_DEREF: {
+    node->lhs = sema_value(node->lhs);
+    Type *base = type_base(node->lhs->ty);
+    if (!base)
+      error_tok(node->tok, "invalid pointer dereference");
+    if (unwrap_atomic(base)->kind == TY_VOID)
+      error_tok(node->tok, "dereferencing a void pointer");
+    node->ty = base;
+    break;
+  }
+  case ND_STMT_EXPR:
+    if (node->body) {
+      Node *stmt = node->body;
+      while (stmt->next)
+        stmt = stmt->next;
+      if (stmt->kind == ND_EXPR_STMT && stmt->lhs) {
+        node->ty = stmt->lhs->ty;
+        break;
+      }
+    }
+    node->ty = ty_void;
+    break;
+  case ND_CAS:
+    node->cas_addr = sema_value(node->cas_addr);
+    node->cas_old = sema_value(node->cas_old);
+    node->cas_new = sema_value(node->cas_new);
+    node->ty = ty_bool;
+    if (!is_pointer_type(node->cas_addr->ty))
+      error_tok(node->cas_addr->tok, "pointer expected");
+    if (!is_pointer_type(node->cas_old->ty))
+      error_tok(node->cas_old->tok, "pointer expected");
+    break;
+  case ND_EXCH:
+    node->lhs = sema_value(node->lhs);
+    node->rhs = sema_value(node->rhs);
+    if (!is_pointer_type(node->lhs->ty))
+      error_tok(node->lhs->tok, "pointer expected");
+    node->ty = unwrap_atomic(node->lhs->ty)->ptr.base;
+    break;
+  case ND_ALLOCA:
+    node->lhs = sema_value(node->lhs);
+    node->ty = pointer_to(ty_void);
+    break;
+  case ND_VA_START:
+  case ND_VA_END:
+  case ND_VA_COPY:
+    node->ty = ty_void;
+    break;
+  case ND_POST_INC:
+  case ND_POST_DEC:
+    sema_modifiable_lvalue(node->lhs);
+    node->ty = node->lhs->ty;
+    break;
+  case ND__SEQ:
+    node->ty = ty_void;
+    for (size_t idx = 0; idx < node->_seq->len; idx++) {
+      Node *n = node->_seq->data[idx];
+      if (idx + 1 < node->_seq->len)
+        n = sema_value(n);
+      node->_seq->data[idx] = n;
+      node->ty = n->ty;
+    }
+    break;
+  case ND_NULL_EXPR:
+  case ND_MEMZERO:
+    break;
+  default:
+    unreachable();
+  }
+
+  node->category = sema_value_category(node);
+}
+
+// Process only the expression fields owned by a statement node.
+void sema_stmt(Node *node) {
+  if (!node)
+    return;
+  switch (node->kind) {
+  case ND_EXPR_STMT:
+  case ND_GOTO_EXPR:
+    node->lhs = sema_value(node->lhs);
+    break;
+  case ND_IF:
+  case ND_DO:
+    node->cond = sema_value(node->cond);
+    break;
+  case ND_FOR:
+    node->cond = sema_value(node->cond);
+    node->inc = sema_value(node->inc);
+    break;
+  case ND_SWITCH:
+    node->cond = new_cast(node->cond, ty_long);
+    break;
+  default:
+    break;
+  }
+  node->category = VC_NONE;
+}
+
+// Initialization assignments are already converted and may target const
+// objects.
+void sema_init_assign(Node *node) {
+  node->ty = unqualified_type(node->lhs->ty);
+  node->category = VC_RVALUE;
+}
+
+// Compound literals keep the right operand's array/lvalue type for outer uses.
+void sema_comma_preserve(Node *node) {
+  node->ty = node->rhs->ty;
+  node->category = sema_value_category(node);
 }

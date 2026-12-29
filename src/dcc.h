@@ -264,7 +264,6 @@ Type *enum_type(void);
 Type *struct_type(void);
 Type *struct_full_type(size_t nmem, Type **members);
 Type *struct_full_type2(size_t nmem, Type **members, int *members_attr_align);
-void add_type(Node *node);
 Type *type_decay(Type *ty);
 Type *type_integer_promotion(Type *ty);
 Type *type_usual_arithmetic_conversion(Type *t1, Type *t2);
@@ -518,17 +517,14 @@ struct Initializer {
 
 Node *new_cast(Node *expr, Type *ty);
 Node *new_explicit_cast(Node *expr, Type *ty);
+void sema_expr(Node *node);
+void sema_stmt(Node *node);
+void sema_init_assign(Node *node);
+void sema_comma_preserve(Node *node);
 Node *sema_value(Node *node);
-ValueCategory sema_value_category(Node *node);
 Node *integer_promotion(Node *node);
 Node *sema_unary_plus(Node *node);
-Type *sema_usual_arith_conv(Node **lhs, Node **rhs);
-void sema_arithmetic(Node *node);
-void sema_compound_assign(Node *node);
-void sema_cond(Node *node);
-void sema_comparison(Node *node);
 Node *sema_assign_convert(Type *dst, Node *expr);
-void sema_modifiable_lvalue(Node *node);
 
 //
 /// parser.c
