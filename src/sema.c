@@ -79,19 +79,20 @@ static Member *bitfield_member(Node *node) {
   return NULL;
 }
 
+static Type *integer_promoted_type(Node *node) {
+  Member *mem = bitfield_member(node);
+  if (mem && unwrap_atomic(mem->ty)->kind == TY_UINT &&
+      mem->bit_width < type_size(ty_int) * 8)
+    // Narrow unsigned bit-fields fit in int; 32-bit ones stay unsigned.
+    return ty_int;
+  return type_integer_promotion(node->ty);
+}
+
 Node *integer_promotion(Node *node) {
   if (!node || !node->ty || !is_integer(node->ty))
     return node;
 
-  Member *mem = bitfield_member(node);
-  Type *promoted = NULL;
-  if (mem && unwrap_atomic(mem->ty)->kind == TY_UINT &&
-      mem->bit_width < type_size(ty_int) * 8)
-    // Narrow unsigned bit-fields fit in int; 32-bit ones stay unsigned.
-    promoted = ty_int;
-  else
-    promoted = type_integer_promotion(node->ty);
-
+  Type *promoted = integer_promoted_type(node);
   if (!promoted || is_same_type(promoted, node->ty))
     return node;
   return new_cast(node, promoted);
@@ -316,9 +317,11 @@ static bool is_pointer_arithmetic_base(Type *ty) {
 
 static Node *sema_pointer_offset(Node *ptr, Node *offset, Token *tok) {
   if (!is_pointer_arithmetic_base(type_base(ptr->ty)))
-    error_tok(tok, "invalid pointer arithmetic: incomplete pointer type");
+    error_tok(tok, "invalid pointer arithmetic: incomplete "
+                   "pointer type");
   if (!is_integer(offset->ty))
-    error_tok(tok, "invalid pointer arithmetic: integer offset required");
+    error_tok(tok, "invalid pointer arithmetic: integer offset "
+                   "required");
   return integer_promotion(offset);
 }
 
@@ -365,22 +368,64 @@ static bool sema_pointer_arithmetic(Node *node) {
   return true;
 }
 
-// Returns true when pointer +=/-= has been fully handled.
-bool sema_pointer_assign(Node *node) {
-  Type *lty = unwrap_atomic(node->lhs->ty);
-  if (lty && (lty->kind == TY_ARRAY || lty->kind == TY_VLA))
-    error_tok(node->lhs->tok, "not an lvalue");
+// Convert rhs to the operation type without wrapping the lhs lvalue.
+static Type *sema_compound_arith_conv(Type *lhs_ty, Node **rhs) {
+  if (!is_flonum(lhs_ty) && !is_flonum((*rhs)->ty))
+    *rhs = integer_promotion(*rhs);
+  Type *ty = type_usual_arithmetic_conversion(lhs_ty, (*rhs)->ty);
+  if (!is_same_type((*rhs)->ty, ty))
+    *rhs = new_cast(*rhs, ty);
+  return ty;
+}
 
+void sema_compound_assign(Node *node) {
+  sema_modifiable_lvalue(node->lhs);
   node->rhs = sema_value(node->rhs);
-  if (!is_pointer_type(node->lhs->ty)) {
-    if (is_pointer_type(node->rhs->ty))
-      error_tok(node->tok,
-                "invalid pointer arithmetic: left operand is not a pointer");
-    return false;
+  node->ty = unqualified_type(node->lhs->ty);
+  Type *lhs_ty = node->lhs->ty;
+  Type *rhs_ty = node->rhs->ty;
+
+  switch (node->kind) {
+  case ND_SA_ADD:
+  case ND_SA_SUB:
+    if (is_pointer_type(lhs_ty)) {
+      if (is_pointer_type(rhs_ty))
+        error_tok(node->tok, "invalid operands to compound assignment");
+      node->rhs = sema_pointer_offset(node->lhs, node->rhs, node->tok);
+      node->compute_ty = node->ty;
+      return;
+    }
+    if (is_pointer_type(rhs_ty))
+      error_tok(node->tok, "invalid operands to compound assignment");
+    // fallthrough
+  case ND_SA_MUL:
+  case ND_SA_DIV:
+    if (!is_numeric(lhs_ty) || !is_numeric(rhs_ty))
+      error_tok(node->tok, "invalid operands to compound assignment");
+    Type *lhs_op_ty = is_integer(lhs_ty) ? integer_promoted_type(node->lhs)
+                                         : unqualified_type(lhs_ty);
+    node->compute_ty = sema_compound_arith_conv(lhs_op_ty, &node->rhs);
+    return;
+  case ND_SA_MOD:
+  case ND_SA_BITAND:
+  case ND_SA_BITOR:
+  case ND_SA_BITXOR:
+    if (!is_integer(lhs_ty) || !is_integer(rhs_ty))
+      error_tok(node->tok, "invalid operands to compound assignment");
+    node->compute_ty =
+        sema_compound_arith_conv(integer_promoted_type(node->lhs), &node->rhs);
+    return;
+  case ND_SA_SHL:
+  case ND_SA_SHR:
+    if (!is_integer(lhs_ty) || !is_integer(rhs_ty))
+      error_tok(node->tok, "invalid operands to compound assignment");
+    // Shift count is promoted on its own; codegen aligns it to lhs width.
+    node->rhs = integer_promotion(node->rhs);
+    node->compute_ty = integer_promoted_type(node->lhs);
+    return;
+  default:
+    unreachable();
   }
-  node->rhs = sema_pointer_offset(node->lhs, node->rhs, node->tok);
-  node->ty = node->lhs->ty;
-  return true;
 }
 
 void sema_comparison(Node *node) {
@@ -423,6 +468,147 @@ void sema_comparison(Node *node) {
   if (!equality && (unwrap_atomic(lb)->kind == TY_FUNC ||
                     unwrap_atomic(rb)->kind == TY_FUNC))
     error_tok(node->tok, "invalid pointer comparison: function pointer types");
+}
+
+static bool is_scalar_type(Type *ty) {
+  return is_numeric(ty) || is_pointer_type(ty);
+}
+
+static Node *sema_cond_convert(Node *expr, Type *ty) {
+  if (is_same_type(expr->ty, ty))
+    return expr;
+  return new_cast(expr, ty);
+}
+
+static void sema_cond_convert_branches(Node *node, Type *ty) {
+  node->then = sema_cond_convert(node->then, ty);
+  node->_else = sema_cond_convert(node->_else, ty);
+  node->ty = ty;
+}
+
+static Type *strip_top_cvr(Type *ty) {
+  switch (ty->kind) {
+  case TY_ATOMIC: {
+    Type *value = strip_top_cvr(ty->atomic.value);
+    if (value == ty->atomic.value)
+      return ty;
+    Type *ret = copy_type(ty);
+    ret->atomic.value = value;
+    return ret;
+  }
+  case TY_ARRAY: {
+    Type *elem = strip_top_cvr(ty->array.elem);
+    if (elem == ty->array.elem)
+      return ty;
+    Type *ret = copy_type(ty);
+    ret->array.elem = elem;
+    return ret;
+  }
+  case TY_VLA: {
+    Type *elem = strip_top_cvr(ty->vla.elem);
+    if (elem == ty->vla.elem)
+      return ty;
+    Type *ret = copy_type(ty);
+    ret->vla.elem = elem;
+    return ret;
+  }
+  default:
+    break;
+  }
+  if (!ty->quals)
+    return ty;
+  Type *ret = copy_type(ty);
+  ret->quals = 0;
+  return ret;
+}
+
+void sema_cond(Node *node) {
+  node->cond = sema_value(node->cond);
+  node->then = sema_value(node->then);
+  node->_else = sema_value(node->_else);
+
+  // C11 6.5.15p2: the first operand shall have scalar type.
+  Type *cond_ty = node->cond->ty;
+  if (!is_scalar_type(cond_ty))
+    error_tok(node->cond->tok, "used %s type where scalar is required",
+              unwrap_atomic(cond_ty)->kind == TY_STRUCT  ? "struct"
+              : unwrap_atomic(cond_ty)->kind == TY_UNION ? "union"
+              : unwrap_atomic(cond_ty)->kind == TY_ARRAY ? "array"
+                                                         : "aggregate");
+
+  Type *then_ty = node->then->ty;
+  Type *else_ty = node->_else->ty;
+
+  // C11 6.5.15p5: both void -> void.  Accept one-sided void as a
+  // practical extension (void expression can appear on either branch
+  // with a non-void counterpart; result is void).
+  if (unwrap_atomic(then_ty)->kind == TY_VOID ||
+      unwrap_atomic(else_ty)->kind == TY_VOID) {
+    node->ty = ty_void;
+    return;
+  }
+
+  // C11 6.5.15p5: compatible struct or union types.
+  if (is_agg_type(then_ty) && is_agg_type(else_ty) &&
+      is_compatible_unqualified(then_ty, else_ty)) {
+    node->ty = unqualified_type(then_ty);
+    return;
+  }
+
+  // C11 6.5.15p6: one pointer and one null pointer constant.
+  if (is_pointer_type(then_ty) && is_null_pointer_constant(node->_else)) {
+    sema_cond_convert_branches(node, unqualified_type(then_ty));
+    return;
+  }
+  if (is_pointer_type(else_ty) && is_null_pointer_constant(node->then)) {
+    sema_cond_convert_branches(node, unqualified_type(else_ty));
+    return;
+  }
+
+  // C11 6.5.15p6: two pointer operands.
+  if (is_pointer_type(then_ty) && is_pointer_type(else_ty)) {
+    Type *t_base = unwrap_atomic(then_ty)->ptr.base;
+    Type *e_base = unwrap_atomic(else_ty)->ptr.base;
+    bool t_void = unwrap_atomic(t_base)->kind == TY_VOID;
+    bool e_void = unwrap_atomic(e_base)->kind == TY_VOID;
+
+    bool t_atomic = false, e_atomic = false;
+    int t_quals = qualifier_mask(t_base, &t_atomic);
+    int e_quals = qualifier_mask(e_base, &e_atomic);
+
+    Type *base;
+    if (t_void || e_void) {
+      Type *other = t_void ? e_base : t_base;
+      bool other_void = unwrap_atomic(other)->kind == TY_VOID;
+      if (!other_void && !is_object_type(other))
+        error_tok(node->tok,
+                  "incompatible pointer types in conditional expression");
+      base = ty_void;
+    } else {
+      Type *composite =
+          composite_type(strip_top_cvr(t_base), strip_top_cvr(e_base));
+      if (!composite)
+        error_tok(node->tok,
+                  "incompatible pointer types in conditional expression");
+      base = composite;
+    }
+
+    base = qualify_type(base, t_quals | e_quals);
+    sema_cond_convert_branches(node, pointer_to(base));
+    return;
+  }
+
+  if (is_pointer_type(then_ty) || is_pointer_type(else_ty))
+    error_tok(node->tok,
+              "pointer/integer type mismatch in conditional expression");
+
+  // C11 6.5.15p5: both arithmetic -> usual arithmetic conversions.
+  if (is_numeric(then_ty) && is_numeric(else_ty)) {
+    node->ty = sema_usual_arith_conv(&node->then, &node->_else);
+    return;
+  }
+
+  error_tok(node->tok, "incompatible types in conditional expression");
 }
 
 void sema_arithmetic(Node *node) {

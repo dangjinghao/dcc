@@ -55,6 +55,11 @@ void sem_add_int(int x, int y) { x + y; }
 void sem_narrow_bitfield(struct SemBitfields *s) { +s->narrow; }
 void sem_wide_bitfield(struct SemBitfields *s) { +s->wide; }
 
+/* Compound assignment and conditional pointer conversion probes. */
+void sem_compound_mul(int x, double y) { x *= y; }
+void sem_cond_ptr(int flag, const int *p, volatile int *q) { flag ? p : q; }
+void sem_cond_array_ptr(int flag, int (*p)[], int (*q)[3]) { flag ? p : q; }
+
 /* Pointer semantics probes. */
 void sem_ptr_diff(int *p, int *q) { p - q; }
 void sem_ptr_cmp(int *p, int *q) { p < q; }

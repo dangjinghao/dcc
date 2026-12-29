@@ -357,6 +357,34 @@ int main(int argc, char **argv) {
   check(wide->category == VC_RVALUE && wide->ty && wide->ty->kind == TY_UINT,
         "32-bit unsigned bitfield should stay unsigned int");
 
+  Node *compound = check_probe(tu1.globals, "sem_compound_mul");
+  check(compound->kind == ND_SA_MUL && compound->category == VC_RVALUE &&
+            compound->ty && compound->ty->kind == TY_INT &&
+            !compound->ty->quals && compound->compute_ty &&
+            compound->compute_ty->kind == TY_DOUBLE,
+        "compound multiply result/compute type mismatch");
+  check(compound->lhs && compound->lhs->kind == ND_VAR &&
+            compound->lhs->category == VC_LVALUE && compound->lhs->ty &&
+            compound->lhs->ty->kind == TY_INT && compound->lhs->var &&
+            strcmp(compound->lhs->var->name, "x") == 0,
+        "compound multiply lhs should stay original lvalue");
+  check(compound->rhs && compound->rhs->category == VC_RVALUE &&
+            compound->rhs->ty && compound->rhs->ty->kind == TY_DOUBLE,
+        "compound multiply rhs should be converted value");
+
+  Node *cond_ptr = check_probe(tu1.globals, "sem_cond_ptr");
+  check(cond_ptr->kind == ND_COND && cond_ptr->ty &&
+            cond_ptr->ty->kind == TY_PTR && cond_ptr->ty->ptr.base &&
+            cond_ptr->ty->ptr.base->kind == TY_INT &&
+            cond_ptr->ty->ptr.base->quals == (QUAL_CONST | QUAL_VOLATILE),
+        "conditional common pointer qualifiers mismatch");
+  Node *cond_arr = check_probe(tu1.globals, "sem_cond_array_ptr");
+  check(cond_arr->kind == ND_COND && cond_arr->ty &&
+            cond_arr->ty->kind == TY_PTR && cond_arr->ty->ptr.base &&
+            cond_arr->ty->ptr.base->kind == TY_ARRAY &&
+            cond_arr->ty->ptr.base->array.len == 3,
+        "conditional composite pointer type mismatch");
+
   Node *diff = check_probe(tu1.globals, "sem_ptr_diff");
   check(diff->kind == ND_SUB && diff->ty && diff->ty->kind == TY_LONG,
         "pointer difference should be ND_SUB with long result");

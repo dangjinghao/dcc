@@ -412,6 +412,14 @@ static uint64_t read_buf(char *buf, int sz) {
     unreachable();
 }
 
+static uint64_t bitfield_mask(int width) {
+  if (width <= 0)
+    return 0;
+  if (width >= 64)
+    return ~0ULL;
+  return (1ULL << width) - 1;
+}
+
 // Fill a byte buffer with the initial values for a bitfield-containing
 // struct. DCC's flat-bit-counter layout may produce overlapping storage
 // units, so we build a raw byte-level representation instead of typed
@@ -432,7 +440,7 @@ static void fill_bitfield_buf(Type *ty, Initializer *init, uint8_t *buf) {
         continue;
       int64_t val = eval(child->expr);
       int sz = type_size(m->ty);
-      uint64_t mask = (1ULL << m->bit_width) - 1;
+      uint64_t mask = bitfield_mask(m->bit_width);
       uint64_t bits = ((uint64_t)val & mask) << m->bit_offset;
 
       uint64_t prev = read_buf((char *)(buf + m->offset), sz);
@@ -998,14 +1006,20 @@ static LLVMTypeRef ptr_gep_elem_type(Type *base) {
   return type_convert(base);
 }
 
-// Read a bitfield value from its storage unit. `ptr` points to the
-// start of the storage unit byte (from GEP into the [N x i8] array).
-static LLVMValueRef bf_load(Member *mem, LLVMValueRef ptr) {
+static LLVMValueRef bf_load_unit(Member *mem, LLVMValueRef ptr,
+                                 bool is_volatile) {
   int sz = type_size(mem->ty);
   LLVMTypeRef ity = LLVMIntTypeInContext(C, sz * 8);
-
   LLVMValueRef unit = LLVMBuildLoad2(B, ity, ptr, "bf_unit");
-  uint64_t bf_mask = (1ULL << mem->bit_width) - 1;
+  if (is_volatile)
+    LLVMSetVolatile(unit, true);
+  return unit;
+}
+
+static LLVMValueRef bf_extract(Member *mem, LLVMValueRef unit) {
+  int sz = type_size(mem->ty);
+  LLVMTypeRef ity = LLVMIntTypeInContext(C, sz * 8);
+  uint64_t bf_mask = bitfield_mask(mem->bit_width);
 
   // (unit >> bit_offset) & mask
   LLVMValueRef v = LLVMBuildLShr(
@@ -1022,14 +1036,19 @@ static LLVMValueRef bf_load(Member *mem, LLVMValueRef ptr) {
   return v;
 }
 
-// Store a value into a bitfield. `ptr` points to the start of the
-// storage unit byte. Performs read-modify-write.
-static void bf_store(Member *mem, LLVMValueRef ptr, LLVMValueRef val) {
+// Read a bitfield value from its storage unit. `ptr` points to the
+// start of the storage unit byte (from GEP into the [N x i8] array).
+static LLVMValueRef bf_load(Member *mem, LLVMValueRef ptr) {
+  return bf_extract(mem, bf_load_unit(mem, ptr, false));
+}
+
+// Merge a value into a bitfield unit and store; return the merged unit.
+static LLVMValueRef bf_store_unit(Member *mem, LLVMValueRef ptr,
+                                  LLVMValueRef unit, LLVMValueRef val,
+                                  bool is_volatile) {
   int sz = type_size(mem->ty);
   LLVMTypeRef ity = LLVMIntTypeInContext(C, sz * 8);
-  uint64_t bf_mask = (1ULL << mem->bit_width) - 1;
-
-  LLVMValueRef unit = LLVMBuildLoad2(B, ity, ptr, "bf_old");
+  uint64_t bf_mask = bitfield_mask(mem->bit_width);
 
   // Clear old bits: unit & ~(mask << bit_offset)
   LLVMValueRef cleared = LLVMBuildAnd(
@@ -1043,7 +1062,17 @@ static void bf_store(Member *mem, LLVMValueRef ptr, LLVMValueRef val) {
       B, masked, LLVMConstInt(ity, mem->bit_offset, false), "bf_shl");
 
   LLVMValueRef merged = LLVMBuildOr(B, cleared, shifted, "bf_merge");
-  LLVMBuildStore(B, merged, ptr);
+  LLVMValueRef store_v = LLVMBuildStore(B, merged, ptr);
+  if (is_volatile)
+    LLVMSetVolatile(store_v, true);
+  return merged;
+}
+
+// Store a value into a bitfield. `ptr` points to the start of the
+// storage unit byte. Performs read-modify-write.
+static void bf_store(Member *mem, LLVMValueRef ptr, LLVMValueRef val) {
+  LLVMValueRef unit = bf_load_unit(mem, ptr, false);
+  bf_store_unit(mem, ptr, unit, val, false);
 }
 
 static LLVMValueRef gen_addr(Node *node) {
@@ -1243,14 +1272,62 @@ static LLVMValueRef build_bitcast_to_integer_type(Type *ty, LLVMValueRef v) {
   return v;
 }
 
-// ({
-//   do {
-//    new = *ptr <op> rhs;
-//   } while (!cas(ptr, old, new));
-//   new;
-// })
-static LLVMValueRef build_sa_atomic_rmw(LLVMOpcode kind, Type *ty,
-                                        LLVMValueRef ptr, LLVMValueRef rhs) {
+static LLVMOpcode sa_op_code(Node *node) {
+  Type *ty = node->compute_ty;
+  bool fp = is_flonum(ty);
+  bool uns = is_unsigned(ty);
+  switch (node->kind) {
+  case ND_SA_ADD:
+    return fp ? LLVMFAdd : LLVMAdd;
+  case ND_SA_SUB:
+    return fp ? LLVMFSub : LLVMSub;
+  case ND_SA_MUL:
+    return fp ? LLVMFMul : LLVMMul;
+  case ND_SA_DIV:
+    return fp ? LLVMFDiv : uns ? LLVMUDiv : LLVMSDiv;
+  case ND_SA_MOD:
+    return uns ? LLVMURem : LLVMSRem;
+  case ND_SA_BITAND:
+    return LLVMAnd;
+  case ND_SA_BITOR:
+    return LLVMOr;
+  case ND_SA_BITXOR:
+    return LLVMXor;
+  case ND_SA_SHL:
+    return LLVMShl;
+  case ND_SA_SHR:
+    return uns ? LLVMLShr : LLVMAShr;
+  default:
+    unreachable();
+  }
+}
+
+// Direct atomicrmw needs matching storage/compute LLVM types and only works
+// for the ops LLVM provides atomically.
+static bool can_use_atomic_rmw(Node *node) {
+  if (type_convert(node->ty) != type_convert(node->compute_ty))
+    return false;
+  bool fp = is_flonum(node->compute_ty);
+  switch (node->kind) {
+  case ND_SA_ADD:
+  case ND_SA_SUB:
+    return true;
+  case ND_SA_BITAND:
+  case ND_SA_BITOR:
+  case ND_SA_BITXOR:
+    return !fp;
+  default:
+    return false;
+  }
+}
+
+// Evaluate the address and rhs once. Each retry recomputes the stored
+// value from the latest atomic load.
+static LLVMValueRef build_sa_atomic_rmw(Node *node, LLVMValueRef ptr,
+                                        LLVMValueRef rhs) {
+  Type *store_ty = node->ty;
+  Type *compute_ty = node->compute_ty;
+  LLVMOpcode op = sa_op_code(node);
 
   new_block("atomic_rmw");
   LLVMBasicBlockRef bb_body = LLVMAppendBasicBlockInContext(C, F, "armw_body");
@@ -1259,23 +1336,26 @@ static LLVMValueRef build_sa_atomic_rmw(LLVMOpcode kind, Type *ty,
       LLVMAppendBasicBlockInContext(C, F, "armw_merge");
   llvm_build_terminator_br(bb_body);
   LLVMPositionBuilderAtEnd(B, bb_body);
-  // new = *ptr <op> rhs;
-  LLVMValueRef old_v = load(ty, ptr);
-  LLVMValueRef new_v = LLVMBuildBinOp(B, kind, old_v, rhs, "armw_op");
+  LLVMValueRef old_storage = load(node->lhs->ty, ptr);
+  LLVMValueRef old_v = cast(old_storage, store_ty, compute_ty, node->tok);
+  LLVMValueRef new_v = LLVMBuildBinOp(B, op, old_v, rhs, "armw_op");
+  LLVMValueRef new_storage = cast(new_v, compute_ty, store_ty, node->tok);
   llvm_build_terminator_br(bb_cond);
   LLVMPositionBuilderAtEnd(B, bb_cond);
   // bitcast to integer if it is non integer family
   // because LLVM doesn't support fp type rmw operation
-  LLVMValueRef old_bits = build_bitcast_to_integer_type(ty, old_v);
-  LLVMValueRef new_bits = build_bitcast_to_integer_type(ty, new_v);
+  LLVMValueRef old_bits = build_bitcast_to_integer_type(store_ty, old_storage);
+  LLVMValueRef new_bits = build_bitcast_to_integer_type(store_ty, new_storage);
   LLVMValueRef cas_result = LLVMBuildAtomicCmpXchg(
       B, ptr, old_bits, new_bits, LLVMAtomicOrderingSequentiallyConsistent,
       LLVMAtomicOrderingSequentiallyConsistent, false);
+  if (unwrap_atomic(node->lhs->ty)->quals & QUAL_VOLATILE)
+    LLVMSetVolatile(cas_result, true);
   LLVMValueRef cond =
       LLVMBuildExtractValue(B, cas_result, 1, "armw_cas_result");
   LLVMBuildCondBr(B, cond, bb_merge, bb_body);
   LLVMPositionBuilderAtEnd(B, bb_merge);
-  return new_v;
+  return new_storage;
 }
 
 static LLVMValueRef llvm_const_one(Type *ty) {
@@ -1611,376 +1691,112 @@ static LLVMValueRef gen_expr_cmp(Node *node) {
                        "logic_result_zext");
 }
 
-static LLVMValueRef gen_expr_sa_ptr_add(Node *node) {
+static LLVMValueRef gen_expr_sa_ptr(Node *node, LLVMValueRef ptr) {
   Type *lhs_ty = node->lhs->ty;
-  Type *pointee = type_base(lhs_ty);
-  LLVMValueRef ptr = gen_addr(node->lhs);
-  LLVMValueRef rhs = gen_ptr_index(node->rhs);
+  Type *pointee = type_base(node->compute_ty);
+  bool sub = node->kind == ND_SA_SUB;
+  LLVMValueRef idx = gen_ptr_index(node->rhs);
+
   if (is_atomic_type(lhs_ty)) {
-    rhs = LLVMBuildMul(
-        B, rhs,
-        LLVMConstInt(LLVMInt64TypeInContext(C), type_size(pointee), false),
-        "sa_atomic_ptr_bytes");
-    LLVMValueRef old_v =
-        LLVMBuildAtomicRMW(B, LLVMAtomicRMWBinOpAdd, ptr, rhs,
+    LLVMValueRef step = gen_ptr_elem_size(pointee);
+    LLVMValueRef delta = LLVMBuildMul(B, idx, step, "sa_atomic_ptr_bytes");
+    if (sub)
+      delta = LLVMBuildNeg(B, delta, "sa_atomic_ptr_neg");
+    LLVMValueRef old =
+        LLVMBuildAtomicRMW(B, LLVMAtomicRMWBinOpAdd, ptr, delta,
                            LLVMAtomicOrderingSequentiallyConsistent, false);
-    LLVMValueRef new_v = LLVMBuildAdd(B, old_v, rhs, "sa_atomic_ptr_new");
-    return LLVMBuildIntToPtr(B, new_v, LLVMPointerTypeInContext(C, 0),
+    if (unwrap_atomic(node->lhs->ty)->quals & QUAL_VOLATILE)
+      LLVMSetVolatile(old, true);
+    LLVMValueRef new_int = LLVMBuildAdd(B, old, delta, "sa_atomic_ptr_new");
+    return LLVMBuildIntToPtr(B, new_int, LLVMPointerTypeInContext(C, 0),
                              "sa_atomic_ptr");
   }
-  LLVMValueRef val = load(lhs_ty, ptr);
+
+  LLVMValueRef old = load(lhs_ty, ptr);
+  LLVMValueRef new_ptr;
   if (unwrap_atomic(pointee)->kind == TY_VLA) {
     LLVMValueRef step = gen_ptr_elem_size(pointee);
-    LLVMValueRef bytes = LLVMBuildMul(B, rhs, step, "sa_vla_add_bytes");
-    LLVMValueRef tmp_v = LLVMBuildGEP2(B, LLVMInt8TypeInContext(C), val, &bytes,
-                                       1, "sa_vla_ptr_add");
-    store(lhs_ty, ptr, tmp_v);
-    return load(node->ty, ptr);
+    LLVMValueRef bytes = LLVMBuildMul(B, idx, step, "sa_vla_bytes");
+    if (sub)
+      bytes = LLVMBuildNeg(B, bytes, "sa_vla_neg");
+    new_ptr = LLVMBuildGEP2(B, LLVMInt8TypeInContext(C), old, &bytes, 1,
+                            "sa_vla_ptr");
+  } else {
+    if (sub)
+      idx = LLVMBuildNeg(B, idx, "sa_ptr_neg");
+    new_ptr =
+        LLVMBuildGEP2(B, ptr_gep_elem_type(pointee), old, &idx, 1, "sa_ptr");
   }
-  LLVMValueRef tmp_v =
-      LLVMBuildGEP2(B, ptr_gep_elem_type(pointee), val, &rhs, 1, "sa_ptr_add");
-  store(lhs_ty, ptr, tmp_v);
-  return load(node->ty, ptr);
+  store(lhs_ty, ptr, new_ptr);
+  return new_ptr;
 }
 
-static LLVMValueRef gen_expr_sa_ptr_sub(Node *node) {
+static LLVMValueRef gen_expr_sa(Node *node) {
   Type *lhs_ty = node->lhs->ty;
-  Type *pointee = type_base(lhs_ty);
+  Type *store_ty = node->ty;
+  Type *compute_ty = node->compute_ty;
   LLVMValueRef ptr = gen_addr(node->lhs);
-  LLVMValueRef rhs = gen_ptr_index(node->rhs);
+
+  if ((node->kind == ND_SA_ADD || node->kind == ND_SA_SUB) &&
+      is_pointer_type(compute_ty))
+    return gen_expr_sa_ptr(node, ptr);
+
+  LLVMValueRef rhs = gen_expr(node->rhs);
+  if (node->kind == ND_SA_SHL || node->kind == ND_SA_SHR)
+    // Align the promoted shift count to the left operand width in IR.
+    rhs = cast(rhs, node->rhs->ty, compute_ty, node->tok);
+
+  if (node->lhs->kind == ND_MEMBER && node->lhs->member->is_bitfield) {
+    Member *mem = node->lhs->member;
+    bool is_vol = unwrap_atomic(lhs_ty)->quals & QUAL_VOLATILE;
+    LLVMValueRef unit = bf_load_unit(mem, ptr, is_vol);
+    LLVMValueRef old =
+        cast(bf_extract(mem, unit), lhs_ty, compute_ty, node->tok);
+    LLVMValueRef new_v = LLVMBuildBinOp(B, sa_op_code(node), old, rhs, "sa");
+    LLVMValueRef result = cast(new_v, compute_ty, store_ty, node->tok);
+    LLVMValueRef stored = bf_store_unit(mem, ptr, unit, result, is_vol);
+    return bf_extract(mem, stored);
+  }
+
   if (is_atomic_type(lhs_ty)) {
-    rhs = LLVMBuildMul(
-        B, rhs,
-        LLVMConstInt(LLVMInt64TypeInContext(C), type_size(pointee), false),
-        "sa_atomic_ptr_bytes");
-    rhs = LLVMBuildNeg(B, rhs, "sa_atomic_ptr_neg");
-    LLVMValueRef old_v =
-        LLVMBuildAtomicRMW(B, LLVMAtomicRMWBinOpAdd, ptr, rhs,
-                           LLVMAtomicOrderingSequentiallyConsistent, false);
-    LLVMValueRef new_v = LLVMBuildAdd(B, old_v, rhs, "sa_atomic_ptr_new");
-    return LLVMBuildIntToPtr(B, new_v, LLVMPointerTypeInContext(C, 0),
-                             "sa_atomic_ptr");
-  }
-  LLVMValueRef val = load(lhs_ty, ptr);
-  if (unwrap_atomic(pointee)->kind == TY_VLA) {
-    LLVMValueRef step = gen_ptr_elem_size(pointee);
-    LLVMValueRef bytes = LLVMBuildMul(B, rhs, step, "sa_vla_sub_bytes");
-    LLVMValueRef neg = LLVMBuildNeg(B, bytes, "sa_vla_sub_neg");
-    LLVMValueRef tmp_v = LLVMBuildGEP2(B, LLVMInt8TypeInContext(C), val, &neg,
-                                       1, "sa_vla_ptr_sub");
-    store(lhs_ty, ptr, tmp_v);
-    return load(node->ty, ptr);
-  }
-  LLVMValueRef neg = LLVMBuildNeg(B, rhs, "sa_ptr_sub_neg");
-  LLVMValueRef tmp_v =
-      LLVMBuildGEP2(B, ptr_gep_elem_type(pointee), val, &neg, 1, "sa_ptr_sub");
-  store(lhs_ty, ptr, tmp_v);
-  return load(node->ty, ptr);
-}
-
-static LLVMValueRef gen_expr_sa_add(Node *node) {
-  if (type_base(node->lhs->ty)) {
-    return gen_expr_sa_ptr_add(node);
-  }
-  LLVMValueRef ptr = gen_addr(node->lhs);
-  LLVMValueRef rhs = gen_expr(node->rhs);
-
-  if (node->lhs->kind == ND_MEMBER && node->lhs->member->is_bitfield) {
-    LLVMValueRef old = bf_load(node->lhs->member, ptr);
-    LLVMValueRef new_val = is_flonum(node->lhs->ty)
-                               ? LLVMBuildFAdd(B, old, rhs, "")
-                               : LLVMBuildAdd(B, old, rhs, "");
-    bf_store(node->lhs->member, ptr, new_val);
-    return bf_load(node->lhs->member, ptr);
-  }
-
-  if (is_atomic_type(node->lhs->ty)) {
-    LLVMValueRef result_v = NULL;
-    if (is_flonum(node->lhs->ty)) {
-      LLVMValueRef old_v =
-          LLVMBuildAtomicRMW(B, LLVMAtomicRMWBinOpFAdd, ptr, rhs,
-                             LLVMAtomicOrderingSequentiallyConsistent, false);
-      result_v = LLVMBuildFAdd(B, old_v, rhs, "sa_add_atom_ret_val_fadd");
-    } else {
-      LLVMValueRef old_v =
-          LLVMBuildAtomicRMW(B, LLVMAtomicRMWBinOpAdd, ptr, rhs,
-                             LLVMAtomicOrderingSequentiallyConsistent, false);
-      result_v = LLVMBuildAdd(B, old_v, rhs, "sa_add_atom_ret_val_add");
+    if (can_use_atomic_rmw(node)) {
+      LLVMAtomicRMWBinOp aop;
+      switch (node->kind) {
+      case ND_SA_ADD:
+        aop = is_flonum(compute_ty) ? LLVMAtomicRMWBinOpFAdd
+                                    : LLVMAtomicRMWBinOpAdd;
+        break;
+      case ND_SA_SUB:
+        aop = is_flonum(compute_ty) ? LLVMAtomicRMWBinOpFSub
+                                    : LLVMAtomicRMWBinOpSub;
+        break;
+      case ND_SA_BITAND:
+        aop = LLVMAtomicRMWBinOpAnd;
+        break;
+      case ND_SA_BITOR:
+        aop = LLVMAtomicRMWBinOpOr;
+        break;
+      default:
+        aop = LLVMAtomicRMWBinOpXor;
+        break;
+      }
+      LLVMValueRef old = LLVMBuildAtomicRMW(
+          B, aop, ptr, rhs, LLVMAtomicOrderingSequentiallyConsistent, false);
+      if (unwrap_atomic(node->lhs->ty)->quals & QUAL_VOLATILE)
+        LLVMSetVolatile(old, true);
+      LLVMValueRef new_v =
+          LLVMBuildBinOp(B, sa_op_code(node), old, rhs, "sa_atomic");
+      return cast(new_v, compute_ty, store_ty, node->tok);
     }
-    return result_v;
+    return build_sa_atomic_rmw(node, ptr, rhs);
   }
 
-  LLVMValueRef result_v = NULL;
-  if (is_flonum(node->lhs->ty)) {
-    result_v = LLVMBuildFAdd(B, load(node->lhs->ty, ptr), rhs, "sa_fadd");
-  } else {
-    result_v = LLVMBuildAdd(B, load(node->lhs->ty, ptr), rhs, "sa_add");
-  }
-  store(node->lhs->ty, ptr, result_v);
-  return load(node->ty, ptr);
-}
-
-static LLVMValueRef gen_expr_sa_sub(Node *node) {
-  if (type_base(node->lhs->ty)) {
-    return gen_expr_sa_ptr_sub(node);
-  }
-  LLVMValueRef ptr = gen_addr(node->lhs);
-  LLVMValueRef rhs = gen_expr(node->rhs);
-
-  if (node->lhs->kind == ND_MEMBER && node->lhs->member->is_bitfield) {
-    LLVMValueRef old = bf_load(node->lhs->member, ptr);
-    LLVMValueRef new_val = is_flonum(node->lhs->ty)
-                               ? LLVMBuildFSub(B, old, rhs, "")
-                               : LLVMBuildSub(B, old, rhs, "");
-    bf_store(node->lhs->member, ptr, new_val);
-    return bf_load(node->lhs->member, ptr);
-  }
-
-  if (is_atomic_type(node->lhs->ty)) {
-    LLVMValueRef result_v = NULL;
-    if (is_flonum(node->lhs->ty)) {
-      LLVMValueRef old_v =
-          LLVMBuildAtomicRMW(B, LLVMAtomicRMWBinOpFSub, ptr, rhs,
-                             LLVMAtomicOrderingSequentiallyConsistent, false);
-      result_v = LLVMBuildFSub(B, old_v, rhs, "sa_sub_atom_ret_val_fsub");
-    } else {
-      LLVMValueRef old_v =
-          LLVMBuildAtomicRMW(B, LLVMAtomicRMWBinOpSub, ptr, rhs,
-                             LLVMAtomicOrderingSequentiallyConsistent, false);
-      result_v = LLVMBuildSub(B, old_v, rhs, "sa_sub_atom_ret_val_sub");
-    }
-    return result_v;
-  }
-
-  LLVMValueRef tmp_v = NULL;
-  if (is_flonum(node->lhs->ty)) {
-    tmp_v = LLVMBuildFSub(B, load(node->lhs->ty, ptr), rhs, "sa_fsub");
-  } else {
-    tmp_v = LLVMBuildSub(B, load(node->lhs->ty, ptr), rhs, "sa_sub");
-  }
-  store(node->lhs->ty, ptr, tmp_v);
-  return load(node->ty, ptr);
-}
-
-static LLVMValueRef gen_expr_sa_mul(Node *node) {
-  LLVMValueRef ptr = gen_addr(node->lhs);
-  LLVMValueRef rhs = gen_expr(node->rhs);
-
-  if (node->lhs->kind == ND_MEMBER && node->lhs->member->is_bitfield) {
-    LLVMValueRef old = bf_load(node->lhs->member, ptr);
-    LLVMValueRef new_val = is_flonum(node->lhs->ty)
-                               ? LLVMBuildFMul(B, old, rhs, "")
-                               : LLVMBuildMul(B, old, rhs, "");
-    bf_store(node->lhs->member, ptr, new_val);
-    return bf_load(node->lhs->member, ptr);
-  }
-
-  if (is_atomic_type(node->lhs->ty)) {
-    if (is_flonum(node->lhs->ty)) {
-      return build_sa_atomic_rmw(LLVMFMul, node->lhs->ty, ptr, rhs);
-    } else {
-      return build_sa_atomic_rmw(LLVMMul, node->lhs->ty, ptr, rhs);
-    }
-  }
-  LLVMValueRef tmp_v = NULL;
-  if (is_flonum(node->lhs->ty)) {
-    tmp_v = LLVMBuildFMul(B, load(node->lhs->ty, ptr), rhs, "sa_fmul");
-  } else {
-    tmp_v = LLVMBuildMul(B, load(node->lhs->ty, ptr), rhs, "sa_mul");
-  }
-  store(node->lhs->ty, ptr, tmp_v);
-  return load(node->ty, ptr);
-}
-
-static LLVMValueRef gen_expr_sa_div(Node *node) {
-  LLVMValueRef ptr = gen_addr(node->lhs);
-  LLVMValueRef rhs = gen_expr(node->rhs);
-
-  if (node->lhs->kind == ND_MEMBER && node->lhs->member->is_bitfield) {
-    LLVMValueRef old = bf_load(node->lhs->member, ptr);
-    LLVMValueRef new_val;
-    if (is_flonum(node->lhs->ty))
-      new_val = LLVMBuildFDiv(B, old, rhs, "");
-    else if (is_unsigned(node->lhs->ty))
-      new_val = LLVMBuildUDiv(B, old, rhs, "");
-    else
-      new_val = LLVMBuildSDiv(B, old, rhs, "");
-    bf_store(node->lhs->member, ptr, new_val);
-    return bf_load(node->lhs->member, ptr);
-  }
-
-  if (is_atomic_type(node->lhs->ty)) {
-    if (is_flonum(node->lhs->ty)) {
-      return build_sa_atomic_rmw(LLVMFDiv, node->lhs->ty, ptr, rhs);
-    } else if (is_unsigned(node->lhs->ty)) {
-      return build_sa_atomic_rmw(LLVMUDiv, node->lhs->ty, ptr, rhs);
-    } else {
-      return build_sa_atomic_rmw(LLVMSDiv, node->lhs->ty, ptr, rhs);
-    }
-  }
-  LLVMValueRef tmp_v = NULL;
-  if (is_flonum(node->lhs->ty)) {
-    tmp_v = LLVMBuildFDiv(B, load(node->lhs->ty, ptr), rhs, "sa_fdiv");
-  } else if (is_unsigned(node->lhs->ty)) {
-    tmp_v = LLVMBuildUDiv(B, load(node->lhs->ty, ptr), rhs, "sa_udiv");
-  } else {
-    tmp_v = LLVMBuildSDiv(B, load(node->lhs->ty, ptr), rhs, "sa_sdiv");
-  }
-  store(node->lhs->ty, ptr, tmp_v);
-  return load(node->ty, ptr);
-}
-
-static LLVMValueRef gen_expr_sa_mod(Node *node) {
-  LLVMValueRef ptr = gen_addr(node->lhs);
-  LLVMValueRef rhs = gen_expr(node->rhs);
-
-  if (node->lhs->kind == ND_MEMBER && node->lhs->member->is_bitfield) {
-    LLVMValueRef old = bf_load(node->lhs->member, ptr);
-    LLVMValueRef new_val = is_unsigned(node->lhs->ty)
-                               ? LLVMBuildURem(B, old, rhs, "")
-                               : LLVMBuildSRem(B, old, rhs, "");
-    bf_store(node->lhs->member, ptr, new_val);
-    return bf_load(node->lhs->member, ptr);
-  }
-
-  if (is_atomic_type(node->lhs->ty)) {
-    if (is_unsigned(node->lhs->ty)) {
-      return build_sa_atomic_rmw(LLVMURem, node->lhs->ty, ptr, rhs);
-    } else {
-      return build_sa_atomic_rmw(LLVMSRem, node->lhs->ty, ptr, rhs);
-    }
-  }
-  LLVMValueRef tmp_v = NULL;
-  if (is_unsigned(node->lhs->ty)) {
-    tmp_v = LLVMBuildURem(B, load(node->lhs->ty, ptr), rhs, "sa_urem");
-  } else {
-    tmp_v = LLVMBuildSRem(B, load(node->lhs->ty, ptr), rhs, "sa_srem");
-  }
-  store(node->lhs->ty, ptr, tmp_v);
-  return load(node->ty, ptr);
-}
-
-static LLVMValueRef gen_expr_sa_bitand(Node *node) {
-  LLVMValueRef ptr = gen_addr(node->lhs);
-  LLVMValueRef rhs = gen_expr(node->rhs);
-
-  if (node->lhs->kind == ND_MEMBER && node->lhs->member->is_bitfield) {
-    LLVMValueRef old = bf_load(node->lhs->member, ptr);
-    LLVMValueRef new_val = LLVMBuildAnd(B, old, rhs, "");
-    bf_store(node->lhs->member, ptr, new_val);
-    return bf_load(node->lhs->member, ptr);
-  }
-
-  if (is_atomic_type(node->lhs->ty)) {
-    LLVMValueRef old_v =
-        LLVMBuildAtomicRMW(B, LLVMAtomicRMWBinOpAnd, ptr, rhs,
-                           LLVMAtomicOrderingSequentiallyConsistent, false);
-    return LLVMBuildAnd(B, old_v, rhs, "sa_bitand_atom_ret_val");
-  }
-
-  LLVMValueRef tmp_v =
-      LLVMBuildAnd(B, load(node->lhs->ty, ptr), rhs, "sa_bitand");
-  store(node->lhs->ty, ptr, tmp_v);
-  return load(node->ty, ptr);
-}
-
-static LLVMValueRef gen_expr_sa_bitor(Node *node) {
-  LLVMValueRef ptr = gen_addr(node->lhs);
-  LLVMValueRef rhs = gen_expr(node->rhs);
-
-  if (node->lhs->kind == ND_MEMBER && node->lhs->member->is_bitfield) {
-    LLVMValueRef old = bf_load(node->lhs->member, ptr);
-    LLVMValueRef new_val = LLVMBuildOr(B, old, rhs, "");
-    bf_store(node->lhs->member, ptr, new_val);
-    return bf_load(node->lhs->member, ptr);
-  }
-
-  if (is_atomic_type(node->lhs->ty)) {
-    LLVMValueRef old_v =
-        LLVMBuildAtomicRMW(B, LLVMAtomicRMWBinOpOr, ptr, rhs,
-                           LLVMAtomicOrderingSequentiallyConsistent, false);
-    return LLVMBuildOr(B, old_v, rhs, "sa_bitor_atom_ret_val");
-  }
-
-  LLVMValueRef tmp_v =
-      LLVMBuildOr(B, load(node->lhs->ty, ptr), rhs, "sa_bitor");
-  store(node->lhs->ty, ptr, tmp_v);
-  return load(node->ty, ptr);
-}
-
-static LLVMValueRef gen_expr_sa_bitxor(Node *node) {
-  LLVMValueRef ptr = gen_addr(node->lhs);
-  LLVMValueRef rhs = gen_expr(node->rhs);
-
-  if (node->lhs->kind == ND_MEMBER && node->lhs->member->is_bitfield) {
-    LLVMValueRef old = bf_load(node->lhs->member, ptr);
-    LLVMValueRef new_val = LLVMBuildXor(B, old, rhs, "");
-    bf_store(node->lhs->member, ptr, new_val);
-    return bf_load(node->lhs->member, ptr);
-  }
-
-  if (is_atomic_type(node->lhs->ty)) {
-    LLVMValueRef old_v =
-        LLVMBuildAtomicRMW(B, LLVMAtomicRMWBinOpXor, ptr, rhs,
-                           LLVMAtomicOrderingSequentiallyConsistent, false);
-    return LLVMBuildXor(B, old_v, rhs, "sa_bitxor_atom_ret_val");
-  }
-
-  LLVMValueRef tmp_v =
-      LLVMBuildXor(B, load(node->lhs->ty, ptr), rhs, "sa_bitxor");
-  store(node->lhs->ty, ptr, tmp_v);
-  return load(node->ty, ptr);
-}
-
-static LLVMValueRef gen_expr_sa_shl(Node *node) {
-  LLVMValueRef ptr = gen_addr(node->lhs);
-  LLVMValueRef rhs = gen_expr(node->rhs);
-  rhs = cast(rhs, node->rhs->ty, node->lhs->ty, node->tok);
-
-  if (node->lhs->kind == ND_MEMBER && node->lhs->member->is_bitfield) {
-    LLVMValueRef old = bf_load(node->lhs->member, ptr);
-    LLVMValueRef new_val = LLVMBuildShl(B, old, rhs, "");
-    bf_store(node->lhs->member, ptr, new_val);
-    return bf_load(node->lhs->member, ptr);
-  }
-
-  if (is_atomic_type(node->lhs->ty)) {
-    return build_sa_atomic_rmw(LLVMShl, node->lhs->ty, ptr, rhs);
-  }
-  LLVMValueRef tmp_v = LLVMBuildShl(B, load(node->lhs->ty, ptr), rhs, "sa_shl");
-  store(node->lhs->ty, ptr, tmp_v);
-  return load(node->ty, ptr);
-}
-
-static LLVMValueRef gen_expr_sa_shr(Node *node) {
-  LLVMValueRef ptr = gen_addr(node->lhs);
-  LLVMValueRef rhs = gen_expr(node->rhs);
-  rhs = cast(rhs, node->lhs->ty, node->rhs->ty, node->tok);
-
-  if (node->lhs->kind == ND_MEMBER && node->lhs->member->is_bitfield) {
-    LLVMValueRef old = bf_load(node->lhs->member, ptr);
-    LLVMValueRef new_val = is_unsigned(node->lhs->ty)
-                               ? LLVMBuildLShr(B, old, rhs, "")
-                               : LLVMBuildAShr(B, old, rhs, "");
-    bf_store(node->lhs->member, ptr, new_val);
-    return bf_load(node->lhs->member, ptr);
-  }
-
-  if (is_atomic_type(node->lhs->ty)) {
-    if (is_unsigned(node->lhs->ty)) {
-      return build_sa_atomic_rmw(LLVMLShr, node->lhs->ty, ptr, rhs);
-    } else {
-      return build_sa_atomic_rmw(LLVMAShr, node->lhs->ty, ptr, rhs);
-    }
-  }
-  LLVMValueRef tmp_v = NULL;
-  if (is_unsigned(node->lhs->ty)) {
-    tmp_v = LLVMBuildLShr(B, load(node->lhs->ty, ptr), rhs, "sa_lshr");
-  } else {
-    tmp_v = LLVMBuildAShr(B, load(node->lhs->ty, ptr), rhs, "sa_ashr");
-  }
-  store(node->lhs->ty, ptr, tmp_v);
-  return load(node->ty, ptr);
+  LLVMValueRef old = load(lhs_ty, ptr);
+  LLVMValueRef old_v = cast(old, lhs_ty, compute_ty, node->tok);
+  LLVMValueRef new_v = LLVMBuildBinOp(B, sa_op_code(node), old_v, rhs, "sa");
+  LLVMValueRef result = cast(new_v, compute_ty, store_ty, node->tok);
+  store(lhs_ty, ptr, result);
+  return result;
 }
 
 static LLVMValueRef gen_expr_num(Node *node) {
@@ -2262,41 +2078,23 @@ static LLVMValueRef gen_expr(Node *node) {
   case ND_SHR: {
     return gen_expr_shr(node);
   }
-  case ND_SA_ADD: {
-    return gen_expr_sa_add(node);
+  case ND_SA_ADD:
+  case ND_SA_SUB:
+  case ND_SA_MUL:
+  case ND_SA_DIV:
+  case ND_SA_MOD:
+  case ND_SA_BITAND:
+  case ND_SA_BITOR:
+  case ND_SA_BITXOR:
+  case ND_SA_SHL:
+  case ND_SA_SHR: {
+    return gen_expr_sa(node);
   }
   case ND_POST_INC: {
     return gen_expr_post_inc_dec(node, true);
   }
   case ND_POST_DEC: {
     return gen_expr_post_inc_dec(node, false);
-  }
-  case ND_SA_SUB: {
-    return gen_expr_sa_sub(node);
-  }
-  case ND_SA_MUL: {
-    return gen_expr_sa_mul(node);
-  }
-  case ND_SA_DIV: {
-    return gen_expr_sa_div(node);
-  }
-  case ND_SA_MOD: {
-    return gen_expr_sa_mod(node);
-  }
-  case ND_SA_BITAND: {
-    return gen_expr_sa_bitand(node);
-  }
-  case ND_SA_BITOR: {
-    return gen_expr_sa_bitor(node);
-  }
-  case ND_SA_BITXOR: {
-    return gen_expr_sa_bitxor(node);
-  }
-  case ND_SA_SHL: {
-    return gen_expr_sa_shl(node);
-  }
-  case ND_SA_SHR: {
-    return gen_expr_sa_shr(node);
   }
   case ND_VA_START: {
     llvm_va_start(gen_expr(node->lhs));

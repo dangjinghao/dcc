@@ -315,6 +315,9 @@ static char *node_label(Node *n) {
     label = format("%s %s", label, ValueCategory_string[n->category]);
   if (n->kind == ND_CAST)
     label = format("%s %s", label, CastKind_string[n->cast_kind]);
+  if (n->compute_ty)
+    label =
+        format("%s compute=%s", label, TypeKind_string[n->compute_ty->kind]);
   return label;
 }
 

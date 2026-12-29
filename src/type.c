@@ -119,13 +119,6 @@ bool is_flonum(Type *ty) {
 }
 
 bool is_numeric(Type *ty) { return is_integer(ty) || is_flonum(ty); }
-static bool is_arithmetic(Type *ty) { return is_numeric(ty); }
-static bool is_scalar(Type *ty) {
-  if (is_arithmetic(ty))
-    return true;
-  ty = unwrap_atomic(ty);
-  return ty && ty->kind == TY_PTR;
-}
 
 bool is_agg_type(Type *ty) {
   ty = unwrap_atomic(ty);
@@ -694,54 +687,6 @@ bool is_pointer_type(Type *ty) {
   return ty && ty->kind == TY_PTR;
 }
 
-static int type_top_cvr(Type *ty) {
-  while (ty->kind == TY_ATOMIC || ty->kind == TY_ARRAY || ty->kind == TY_VLA) {
-    if (ty->kind == TY_ATOMIC)
-      ty = ty->atomic.value;
-    else if (ty->kind == TY_ARRAY)
-      ty = ty->array.elem;
-    else
-      ty = ty->vla.elem;
-  }
-  return ty->quals;
-}
-
-static Type *strip_top_cvr(Type *ty) {
-  switch (ty->kind) {
-  case TY_ATOMIC: {
-    Type *value = strip_top_cvr(ty->atomic.value);
-    if (value == ty->atomic.value)
-      return ty;
-    Type *ret = copy_type(ty);
-    ret->atomic.value = value;
-    return ret;
-  }
-  case TY_ARRAY: {
-    Type *elem = strip_top_cvr(ty->array.elem);
-    if (elem == ty->array.elem)
-      return ty;
-    Type *ret = copy_type(ty);
-    ret->array.elem = elem;
-    return ret;
-  }
-  case TY_VLA: {
-    Type *elem = strip_top_cvr(ty->vla.elem);
-    if (elem == ty->vla.elem)
-      return ty;
-    Type *ret = copy_type(ty);
-    ret->vla.elem = elem;
-    return ret;
-  }
-  default:
-    break;
-  }
-  if (!ty->quals)
-    return ty;
-  Type *ret = copy_type(ty);
-  ret->quals = 0;
-  return ret;
-}
-
 static void add_type2(Node *node) {
   if (!node || node->ty)
     return;
@@ -803,22 +748,7 @@ static void add_type2(Node *node) {
   case ND_SA_BITXOR:
   case ND_SA_SHL:
   case ND_SA_SHR:
-    sema_modifiable_lvalue(node->lhs);
-    if ((node->kind == ND_SA_ADD || node->kind == ND_SA_SUB) &&
-        sema_pointer_assign(node))
-      return;
-    if (unwrap_atomic(node->rhs->ty)->kind == TY_VOID)
-      error_tok(node->tok,
-                "incompatible assignment: assign variable with incomplete "
-                "type: void");
-    // For struct assignment, we should eventually check type
-    // compatibility and insert memcpy. For now we leave the cast insertion only
-    // for non-struct types.
-    if (unwrap_atomic(node->lhs->ty)->kind != TY_STRUCT)
-      node->rhs = new_cast(node->rhs, node->lhs->ty);
-    else
-      node->rhs = sema_value(node->rhs);
-    node->ty = node->lhs->ty;
+    sema_compound_assign(node);
     return;
   // compare binary operation (always return int)
   case ND_EQ:
@@ -839,77 +769,9 @@ static void add_type2(Node *node) {
   case ND_VLA_PTR:
     node->ty = node->var->ty;
     return;
-  case ND_COND: {
-    node->cond = sema_value(node->cond);
-    node->then = sema_value(node->then);
-    node->_else = sema_value(node->_else);
-    // C11 6.5.15p2: the first operand shall have scalar type
-    if (!is_scalar(node->cond->ty))
-      error_tok(node->cond->tok, "used %s type where scalar is required",
-                node->cond->ty->kind == TY_STRUCT  ? "struct"
-                : node->cond->ty->kind == TY_UNION ? "union"
-                : node->cond->ty->kind == TY_ARRAY ? "array"
-                                                   : "aggregate");
-
-    // C11 6.5.15p5: both void -> void.  Accept one-sided void as a
-    // practical extension (void expression can appear on either branch
-    // with a non-void counterpart; result is void).
-    if (unwrap_atomic(node->then->ty)->kind == TY_VOID ||
-        unwrap_atomic(node->_else->ty)->kind == TY_VOID) {
-      node->ty = ty_void;
-    }
-    // C11 6.5.15p5: both struct or union of the same type
-    else if (is_agg_type(node->then->ty) &&
-             is_same_type(node->then->ty, node->_else->ty)) {
-      node->ty = node->then->ty;
-    }
-    // C11 6.5.15p6: one operand is a pointer, the other is a null pointer
-    // constant. Only applies when the other operand is actually a pointer.
-    else if (is_null_pointer_constant(node->_else) &&
-             is_pointer_type(node->then->ty)) {
-      node->_else = new_cast(node->_else, node->then->ty);
-      node->ty = node->then->ty;
-    } else if (is_null_pointer_constant(node->then) &&
-               is_pointer_type(node->_else->ty)) {
-      node->then = new_cast(node->then, node->_else->ty);
-      node->ty = node->_else->ty;
-    }
-    // C11 6.5.15p6: both operands are pointers
-    else if (is_pointer_type(node->then->ty) &&
-             is_pointer_type(node->_else->ty)) {
-      Type *t_base = unwrap_atomic(node->then->ty)->ptr.base;
-      Type *e_base = unwrap_atomic(node->_else->ty)->ptr.base;
-      bool t_void = unwrap_atomic(t_base)->kind == TY_VOID;
-      bool e_void = unwrap_atomic(e_base)->kind == TY_VOID;
-      int quals = type_top_cvr(t_base) | type_top_cvr(e_base);
-
-      if (t_void || e_void) {
-        // One is void* -> result is void* with merged qualifiers.
-        node->ty = pointer_to(qualify_type(ty_void, quals));
-      } else {
-        Type *composite =
-            composite_type(strip_top_cvr(t_base), strip_top_cvr(e_base));
-        if (!composite)
-          error_tok(node->tok,
-                    "incompatible pointer types in conditional expression");
-        node->ty = pointer_to(qualify_type(composite, quals));
-      }
-    }
-    // C11 6.5.15p6: neither arithmetic, struct, void, pointer, nor NULL
-    else if (is_pointer_type(node->then->ty) ||
-             is_pointer_type(node->_else->ty)) {
-      error_tok(node->tok,
-                "pointer/integer type mismatch in conditional expression");
-    }
-    // C11 6.5.15p5: both have arithmetic type -> usual arithmetic conversions
-    else if (is_arithmetic(node->then->ty) && is_arithmetic(node->_else->ty)) {
-      node->ty = sema_usual_arith_conv(&node->then, &node->_else);
-    } else {
-      // Constraint violation: incompatible or unsupported type combination.
-      error_tok(node->tok, "incompatible types in conditional expression");
-    }
+  case ND_COND:
+    sema_cond(node);
     return;
-  }
   case ND_COMMA:
     node->lhs = sema_value(node->lhs);
     node->rhs = sema_value(node->rhs);
