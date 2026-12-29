@@ -49,11 +49,11 @@ static struct {
   TokenKind kind;
   char *spelling;
 } token_map[] = {
-#define XMACRO(kw, str) {kw, str},
-#define PMACRO(punct, str) {punct, str},
-#include "tokens.h"
-#undef XMACRO
-#undef PMACRO
+#define KEYWORD(kw, str) {kw, str},
+#define PUNCTUATOR(punct, str) {punct, str},
+#include "tokens.def"
+#undef KEYWORD
+#undef PUNCTUATOR
     {TK__ALIGNOF, "__alignof__"},
     {TK__ALIGNOF, "__alignof"},
     {TK_CONST, "__const"},
@@ -83,11 +83,11 @@ static const struct {
   TokenKind kind;
   char *spelling;
 } punct_table[] = {
-#define XMACRO(kw, str)
-#define PMACRO(punct, str) {punct, str},
-#include "tokens.h"
-#undef XMACRO
-#undef PMACRO
+#define KEYWORD(kw, str)
+#define PUNCTUATOR(punct, str) {punct, str},
+#include "tokens.def"
+#undef KEYWORD
+#undef PUNCTUATOR
 };
 
 static TokenKind read_punct(char *p, int *len) {

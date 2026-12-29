@@ -49,11 +49,11 @@ typedef enum {
   TK_STR,   // String literals
   TK_NUM,   // Numeric literals
 
-#define XMACRO(kw, str) kw,
-#define PMACRO(punct, str) punct,
-#include "tokens.h"
-#undef XMACRO
-#undef PMACRO
+#define KEYWORD(kw, str) kw,
+#define PUNCTUATOR(punct, str) punct,
+#include "tokens.def"
+#undef KEYWORD
+#undef PUNCTUATOR
 
   TK_COUNT,
 } TokenKind;

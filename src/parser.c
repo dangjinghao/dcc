@@ -159,15 +159,15 @@ static bool consume_text(Parser *p, char *str) {
 
 static char *token_kind_str(TokenKind tk) {
   switch (tk) {
-#define XMACRO(kw, str)                                                        \
+#define KEYWORD(kw, str)                                                       \
   case kw:                                                                     \
     return str;
-#define PMACRO(punct, str)                                                     \
+#define PUNCTUATOR(punct, str)                                                 \
   case punct:                                                                  \
     return str;
-#include "tokens.h"
-#undef XMACRO
-#undef PMACRO
+#include "tokens.def"
+#undef KEYWORD
+#undef PUNCTUATOR
   case TK_EOF:
     return "<EOF>";
   case TK_IDENT:
