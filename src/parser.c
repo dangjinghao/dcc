@@ -42,10 +42,21 @@ typedef struct ParamDecl ParamDecl;
 struct ParamDecl {
   Token *name;
   Token *name_pos;
+  // C11 6.7.6.2 [*] is only valid in a prototype, not a definition.
+  Token *star;
 };
 
 ARRAY_DEFINE(ParamDeclArray, ParamDecl, param_decl_array_push, 8)
 ARRAY_DEFINE(TypeArray, Type *, type_array_push, 8)
+
+// Parsing context for one parameter declarator. C11 6.7.6.2 restricts [*],
+// type qualifiers and 'static' to function parameter arrays (qualifiers and
+// 'static' only on the outermost array derivation).
+typedef struct {
+  Token *star;
+  Type *qualified_array;
+  Token *qualified_tok;
+} ParamContext;
 
 // Declarator separates the declared name and parameter names from Type.
 typedef struct {
@@ -94,6 +105,12 @@ struct Parser {
   Scope *scope;
   int unique_id;
   FunctionContext *fn;
+  // Parameter whose declarator is being parsed; nested parameter lists
+  // temporarily replace it so their [*] does not attach to the outer one.
+  ParamContext *param;
+  // Dummy trial parses inside parenthesized declarators must not record
+  // parameter-array restrictions twice.
+  int trial_depth;
 };
 
 typedef enum {
@@ -895,6 +912,8 @@ static Declarator func_params(Parser *p, Type *ty) {
   TypeArray param_types = {};
   ParamDeclArray param_decls = {};
   bool is_variadic = false;
+  ParamContext *saved_param = p->param;
+  p->param = NULL;
 
   while (!check(p, TK_RPAREN)) {
     if (param_types.len > 0)
@@ -907,15 +926,24 @@ static Declarator func_params(Parser *p, Type *ty) {
     }
 
     Type *ty2 = declspec(p, NULL);
+    ParamDecl pd = {};
+    ParamContext ctx = {};
+    p->param = &ctx;
     Declarator param = declarator(p, ty2);
+    p->param = NULL;
+    if (ctx.qualified_array && ctx.qualified_array != param.ty)
+      error_tok(ctx.qualified_tok,
+                "type qualifiers and 'static' are only allowed in the "
+                "outermost parameter array");
+    pd.star = ctx.star;
     if (check(p, TK___ATTRIBUTE__)) {
       param.ty = copy_type(param.ty);
       attribute_list(p, param.ty, false);
-      continue;
     }
 
     type_array_push(&param_types, type_decay(param.ty));
-    ParamDecl pd = {.name = param.name, .name_pos = param.name_pos};
+    pd.name = param.name;
+    pd.name_pos = param.name_pos;
     param_decl_array_push(&param_decls, pd);
   }
 
@@ -924,26 +952,72 @@ static Declarator func_params(Parser *p, Type *ty) {
                                              : FUNC_NO_PROTO;
   ty = func_type(ty, param_types.data, param_types.len, func_kind);
   expect(p, TK_RPAREN);
+  p->param = saved_param;
   return (Declarator){.ty = ty, .params = param_decls};
+}
+
+// Keep the first array that carried qualifiers or 'static'; after the full
+// declarator is built it must equal the parameter type (the outermost array).
+static void record_param_array(Parser *p, Type *ty, Token *tok) {
+  if (!p->param || p->trial_depth || !tok || p->param->qualified_array)
+    return;
+  p->param->qualified_array = ty;
+  p->param->qualified_tok = tok;
 }
 
 // array-dimensions = ("static" | type-qualifier)* [expr]? "]"
 // type-suffix
 static Declarator array_dimensions(Parser *p, Declarator decl) {
   int quals = 0;
+  bool is_static = false;
+  Token *qual_tok = NULL;
   for (;;) {
-    if (consume(p, TK_STATIC))
+    if (check(p, TK_STATIC)) {
+      if (!qual_tok)
+        qual_tok = peek(p);
+      advance(p);
+      is_static = true;
       continue;
+    }
+    Token *tok = peek(p);
     int q = consume_quals(p);
     if (!q)
       break;
+    if (!qual_tok)
+      qual_tok = tok;
     quals |= q;
   }
 
+  if (qual_tok && !p->param)
+    error_tok(qual_tok,
+              "type qualifiers and 'static' are only allowed in function "
+              "parameter arrays");
+
+  // [*] is the C11 unspecified-size VLA only when '*' is directly followed
+  // by ']'; [*p] remains an ordinary array length expression.
+  if (check(p, TK_STAR) && lookahead(p, 1)->kind == TK_RBRACKET) {
+    Token *star = advance(p);
+    expect(p, TK_RBRACKET);
+    if (is_static)
+      error_tok(star, "static array size '*' is not allowed");
+    if (!p->param)
+      error_tok(star, "array size '*' is only allowed in function prototypes");
+    if (!p->trial_depth && !p->param->star)
+      p->param->star = star;
+    Declarator base = type_suffix(p, decl);
+    Type *ty = vla_of(base.ty, NULL);
+    ty->quals = quals;
+    record_param_array(p, ty, qual_tok);
+    return (Declarator){.ty = ty};
+  }
+
   if (consume(p, TK_RBRACKET)) {
+    if (is_static)
+      error_tok(qual_tok, "static array size is missing");
     Declarator base = type_suffix(p, decl);
     Type *ty = array_of(base.ty, -1);
     ty->quals = quals;
+    record_param_array(p, ty, qual_tok);
     return (Declarator){.ty = ty};
   }
 
@@ -963,6 +1037,7 @@ static Declarator array_dimensions(Parser *p, Declarator decl) {
   else
     arr = array_of(ty, len);
   arr->quals = quals;
+  record_param_array(p, arr, qual_tok);
   return (Declarator){.ty = arr};
 }
 
@@ -1012,8 +1087,10 @@ static Declarator declarator_inner(Parser *p, Declarator decl) {
   if (check(p, TK_LPAREN)) {
     Token *start = peek(p);
     Type dummy = {};
+    p->trial_depth++;
     p->tok = start + 1;
     declarator_inner(p, (Declarator){.ty = &dummy});
+    p->trial_depth--;
     expect(p, TK_RPAREN);
     Declarator outer = type_suffix(p, decl);
     // Reparse the inner declarator for its type; only the cursor rewinds.
@@ -1047,8 +1124,10 @@ static Type *abstract_declarator(Parser *p, Type *ty) {
   if (check(p, TK_LPAREN)) {
     Token *start = peek(p);
     Type dummy = {};
+    p->trial_depth++;
     p->tok = start + 1;
     abstract_declarator(p, &dummy);
+    p->trial_depth--;
     expect(p, TK_RPAREN);
     ty = type_suffix(p, (Declarator){.ty = ty}).ty;
     // Reparse the inner declarator for its type; only the cursor rewinds.
@@ -1190,6 +1269,9 @@ static void compute_vla_size(Parser *p, Expr *seq, Type *ty, Token *tok) {
   default:
     return;
   }
+
+  if (!ty->vla.len)
+    error_tok(tok, "array size '*' requires a runtime size");
 
   Type *elem = ty->vla.elem;
   compute_vla_size(p, seq, elem, tok);
@@ -3409,6 +3491,9 @@ static void create_param_lvars(Parser *p, Type *fty, ParamDeclArray *params) {
   assert(fty->func.count == params->len);
   for (int i = 0; i < fty->func.count; i++) {
     ParamDecl *param = &params->data[i];
+    if (param->star)
+      error_tok(param->star,
+                "array size '*' is not allowed in a function definition");
     if (!param->name)
       error_tok(param->name_pos, "parameter name omitted");
     new_lvar(p, param->name, fty->func.params[i]);
