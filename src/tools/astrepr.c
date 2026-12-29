@@ -19,12 +19,9 @@ static char *ExprKind_string[] = {
 };
 
 static char *StmtKind_string[] = {
-    array_string_item(ND_RETURN),    array_string_item(ND_IF),
-    array_string_item(ND_FOR),       array_string_item(ND_DO),
-    array_string_item(ND_SWITCH),    array_string_item(ND_CASE),
-    array_string_item(ND_BLOCK),     array_string_item(ND_GOTO),
-    array_string_item(ND_GOTO_EXPR), array_string_item(ND_LABEL),
-    array_string_item(ND_EXPR_STMT), array_string_item(ND_ASM),
+#define X(kind, type, name) array_string_item(kind),
+    STMT_KINDS(X)
+#undef X
 };
 
 static char *BinaryOp_string[] = {
@@ -229,10 +226,10 @@ static void write_stmt_list(ReprCtx *ctx, ChildList *cl, Stmt *stmt) {
 }
 
 // Switch case links are auxiliary references; never walk them via next.
-static void write_case_list(ReprCtx *ctx, ChildList *cl, Stmt *n) {
-  for (Stmt *cur = n; cur; cur = cur->case_next) {
+static void write_case_list(ReprCtx *ctx, ChildList *cl, CaseStmt *n) {
+  for (CaseStmt *cur = n; cur; cur = cur->case_next) {
     childlist_add_start(cl);
-    write_stmt(ctx, cur);
+    write_stmt(ctx, &cur->base);
   }
 }
 
@@ -418,10 +415,12 @@ static char *stmt_label(Stmt *n) {
   char *label = StmtKind_string[n->kind];
 
   switch (n->kind) {
-  case ND_LABEL:
-    if (n->label)
-      label = format("%s %s", kind, n->label);
+  case ND_LABEL: {
+    LabelStmt *stmt = as_label_stmt(n);
+    if (stmt->label)
+      label = format("%s %s", kind, stmt->label);
     break;
+  }
   default:
     break;
   }
@@ -547,39 +546,66 @@ static void write_stmt(ReprCtx *ctx, Stmt *n) {
   case ND_ASM:
     // goto_next/asm_str are not syntax-tree children.
     break;
-  case ND_RETURN:
-  case ND_EXPR_STMT:
-  case ND_GOTO_EXPR:
-    write_expr_child(ctx, &cl, n->expr);
+  case ND_RETURN: {
+    ReturnStmt *stmt = as_return_stmt(n);
+    write_expr_child(ctx, &cl, stmt->expr);
     break;
-  case ND_IF:
-    write_expr_child(ctx, &cl, n->cond);
-    write_stmt_child(ctx, &cl, n->then);
-    write_stmt_child(ctx, &cl, n->_else);
+  }
+  case ND_EXPR_STMT: {
+    ExprStmt *stmt = as_expr_stmt(n);
+    write_expr_child(ctx, &cl, stmt->expr);
     break;
-  case ND_BLOCK:
-    write_stmt_list(ctx, &cl, n->body);
+  }
+  case ND_GOTO_EXPR: {
+    GotoExprStmt *stmt = as_goto_expr_stmt(n);
+    write_expr_child(ctx, &cl, stmt->expr);
     break;
-  case ND_FOR:
-    write_expr_child(ctx, &cl, n->cond);
-    write_stmt_child(ctx, &cl, n->then);
-    write_stmt_child(ctx, &cl, n->init);
-    write_expr_child(ctx, &cl, n->inc);
+  }
+  case ND_IF: {
+    IfStmt *stmt = as_if_stmt(n);
+    write_expr_child(ctx, &cl, stmt->cond);
+    write_stmt_child(ctx, &cl, stmt->then);
+    write_stmt_child(ctx, &cl, stmt->_else);
     break;
-  case ND_DO:
-    write_expr_child(ctx, &cl, n->cond);
-    write_stmt_child(ctx, &cl, n->then);
+  }
+  case ND_BLOCK: {
+    BlockStmt *stmt = as_block_stmt(n);
+    write_stmt_list(ctx, &cl, stmt->body);
     break;
-  case ND_SWITCH:
-    write_expr_child(ctx, &cl, n->cond);
-    write_stmt_child(ctx, &cl, n->then);
-    write_case_list(ctx, &cl, n->case_next);
-    write_stmt_child(ctx, &cl, n->default_case);
+  }
+  case ND_FOR: {
+    ForStmt *stmt = as_for_stmt(n);
+    write_expr_child(ctx, &cl, stmt->cond);
+    write_stmt_child(ctx, &cl, stmt->then);
+    write_stmt_child(ctx, &cl, stmt->init);
+    write_expr_child(ctx, &cl, stmt->inc);
     break;
-  case ND_CASE:
-  case ND_LABEL:
-    write_stmt_child(ctx, &cl, n->stmt);
+  }
+  case ND_DO: {
+    DoStmt *stmt = as_do_stmt(n);
+    write_expr_child(ctx, &cl, stmt->cond);
+    write_stmt_child(ctx, &cl, stmt->then);
     break;
+  }
+  case ND_SWITCH: {
+    SwitchStmt *stmt = as_switch_stmt(n);
+    write_expr_child(ctx, &cl, stmt->cond);
+    write_stmt_child(ctx, &cl, stmt->then);
+    write_case_list(ctx, &cl, stmt->case_next);
+    if (stmt->default_case)
+      write_stmt_child(ctx, &cl, &stmt->default_case->base);
+    break;
+  }
+  case ND_CASE: {
+    CaseStmt *stmt = as_case_stmt(n);
+    write_stmt_child(ctx, &cl, stmt->stmt);
+    break;
+  }
+  case ND_LABEL: {
+    LabelStmt *stmt = as_label_stmt(n);
+    write_stmt_child(ctx, &cl, stmt->stmt);
+    break;
+  }
   }
 
   childlist_close(&cl);

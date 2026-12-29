@@ -29,15 +29,17 @@ static Obj *find_function(Obj *globals, const char *name) {
 static Expr *check_probe(Obj *globals, const char *name) {
   Obj *fn = find_function(globals, name);
   check(fn && fn->fn && fn->fn->body, "missing expression probe");
-  Stmt *block = fn->fn->body;
-  check(block->kind == ND_BLOCK, "probe body should be a block statement");
+  BlockStmt *block = as_block_stmt(fn->fn->body);
+  check(block->base.kind == ND_BLOCK, "probe body should be a block statement");
   Stmt *stmt = block->body;
   while (stmt && stmt->next)
     stmt = stmt->next;
   check(stmt && (stmt->kind == ND_EXPR_STMT || stmt->kind == ND_RETURN),
         "statement kind mismatch");
-  check(stmt->expr, "probe missing expression");
-  return stmt->expr;
+  Expr *expr = stmt->kind == ND_EXPR_STMT ? as_expr_stmt(stmt)->expr
+                                          : as_return_stmt(stmt)->expr;
+  check(expr, "probe missing expression");
+  return expr;
 }
 
 static void check_expr(Obj *globals, const char *name, ExprKind kind,
@@ -414,11 +416,12 @@ int main(int argc, char **argv) {
     check(strcmp(param->name, comma_params[i]) == 0,
           "comma parameter declaration order mismatch");
   }
-  Stmt *stmt = comma->fn->body->body;
+  Stmt *stmt = as_block_stmt(comma->fn->body)->body;
   check(stmt, "comma missing first statement");
   check(stmt->kind == ND_EXPR_STMT, "comma first statement kind mismatch");
-  check(stmt->expr, "comma missing expression");
-  Expr *comma_expr = stmt->expr;
+  ExprStmt *expr_stmt = as_expr_stmt(stmt);
+  check(expr_stmt->expr, "comma missing expression");
+  Expr *comma_expr = expr_stmt->expr;
   check_binary(comma_expr, BO_COMMA, "comma expression kind/op mismatch");
   check(comma_expr->category == VC_RVALUE && comma_expr->ty &&
             comma_expr->ty->kind == TY_INT,

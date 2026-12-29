@@ -793,8 +793,11 @@ static ValueCategory sema_value_category(Expr *node) {
       return VC_NONE;
     while (stmt->next)
       stmt = stmt->next;
-    if (stmt->kind == ND_EXPR_STMT && stmt->expr)
-      return stmt->expr->category;
+    if (stmt->kind == ND_EXPR_STMT) {
+      Expr *expr = as_expr_stmt(stmt)->expr;
+      if (expr)
+        return expr->category;
+    }
     return VC_NONE;
   }
   case ND__SEQ:
@@ -852,9 +855,12 @@ void sema_expr(Expr *node) {
       Stmt *stmt = node->body;
       while (stmt->next)
         stmt = stmt->next;
-      if (stmt->kind == ND_EXPR_STMT && stmt->expr) {
-        node->ty = stmt->expr->ty;
-        break;
+      if (stmt->kind == ND_EXPR_STMT) {
+        Expr *expr = as_expr_stmt(stmt)->expr;
+        if (expr) {
+          node->ty = expr->ty;
+          break;
+        }
       }
     }
     node->ty = ty_void;
@@ -910,21 +916,37 @@ void sema_stmt(Stmt *node) {
   if (!node)
     return;
   switch (node->kind) {
-  case ND_EXPR_STMT:
-  case ND_GOTO_EXPR:
-    node->expr = sema_value(node->expr);
+  case ND_EXPR_STMT: {
+    ExprStmt *stmt = as_expr_stmt(node);
+    stmt->expr = sema_value(stmt->expr);
     break;
-  case ND_IF:
-  case ND_DO:
-    node->cond = sema_value(node->cond);
+  }
+  case ND_GOTO_EXPR: {
+    GotoExprStmt *stmt = as_goto_expr_stmt(node);
+    stmt->expr = sema_value(stmt->expr);
     break;
-  case ND_FOR:
-    node->cond = sema_value(node->cond);
-    node->inc = sema_value(node->inc);
+  }
+  case ND_IF: {
+    IfStmt *stmt = as_if_stmt(node);
+    stmt->cond = sema_value(stmt->cond);
     break;
-  case ND_SWITCH:
-    node->cond = new_cast(node->cond, ty_long);
+  }
+  case ND_DO: {
+    DoStmt *stmt = as_do_stmt(node);
+    stmt->cond = sema_value(stmt->cond);
     break;
+  }
+  case ND_FOR: {
+    ForStmt *stmt = as_for_stmt(node);
+    stmt->cond = sema_value(stmt->cond);
+    stmt->inc = sema_value(stmt->inc);
+    break;
+  }
+  case ND_SWITCH: {
+    SwitchStmt *stmt = as_switch_stmt(node);
+    stmt->cond = new_cast(stmt->cond, ty_long);
+    break;
+  }
   default:
     break;
   }

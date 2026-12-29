@@ -26,7 +26,7 @@ static LLVMTypeRef type_convert(Type *ty);
 static LLVMValueRef load(Type *ty, LLVMValueRef ptr);
 static void store(Type *ty, LLVMValueRef ptr, LLVMValueRef v);
 static LLVMValueRef llvm_build_alloca_at_entry(LLVMTypeRef ty, char *name);
-static void gen_switch_cmp_algo_rev_direct(Stmt *node,
+static void gen_switch_cmp_algo_rev_direct(SwitchStmt *node,
                                            LLVMBasicBlockRef bb_after);
 
 static void llvm_memset2(LLVMValueRef ptr, LLVMValueRef byte, LLVMValueRef n,
@@ -2182,33 +2182,35 @@ static LLVMValueRef gen_expr(Expr *node) {
 static LLVMValueRef gen_stmt(Stmt *node) {
   switch (node->kind) {
   case ND_BLOCK: {
+    BlockStmt *stmt = as_block_stmt(node);
     new_block("block");
-    for (Stmt *n = node->body; n; n = n->next)
+    for (Stmt *n = stmt->body; n; n = n->next)
       gen_stmt(n);
     return NULL;
   }
   case ND_RETURN: {
+    ReturnStmt *stmt = as_return_stmt(node);
     new_block("return");
-    if (!node->expr) {
+    if (!stmt->expr) {
       // return;
       LLVMBuildRetVoid(B);
       return NULL;
     }
-    if (is_agg_type(node->expr->ty)) {
-      LLVMValueRef v = gen_expr(node->expr);
-      if (is_large_agg_type(node->expr->ty)) {
-        llvm_memcpy(LLVMGetParam(F, 0), v, type_size(node->expr->ty), false);
+    if (is_agg_type(stmt->expr->ty)) {
+      LLVMValueRef v = gen_expr(stmt->expr);
+      if (is_large_agg_type(stmt->expr->ty)) {
+        llvm_memcpy(LLVMGetParam(F, 0), v, type_size(stmt->expr->ty), false);
         LLVMBuildRetVoid(B);
         return NULL;
       }
-      if (needs_abi_coercion(node->expr->ty))
-        v = coerce_value(v, node->expr->ty,
-                         abi_coerce_arg_type(node->expr->ty));
+      if (needs_abi_coercion(stmt->expr->ty))
+        v = coerce_value(v, stmt->expr->ty,
+                         abi_coerce_arg_type(stmt->expr->ty));
       LLVMBuildRet(B, v);
       return NULL;
     }
-    LLVMValueRef ret = gen_expr(node->expr);
-    if (node->expr->ty->kind == TY_VOID) {
+    LLVMValueRef ret = gen_expr(stmt->expr);
+    if (stmt->expr->ty->kind == TY_VOID) {
       LLVMBuildRetVoid(B);
     } else {
       LLVMBuildRet(B, ret);
@@ -2216,12 +2218,14 @@ static LLVMValueRef gen_stmt(Stmt *node) {
     return NULL;
   }
   case ND_EXPR_STMT: {
+    ExprStmt *stmt = as_expr_stmt(node);
     new_block("expr_stmt");
-    return gen_expr(node->expr);
+    return gen_expr(stmt->expr);
   }
   case ND_IF: {
+    IfStmt *stmt = as_if_stmt(node);
     new_block("if");
-    LLVMValueRef cond = gen_expr(node->cond);
+    LLVMValueRef cond = gen_expr(stmt->cond);
     cond = cmp_nz(cond);
     LLVMBasicBlockRef bb_then = LLVMAppendBasicBlockInContext(C, F, "if_then");
     LLVMBasicBlockRef bb_else = LLVMAppendBasicBlockInContext(C, F, "if_else");
@@ -2229,17 +2233,18 @@ static LLVMValueRef gen_stmt(Stmt *node) {
         LLVMAppendBasicBlockInContext(C, F, "if_merge");
     LLVMBuildCondBr(B, cond, bb_then, bb_else);
     LLVMPositionBuilderAtEnd(B, bb_then);
-    gen_stmt(node->then);
+    gen_stmt(stmt->then);
     llvm_build_terminator_br(bb_merge);
     LLVMPositionBuilderAtEnd(B, bb_else);
-    if (node->_else) {
-      gen_stmt(node->_else);
+    if (stmt->_else) {
+      gen_stmt(stmt->_else);
     }
     llvm_build_terminator_br(bb_merge);
     LLVMPositionBuilderAtEnd(B, bb_merge);
     return NULL;
   }
   case ND_FOR: {
+    ForStmt *stmt = as_for_stmt(node);
     new_block("for");
 
     LLVMBasicBlockRef bb_merge =
@@ -2247,73 +2252,76 @@ static LLVMValueRef gen_stmt(Stmt *node) {
     LLVMBasicBlockRef bb_cond = LLVMAppendBasicBlockInContext(C, F, "for_cond");
     LLVMBasicBlockRef bb_body = LLVMAppendBasicBlockInContext(C, F, "for_body");
     LLVMBasicBlockRef bb_inc = LLVMAppendBasicBlockInContext(C, F, "for_inc");
-    hashmap_put(&block_labels, node->break_label, bb_merge);
-    hashmap_put(&block_labels, node->cont_label, bb_inc);
-    if (node->init) {
-      gen_stmt(node->init);
+    hashmap_put(&block_labels, stmt->break_label, bb_merge);
+    hashmap_put(&block_labels, stmt->cont_label, bb_inc);
+    if (stmt->init) {
+      gen_stmt(stmt->init);
     }
     llvm_build_terminator_br(bb_cond);
     LLVMPositionBuilderAtEnd(B, bb_cond);
-    if (node->cond) {
-      LLVMValueRef cond = gen_expr(node->cond);
+    if (stmt->cond) {
+      LLVMValueRef cond = gen_expr(stmt->cond);
       cond = cmp_nz(cond);
       LLVMBuildCondBr(B, cond, bb_body, bb_merge);
     } else {
       llvm_build_terminator_br(bb_body);
     }
     LLVMPositionBuilderAtEnd(B, bb_body);
-    gen_stmt(node->then);
+    gen_stmt(stmt->then);
     llvm_build_terminator_br(bb_inc);
     LLVMPositionBuilderAtEnd(B, bb_inc);
 
-    if (node->inc)
-      gen_expr(node->inc);
+    if (stmt->inc)
+      gen_expr(stmt->inc);
     llvm_build_terminator_br(bb_cond);
 
     LLVMPositionBuilderAtEnd(B, bb_merge);
     return NULL;
   }
   case ND_DO: {
+    DoStmt *stmt = as_do_stmt(node);
     new_block("do");
     LLVMBasicBlockRef bb_body = LLVMAppendBasicBlockInContext(C, F, "do_body");
     LLVMBasicBlockRef bb_cond = LLVMAppendBasicBlockInContext(C, F, "do_cond");
     LLVMBasicBlockRef bb_merge =
         LLVMAppendBasicBlockInContext(C, F, "do_merge");
-    hashmap_put(&block_labels, node->break_label, bb_merge);
-    hashmap_put(&block_labels, node->cont_label, bb_cond);
+    hashmap_put(&block_labels, stmt->break_label, bb_merge);
+    hashmap_put(&block_labels, stmt->cont_label, bb_cond);
     llvm_build_terminator_br(bb_body);
     LLVMPositionBuilderAtEnd(B, bb_body);
-    gen_stmt(node->then);
+    gen_stmt(stmt->then);
     llvm_build_terminator_br(bb_cond);
     LLVMPositionBuilderAtEnd(B, bb_cond);
-    LLVMValueRef cond = gen_expr(node->cond);
+    LLVMValueRef cond = gen_expr(stmt->cond);
     cond = cmp_nz(cond);
     LLVMBuildCondBr(B, cond, bb_body, bb_merge);
     LLVMPositionBuilderAtEnd(B, bb_merge);
     return NULL;
   }
   case ND_LABEL: {
+    LabelStmt *stmt = as_label_stmt(node);
     new_block("labeled_stmt");
-    LLVMBasicBlockRef bb = hashmap_get(&block_labels, node->unique_label);
+    LLVMBasicBlockRef bb = hashmap_get(&block_labels, stmt->unique_label);
     if (!bb) {
       // if bb exists, goto statement create this before.
       // we just reuse this, or we  create a new one
-      bb = LLVMAppendBasicBlockInContext(C, F, node->unique_label);
-      hashmap_put(&block_labels, node->unique_label, bb);
+      bb = LLVMAppendBasicBlockInContext(C, F, stmt->unique_label);
+      hashmap_put(&block_labels, stmt->unique_label, bb);
     }
     llvm_build_terminator_br(bb);
     LLVMPositionBuilderAtEnd(B, bb);
-    return gen_stmt(node->stmt);
+    return gen_stmt(stmt->stmt);
   }
   case ND_GOTO: {
+    GotoStmt *stmt = as_goto_stmt(node);
     new_block("goto");
 
-    LLVMBasicBlockRef bb = hashmap_get(&block_labels, node->unique_label);
+    LLVMBasicBlockRef bb = hashmap_get(&block_labels, stmt->unique_label);
     if (!bb) {
       // if bb exists, labeled statement create this before.
       // we just reuse this, or we  create a new one
-      bb = LLVMAppendBasicBlockInContext(C, F, node->unique_label);
-      hashmap_put(&block_labels, node->unique_label, bb);
+      bb = LLVMAppendBasicBlockInContext(C, F, stmt->unique_label);
+      hashmap_put(&block_labels, stmt->unique_label, bb);
     }
     llvm_build_terminator_br(bb);
     // we keep current Builder position because the later code is
@@ -2321,35 +2329,38 @@ static LLVMValueRef gen_stmt(Stmt *node) {
     return NULL;
   }
   case ND_SWITCH: {
+    SwitchStmt *stmt = as_switch_stmt(node);
     new_block("switch");
     LLVMBasicBlockRef bb_after =
         LLVMAppendBasicBlockInContext(C, F, "switch_after");
-    assert(node->break_label);
-    hashmap_put(&block_labels, node->break_label, bb_after);
+    assert(stmt->break_label);
+    hashmap_put(&block_labels, stmt->break_label, bb_after);
     LLVMBasicBlockRef bb_body =
         LLVMAppendBasicBlockInContext(C, F, "switch_body");
     LLVMBasicBlockRef bb_cond =
         LLVMAppendBasicBlockInContext(C, F, "switch_cond");
     llvm_build_terminator_br(bb_cond);
     LLVMPositionBuilderAtEnd(B, bb_body);
-    gen_stmt(node->then);
+    gen_stmt(stmt->then);
     llvm_build_terminator_br(bb_after);
     LLVMPositionBuilderAtEnd(B, bb_cond);
-    gen_switch_cmp_algo_rev_direct(node, bb_after);
+    gen_switch_cmp_algo_rev_direct(stmt, bb_after);
     LLVMPositionBuilderAtEnd(B, bb_after);
     return NULL;
   }
   case ND_CASE: {
+    CaseStmt *stmt = as_case_stmt(node);
     LLVMBasicBlockRef bb = LLVMAppendBasicBlockInContext(C, F, "case");
-    hashmap_put(&block_labels, node->label, bb);
+    hashmap_put(&block_labels, stmt->label, bb);
     llvm_build_terminator_br(bb);
     LLVMPositionBuilderAtEnd(B, bb);
-    gen_stmt(node->stmt);
+    gen_stmt(stmt->stmt);
 
     return NULL;
   }
   case ND_GOTO_EXPR: {
-    LLVMValueRef addr = gen_expr(node->expr);
+    GotoExprStmt *stmt = as_goto_expr_stmt(node);
+    LLVMValueRef addr = gen_expr(stmt->expr);
     LLVMValueRef indirect_br =
         LLVMBuildIndirectBr(B, addr, func_labels_as_values.used);
     hashmap_foreach(&func_labels_as_values, L) {
@@ -2359,21 +2370,22 @@ static LLVMValueRef gen_stmt(Stmt *node) {
     return NULL;
   }
   case ND_ASM: {
+    AsmStmt *stmt = as_asm_stmt(node);
     // TODO: full gnu asm support
     // escape $ to $$
-    int len = strlen(node->asm_str);
+    int len = strlen(stmt->asm_str);
     int new_len = 0;
     for (int i = 0; i < len; i++) {
-      if (node->asm_str[i] == '$')
+      if (stmt->asm_str[i] == '$')
         new_len++;
       new_len++;
     }
     char *escaped = calloc(new_len + 1, sizeof(char));
     int j = 0;
     for (int i = 0; i < len; i++) {
-      if (node->asm_str[i] == '$')
+      if (stmt->asm_str[i] == '$')
         escaped[j++] = '$';
-      escaped[j++] = node->asm_str[i];
+      escaped[j++] = stmt->asm_str[i];
     }
 
     LLVMTypeRef void_ty = LLVMVoidTypeInContext(C);
@@ -2391,11 +2403,11 @@ static LLVMValueRef gen_stmt(Stmt *node) {
 }
 
 // directly reversed traverse all case
-static void gen_switch_cmp_algo_rev_direct(Stmt *node,
+static void gen_switch_cmp_algo_rev_direct(SwitchStmt *node,
                                            LLVMBasicBlockRef switch_after) {
   LLVMValueRef v = gen_expr(node->cond);
 
-  for (Stmt *n = node->case_next; n; n = n->case_next) {
+  for (CaseStmt *n = node->case_next; n; n = n->case_next) {
     LLVMBasicBlockRef bb_case = hashmap_get(&block_labels, n->label);
     assert(bb_case);
     LLVMValueRef case_cmp = NULL;

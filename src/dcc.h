@@ -1,5 +1,6 @@
 #ifndef DCC_H
 #define DCC_H
+#include <assert.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -298,19 +299,25 @@ typedef enum {
   ND__SEQ,
 } ExprKind;
 
+// Statement kinds with their concrete node types and helper suffixes.
+#define STMT_KINDS(X)                                                          \
+  X(ND_RETURN, ReturnStmt, return_stmt)                                        \
+  X(ND_IF, IfStmt, if_stmt)                                                    \
+  X(ND_FOR, ForStmt, for_stmt)                                                 \
+  X(ND_DO, DoStmt, do_stmt)                                                    \
+  X(ND_SWITCH, SwitchStmt, switch_stmt)                                        \
+  X(ND_CASE, CaseStmt, case_stmt)                                              \
+  X(ND_BLOCK, BlockStmt, block_stmt)                                           \
+  X(ND_GOTO, GotoStmt, goto_stmt)                                              \
+  X(ND_GOTO_EXPR, GotoExprStmt, goto_expr_stmt)                                \
+  X(ND_LABEL, LabelStmt, label_stmt)                                           \
+  X(ND_EXPR_STMT, ExprStmt, expr_stmt)                                         \
+  X(ND_ASM, AsmStmt, asm_stmt)
+
 typedef enum {
-  ND_RETURN,    // "return"
-  ND_IF,        // "if"
-  ND_FOR,       // "for" or "while"
-  ND_DO,        // "do"
-  ND_SWITCH,    // "switch"
-  ND_CASE,      // "case"
-  ND_BLOCK,     // { ... }
-  ND_GOTO,      // "goto"
-  ND_GOTO_EXPR, // [GNU] "goto" labels-as-values
-  ND_LABEL,     // Labeled statement
-  ND_EXPR_STMT, // Expression statement
-  ND_ASM,       // "asm"
+#define X(K, T, F) K,
+  STMT_KINDS(X)
+#undef X
 } StmtKind;
 
 typedef enum {
@@ -437,48 +444,107 @@ struct Expr {
   Type *compute_ty; // Compound assignment operation type before writeback
 };
 
-// Statement node type
+// Statement node common header. Concrete statement structs start with Stmt.
 struct Stmt {
   StmtKind kind : 16; // Statement kind
   Token *tok;         // Representative token
   Stmt *next;         // Next statement in a list
+};
 
-  // Expression statement, return, or computed goto
+#define X(K, T, F) typedef struct T T;
+STMT_KINDS(X)
+#undef X
+
+struct ExprStmt {
+  Stmt base;
   Expr *expr;
+};
 
-  // "if", "for", "do", or "switch" statement
+struct ReturnStmt {
+  Stmt base;
+  Expr *expr;
+};
+
+struct GotoExprStmt {
+  Stmt base;
+  Expr *expr;
+};
+
+struct BlockStmt {
+  Stmt base;
+  Stmt *body;
+};
+
+struct AsmStmt {
+  Stmt base;
+  char *asm_str;
+};
+
+struct GotoStmt {
+  Stmt base;
+  char *label;
+  char *unique_label;
+};
+
+struct IfStmt {
+  Stmt base;
   Expr *cond;
   Stmt *then;
   Stmt *_else;
+};
+
+struct ForStmt {
+  Stmt base;
+  Expr *cond;
+  Stmt *then;
   Stmt *init;
   Expr *inc;
-
-  // "break" and "continue" labels
   char *break_label;
   char *cont_label;
+};
 
-  // Block
-  Stmt *body;
+struct DoStmt {
+  Stmt base;
+  Expr *cond;
+  Stmt *then;
+  char *break_label;
+  char *cont_label;
+};
 
-  // Case or labeled statement
-  Stmt *stmt;
-
-  // Goto or labeled statement
+struct CaseStmt {
+  Stmt base;
   char *label;
-  char *unique_label;
-  Stmt *goto_next; // Label definition chain
-
-  // Switch
-  Stmt *case_next;
-  Stmt *default_case;
-
-  // Case
+  Stmt *stmt;
+  CaseStmt *case_next;
   long begin;
   long end;
-
-  // "asm" string literal
-  char *asm_str;
 };
+
+struct SwitchStmt {
+  Stmt base;
+  Expr *cond;
+  Stmt *then;
+  char *break_label;
+  CaseStmt *case_next;
+  CaseStmt *default_case;
+};
+
+struct LabelStmt {
+  Stmt base;
+  char *label;
+  char *unique_label;
+  Stmt *stmt;
+  LabelStmt *goto_next; // Label definition chain
+};
+
+// Checked downcasts for generic Stmt pointers.
+#define X(K, T, F)                                                             \
+  static inline T *as_##F(Stmt *stmt) {                                        \
+    assert(stmt && stmt->kind == K);                                           \
+    return (T *)stmt;                                                          \
+  }
+STMT_KINDS(X)
+#undef X
 
 ARRAY_DEFINE(ObjArray, Obj *, obj_array_push, 16)
 
