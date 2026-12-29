@@ -1176,21 +1176,19 @@ static LLVMValueRef gen_addr(Expr *node) {
       return sagg_addr;
     }
     break;
+  case ND_CAST: {
+    CastExpr *cast = as_cast_expr(node);
+    if (cast->base.cast_kind == CAST_LVALUE_TO_RVALUE && is_agg_type(node->ty))
+      return gen_addr(cast->lhs);
+    break;
+  }
   case ND_BINARY: {
     BinaryExpr *binary = as_binary_expr(node);
     switch (binary->base.binary_op) {
     case BO_COMMA:
       gen_expr(binary->lhs);
-      // Legacy comma lvalue extension: the result designates the rhs lvalue.
-      {
-        Expr *rhs = binary->rhs;
-        if (rhs->kind == ND_CAST) {
-          CastExpr *cast = as_cast_expr(rhs);
-          if (cast->base.cast_kind == CAST_LVALUE_TO_RVALUE)
-            return gen_addr(cast->lhs);
-        }
-        return gen_addr(rhs);
-      }
+      // Only internal compound literals remain lvalue comma expressions.
+      return gen_addr(binary->rhs);
     case BO_ASSIGN:
       if (is_agg_type(node->ty)) {
         gen_expr(node);

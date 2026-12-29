@@ -185,25 +185,7 @@ static bool is_modifiable_lvalue_type(Type *ty) {
 static void sema_modifiable_lvalue(Expr *node) {
   if (!node || node->kind == ND_VLA_PTR)
     return;
-  bool lvalue = node->category == VC_LVALUE;
-  Type *ty = node->ty;
-  if (!lvalue && node->kind == ND_BINARY) {
-    BinaryExpr *binary = as_binary_expr(node);
-    if (binary->base.binary_op == BO_COMMA) {
-      // Legacy comma lvalue extension; inspect the actual rhs object so its
-      // qualifiers are not hidden by the comma's lvalue-to-rvalue conversion.
-      Expr *rhs = binary->rhs;
-      if (rhs && rhs->kind == ND_CAST) {
-        CastExpr *cast = as_cast_expr(rhs);
-        if (cast->base.cast_kind == CAST_LVALUE_TO_RVALUE)
-          rhs = cast->lhs;
-      }
-      lvalue = rhs && rhs->category == VC_LVALUE;
-      if (rhs)
-        ty = rhs->ty;
-    }
-  }
-  if (!lvalue || !is_modifiable_lvalue_type(ty))
+  if (node->category != VC_LVALUE || !is_modifiable_lvalue_type(node->ty))
     error_tok(node->tok, "not a modifiable lvalue");
 }
 
@@ -652,9 +634,13 @@ static void sema_unary(UnaryExpr *node) {
     node->lhs = sema_value(node->lhs);
     node->base.ty = ty_int;
     return;
-  case UO_ADDR:
-    node->base.ty = pointer_to(node->lhs->ty);
+  case UO_ADDR: {
+    Expr *lhs = node->lhs;
+    if (lhs->category != VC_LVALUE && lhs->category != VC_FUNCTION)
+      error_tok(lhs->tok, "not an lvalue");
+    node->base.ty = pointer_to(lhs->ty);
     return;
+  }
   case UO_DEREF: {
     node->lhs = sema_value(node->lhs);
     Type *base = type_base(node->lhs->ty);
@@ -793,12 +779,6 @@ static ValueCategory sema_value_category(Expr *node) {
     MemberExpr *member = as_member_expr(node);
     if (member->lhs && member->lhs->category == VC_LVALUE)
       return VC_LVALUE;
-    return VC_RVALUE;
-  }
-  case ND_BINARY: {
-    BinaryExpr *binary = as_binary_expr(node);
-    if (binary->base.binary_op == BO_COMMA)
-      return binary->rhs ? binary->rhs->category : VC_NONE;
     return VC_RVALUE;
   }
   case ND_STMT_EXPR: {
@@ -998,5 +978,5 @@ void sema_init_assign(Expr *node) {
 void sema_comma_preserve(Expr *node) {
   BinaryExpr *binary = as_binary_expr(node);
   binary->base.ty = binary->rhs->ty;
-  binary->base.category = sema_value_category(node);
+  binary->base.category = binary->rhs->category;
 }
