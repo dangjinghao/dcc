@@ -1139,13 +1139,6 @@ static LLVMValueRef gen_addr(Node *node) {
   }
   case ND_DEREF:
     return gen_expr(node->lhs);
-  case ND_COMMA:
-    gen_expr(node->lhs);
-    // Legacy comma lvalue extension: the result designates the rhs lvalue.
-    if (node->rhs->kind == ND_CAST &&
-        node->rhs->cast_kind == CAST_LVALUE_TO_RVALUE)
-      return gen_addr(node->rhs->lhs);
-    return gen_addr(node->rhs);
   case ND_MEMBER: {
     LLVMValueRef ptr = gen_addr(node->lhs);
     Type *lhs_ty = unwrap_atomic(node->lhs->ty);
@@ -1175,10 +1168,23 @@ static LLVMValueRef gen_addr(Node *node) {
       return sagg_addr;
     }
     break;
-  case ND_ASSIGN:
-    if (is_agg_type(node->ty)) {
-      gen_expr(node);
-      return gen_addr(node->lhs);
+  case ND_BINARY:
+    switch (node->binary_op) {
+    case BO_COMMA:
+      gen_expr(node->lhs);
+      // Legacy comma lvalue extension: the result designates the rhs lvalue.
+      if (node->rhs->kind == ND_CAST &&
+          node->rhs->cast_kind == CAST_LVALUE_TO_RVALUE)
+        return gen_addr(node->rhs->lhs);
+      return gen_addr(node->rhs);
+    case BO_ASSIGN:
+      if (is_agg_type(node->ty)) {
+        gen_expr(node);
+        return gen_addr(node->lhs);
+      }
+      break;
+    default:
+      break;
     }
     break;
   case ND_COND:
@@ -1327,26 +1333,26 @@ static LLVMOpcode sa_op_code(Node *node) {
   Type *ty = node->compute_ty;
   bool fp = is_flonum(ty);
   bool uns = is_unsigned(ty);
-  switch (node->kind) {
-  case ND_SA_ADD:
+  switch (node->binary_op) {
+  case BO_ADD_ASSIGN:
     return fp ? LLVMFAdd : LLVMAdd;
-  case ND_SA_SUB:
+  case BO_SUB_ASSIGN:
     return fp ? LLVMFSub : LLVMSub;
-  case ND_SA_MUL:
+  case BO_MUL_ASSIGN:
     return fp ? LLVMFMul : LLVMMul;
-  case ND_SA_DIV:
+  case BO_DIV_ASSIGN:
     return fp ? LLVMFDiv : uns ? LLVMUDiv : LLVMSDiv;
-  case ND_SA_MOD:
+  case BO_MOD_ASSIGN:
     return uns ? LLVMURem : LLVMSRem;
-  case ND_SA_BITAND:
+  case BO_BITAND_ASSIGN:
     return LLVMAnd;
-  case ND_SA_BITOR:
+  case BO_BITOR_ASSIGN:
     return LLVMOr;
-  case ND_SA_BITXOR:
+  case BO_BITXOR_ASSIGN:
     return LLVMXor;
-  case ND_SA_SHL:
+  case BO_SHL_ASSIGN:
     return LLVMShl;
-  case ND_SA_SHR:
+  case BO_SHR_ASSIGN:
     return uns ? LLVMLShr : LLVMAShr;
   default:
     unreachable();
@@ -1359,13 +1365,13 @@ static bool can_use_atomic_rmw(Node *node) {
   if (type_convert(node->ty) != type_convert(node->compute_ty))
     return false;
   bool fp = is_flonum(node->compute_ty);
-  switch (node->kind) {
-  case ND_SA_ADD:
-  case ND_SA_SUB:
+  switch (node->binary_op) {
+  case BO_ADD_ASSIGN:
+  case BO_SUB_ASSIGN:
     return true;
-  case ND_SA_BITAND:
-  case ND_SA_BITOR:
-  case ND_SA_BITXOR:
+  case BO_BITAND_ASSIGN:
+  case BO_BITOR_ASSIGN:
+  case BO_BITXOR_ASSIGN:
     return !fp;
   default:
     return false;
@@ -1704,24 +1710,24 @@ static LLVMValueRef gen_expr_cmp(Node *node) {
   // Pointers compare as unsigned addresses even though is_unsigned(pointer)
   // is false; equality uses the plain direct icmp below.
   bool lhs_is_pointer = unwrap_atomic(node->lhs->ty)->kind == TY_PTR;
-  switch (node->kind) {
-  case ND_EQ:
+  switch (node->binary_op) {
+  case BO_EQ:
     fop = LLVMRealOEQ;
     iop = LLVMIntEQ;
     break;
-  case ND_NE:
+  case BO_NE:
     // IEEE 754 NaN != NaN
     fop = LLVMRealUNE;
     iop = LLVMIntNE;
     break;
-  case ND_LT:
+  case BO_LT:
     fop = LLVMRealOLT;
     if (lhs_is_pointer || is_unsigned(node->lhs->ty))
       iop = LLVMIntULT;
     else
       iop = LLVMIntSLT;
     break;
-  case ND_LE:
+  case BO_LE:
     fop = LLVMRealOLE;
     if (lhs_is_pointer || is_unsigned(node->lhs->ty))
       iop = LLVMIntULE;
@@ -1746,7 +1752,7 @@ static LLVMValueRef gen_expr_cmp(Node *node) {
 static LLVMValueRef gen_expr_sa_ptr(Node *node, LLVMValueRef ptr) {
   Type *lhs_ty = node->lhs->ty;
   Type *pointee = type_base(node->compute_ty);
-  bool sub = node->kind == ND_SA_SUB;
+  bool sub = node->binary_op == BO_SUB_ASSIGN;
   LLVMValueRef idx = gen_ptr_index(node->rhs);
 
   if (is_atomic_type(lhs_ty)) {
@@ -1789,12 +1795,12 @@ static LLVMValueRef gen_expr_sa(Node *node) {
   Type *compute_ty = node->compute_ty;
   LLVMValueRef ptr = gen_addr(node->lhs);
 
-  if ((node->kind == ND_SA_ADD || node->kind == ND_SA_SUB) &&
+  if ((node->binary_op == BO_ADD_ASSIGN || node->binary_op == BO_SUB_ASSIGN) &&
       is_pointer_type(compute_ty))
     return gen_expr_sa_ptr(node, ptr);
 
   LLVMValueRef rhs = gen_expr(node->rhs);
-  if (node->kind == ND_SA_SHL || node->kind == ND_SA_SHR)
+  if (node->binary_op == BO_SHL_ASSIGN || node->binary_op == BO_SHR_ASSIGN)
     // Align the promoted shift count to the left operand width in IR.
     rhs = cast(rhs, node->rhs->ty, compute_ty, node->tok);
 
@@ -1813,24 +1819,26 @@ static LLVMValueRef gen_expr_sa(Node *node) {
   if (is_atomic_type(lhs_ty)) {
     if (can_use_atomic_rmw(node)) {
       LLVMAtomicRMWBinOp aop;
-      switch (node->kind) {
-      case ND_SA_ADD:
+      switch (node->binary_op) {
+      case BO_ADD_ASSIGN:
         aop = is_flonum(compute_ty) ? LLVMAtomicRMWBinOpFAdd
                                     : LLVMAtomicRMWBinOpAdd;
         break;
-      case ND_SA_SUB:
+      case BO_SUB_ASSIGN:
         aop = is_flonum(compute_ty) ? LLVMAtomicRMWBinOpFSub
                                     : LLVMAtomicRMWBinOpSub;
         break;
-      case ND_SA_BITAND:
+      case BO_BITAND_ASSIGN:
         aop = LLVMAtomicRMWBinOpAnd;
         break;
-      case ND_SA_BITOR:
+      case BO_BITOR_ASSIGN:
         aop = LLVMAtomicRMWBinOpOr;
         break;
-      default:
+      case BO_BITXOR_ASSIGN:
         aop = LLVMAtomicRMWBinOpXor;
         break;
+      default:
+        unreachable();
       }
       LLVMValueRef old = LLVMBuildAtomicRMW(
           B, aop, ptr, rhs, LLVMAtomicOrderingSequentiallyConsistent, false);
@@ -2005,6 +2013,58 @@ static LLVMValueRef gen_expr_shr(Node *node) {
   return LLVMBuildAShr(B, gen_expr(node->lhs), rhs, "ashr");
 }
 
+static LLVMValueRef gen_expr_binary(Node *node) {
+  switch (node->binary_op) {
+  case BO_COMMA:
+    gen_expr(node->lhs);
+    return gen_expr(node->rhs);
+  case BO_ASSIGN:
+    return gen_expr_assign(node);
+  case BO_LOGAND:
+    return logic_short_circuit(node, true);
+  case BO_LOGOR:
+    return logic_short_circuit(node, false);
+  case BO_ADD:
+    return gen_expr_add(node);
+  case BO_SUB:
+    return gen_expr_sub(node);
+  case BO_MUL:
+    return gen_expr_mul(node);
+  case BO_DIV:
+    return gen_expr_div(node);
+  case BO_MOD:
+    return gen_expr_mod(node);
+  case BO_BITAND:
+    return gen_expr_bitand(node);
+  case BO_BITOR:
+    return gen_expr_bitor(node);
+  case BO_BITXOR:
+    return gen_expr_bitxor(node);
+  case BO_EQ:
+  case BO_NE:
+  case BO_LT:
+  case BO_LE:
+    return gen_expr_cmp(node);
+  case BO_SHL:
+    return gen_expr_shl(node);
+  case BO_SHR:
+    return gen_expr_shr(node);
+  case BO_ADD_ASSIGN:
+  case BO_SUB_ASSIGN:
+  case BO_MUL_ASSIGN:
+  case BO_DIV_ASSIGN:
+  case BO_MOD_ASSIGN:
+  case BO_BITAND_ASSIGN:
+  case BO_BITOR_ASSIGN:
+  case BO_BITXOR_ASSIGN:
+  case BO_SHL_ASSIGN:
+  case BO_SHR_ASSIGN:
+    return gen_expr_sa(node);
+  default:
+    unreachable();
+  }
+}
+
 static LLVMValueRef gen_expr(Node *node) {
   switch (node->kind) {
   case ND_NULL_EXPR: {
@@ -2015,6 +2075,9 @@ static LLVMValueRef gen_expr(Node *node) {
   }
   case ND_NEG: {
     return gen_expr_neg(node);
+  }
+  case ND_BINARY: {
+    return gen_expr_binary(node);
   }
   case ND_CAST: {
     // Lvalue reads and array/function decays reuse the operand's own path.
@@ -2042,12 +2105,6 @@ static LLVMValueRef gen_expr(Node *node) {
   case ND_STMT_EXPR: {
     return gen_expr_stmt_expr(node);
   }
-  case ND_COMMA:
-    gen_expr(node->lhs);
-    return gen_expr(node->rhs);
-  case ND_ASSIGN: {
-    return gen_expr_assign(node);
-  }
   case ND_MEMZERO: {
     assert(node->var->codegen_data);
     llvm_memset((LLVMValueRef)node->var->codegen_data, 0,
@@ -2063,12 +2120,6 @@ static LLVMValueRef gen_expr(Node *node) {
   }
   case ND_NOT: {
     return gen_expr_not(node);
-  }
-  case ND_LOGAND: {
-    return logic_short_circuit(node, true);
-  }
-  case ND_LOGOR: {
-    return logic_short_circuit(node, false);
   }
   case ND_ALLOCA: {
     LLVMValueRef sz = gen_expr(node->lhs);
@@ -2090,54 +2141,6 @@ static LLVMValueRef gen_expr(Node *node) {
   }
   case ND_CAS: {
     return gen_expr_cas(node);
-  }
-  case ND_ADD: {
-    return gen_expr_add(node);
-  }
-  case ND_SUB: {
-    return gen_expr_sub(node);
-  }
-  case ND_MUL: {
-    return gen_expr_mul(node);
-  }
-  case ND_DIV: {
-    return gen_expr_div(node);
-  }
-  case ND_MOD: {
-    return gen_expr_mod(node);
-  }
-  case ND_BITAND: {
-    return gen_expr_bitand(node);
-  }
-  case ND_BITOR: {
-    return gen_expr_bitor(node);
-  }
-  case ND_BITXOR: {
-    return gen_expr_bitxor(node);
-  }
-  case ND_EQ:
-  case ND_NE:
-  case ND_LT:
-  case ND_LE: {
-    return gen_expr_cmp(node);
-  }
-  case ND_SHL: {
-    return gen_expr_shl(node);
-  }
-  case ND_SHR: {
-    return gen_expr_shr(node);
-  }
-  case ND_SA_ADD:
-  case ND_SA_SUB:
-  case ND_SA_MUL:
-  case ND_SA_DIV:
-  case ND_SA_MOD:
-  case ND_SA_BITAND:
-  case ND_SA_BITOR:
-  case ND_SA_BITXOR:
-  case ND_SA_SHL:
-  case ND_SA_SHR: {
-    return gen_expr_sa(node);
   }
   case ND_POST_INC: {
     return gen_expr_post_inc_dec(node, true);

@@ -6,39 +6,42 @@
 #define array_string_item(X) [X] = #X
 
 static char *NodeKind_string[] = {
-    array_string_item(ND_NULL_EXPR), array_string_item(ND_ADD),
-    array_string_item(ND_SUB),       array_string_item(ND_MUL),
-    array_string_item(ND_DIV),       array_string_item(ND_NEG),
-    array_string_item(ND_MOD),       array_string_item(ND_BITAND),
-    array_string_item(ND_BITOR),     array_string_item(ND_BITXOR),
-    array_string_item(ND_SHL),       array_string_item(ND_SHR),
-    array_string_item(ND_EQ),        array_string_item(ND_NE),
-    array_string_item(ND_LT),        array_string_item(ND_LE),
-    array_string_item(ND_ASSIGN),    array_string_item(ND_COND),
-    array_string_item(ND_COMMA),     array_string_item(ND_MEMBER),
-    array_string_item(ND_ADDR),      array_string_item(ND_DEREF),
-    array_string_item(ND_NOT),       array_string_item(ND_BITNOT),
-    array_string_item(ND_LOGAND),    array_string_item(ND_LOGOR),
-    array_string_item(ND_RETURN),    array_string_item(ND_IF),
-    array_string_item(ND_FOR),       array_string_item(ND_DO),
-    array_string_item(ND_SWITCH),    array_string_item(ND_CASE),
-    array_string_item(ND_BLOCK),     array_string_item(ND_GOTO),
-    array_string_item(ND_GOTO_EXPR), array_string_item(ND_LABEL),
-    array_string_item(ND_LABEL_VAL), array_string_item(ND_FUNCALL),
-    array_string_item(ND_EXPR_STMT), array_string_item(ND_STMT_EXPR),
-    array_string_item(ND_VAR),       array_string_item(ND_VLA_PTR),
-    array_string_item(ND_NUM),       array_string_item(ND_CAST),
-    array_string_item(ND_MEMZERO),   array_string_item(ND_ASM),
-    array_string_item(ND_CAS),       array_string_item(ND_EXCH),
-    array_string_item(ND_SA_ADD),    array_string_item(ND_SA_SUB),
-    array_string_item(ND_SA_MUL),    array_string_item(ND_SA_DIV),
-    array_string_item(ND_SA_MOD),    array_string_item(ND_SA_BITAND),
-    array_string_item(ND_SA_BITOR),  array_string_item(ND_SA_BITXOR),
-    array_string_item(ND_SA_SHL),    array_string_item(ND_SA_SHR),
-    array_string_item(ND_ALLOCA),    array_string_item(ND_VA_START),
-    array_string_item(ND_VA_END),    array_string_item(ND_VA_COPY),
-    array_string_item(ND_POST_DEC),  array_string_item(ND_POST_INC),
-    array_string_item(ND__SEQ),
+    array_string_item(ND_NULL_EXPR), array_string_item(ND_NEG),
+    array_string_item(ND_BINARY),    array_string_item(ND_COND),
+    array_string_item(ND_MEMBER),    array_string_item(ND_ADDR),
+    array_string_item(ND_DEREF),     array_string_item(ND_NOT),
+    array_string_item(ND_BITNOT),    array_string_item(ND_RETURN),
+    array_string_item(ND_IF),        array_string_item(ND_FOR),
+    array_string_item(ND_DO),        array_string_item(ND_SWITCH),
+    array_string_item(ND_CASE),      array_string_item(ND_BLOCK),
+    array_string_item(ND_GOTO),      array_string_item(ND_GOTO_EXPR),
+    array_string_item(ND_LABEL),     array_string_item(ND_LABEL_VAL),
+    array_string_item(ND_FUNCALL),   array_string_item(ND_EXPR_STMT),
+    array_string_item(ND_STMT_EXPR), array_string_item(ND_VAR),
+    array_string_item(ND_VLA_PTR),   array_string_item(ND_NUM),
+    array_string_item(ND_CAST),      array_string_item(ND_MEMZERO),
+    array_string_item(ND_ASM),       array_string_item(ND_CAS),
+    array_string_item(ND_EXCH),      array_string_item(ND_ALLOCA),
+    array_string_item(ND_VA_START),  array_string_item(ND_VA_END),
+    array_string_item(ND_VA_COPY),   array_string_item(ND_POST_DEC),
+    array_string_item(ND_POST_INC),  array_string_item(ND__SEQ),
+};
+
+static char *BinaryOp_string[] = {
+    array_string_item(BO_ADD),          array_string_item(BO_SUB),
+    array_string_item(BO_MUL),          array_string_item(BO_DIV),
+    array_string_item(BO_MOD),          array_string_item(BO_BITAND),
+    array_string_item(BO_BITOR),        array_string_item(BO_BITXOR),
+    array_string_item(BO_SHL),          array_string_item(BO_SHR),
+    array_string_item(BO_EQ),           array_string_item(BO_NE),
+    array_string_item(BO_LT),           array_string_item(BO_LE),
+    array_string_item(BO_LOGAND),       array_string_item(BO_LOGOR),
+    array_string_item(BO_ASSIGN),       array_string_item(BO_COMMA),
+    array_string_item(BO_ADD_ASSIGN),   array_string_item(BO_SUB_ASSIGN),
+    array_string_item(BO_MUL_ASSIGN),   array_string_item(BO_DIV_ASSIGN),
+    array_string_item(BO_MOD_ASSIGN),   array_string_item(BO_BITAND_ASSIGN),
+    array_string_item(BO_BITOR_ASSIGN), array_string_item(BO_BITXOR_ASSIGN),
+    array_string_item(BO_SHL_ASSIGN),   array_string_item(BO_SHR_ASSIGN),
 };
 
 static char *TypeKind_string[] = {
@@ -362,6 +365,9 @@ static char *node_label(Node *n) {
   char *label = NodeKind_string[n->kind];
 
   switch (n->kind) {
+  case ND_BINARY:
+    label = format("%s %s", kind, BinaryOp_string[n->binary_op]);
+    break;
   case ND_NUM:
     if (n->ty && is_flonum(n->ty))
       label = format("%s %Lg", kind, n->fval);
@@ -388,19 +394,25 @@ static char *node_label(Node *n) {
   case ND_CAST:
     label = format("%s %s", label, CastKind_string[n->cast_kind]);
     break;
-  case ND_SA_ADD:
-  case ND_SA_SUB:
-  case ND_SA_MUL:
-  case ND_SA_DIV:
-  case ND_SA_MOD:
-  case ND_SA_BITAND:
-  case ND_SA_BITOR:
-  case ND_SA_BITXOR:
-  case ND_SA_SHL:
-  case ND_SA_SHR:
-    if (n->compute_ty)
-      label =
-          format("%s compute=%s", label, TypeKind_string[n->compute_ty->kind]);
+  case ND_BINARY:
+    switch (n->binary_op) {
+    case BO_ADD_ASSIGN:
+    case BO_SUB_ASSIGN:
+    case BO_MUL_ASSIGN:
+    case BO_DIV_ASSIGN:
+    case BO_MOD_ASSIGN:
+    case BO_BITAND_ASSIGN:
+    case BO_BITOR_ASSIGN:
+    case BO_BITXOR_ASSIGN:
+    case BO_SHL_ASSIGN:
+    case BO_SHR_ASSIGN:
+      if (n->compute_ty)
+        label = format("%s compute=%s", label,
+                       TypeKind_string[n->compute_ty->kind]);
+      break;
+    default:
+      break;
+    }
     break;
   default:
     break;
@@ -458,35 +470,8 @@ static void write_node(ReprCtx *ctx, Node *n) {
   case ND_MEMZERO:
     write_obj_child(ctx, &cl, n->var);
     break;
-  case ND_ADD:
-  case ND_SUB:
-  case ND_MUL:
-  case ND_DIV:
-  case ND_MOD:
-  case ND_BITAND:
-  case ND_BITOR:
-  case ND_BITXOR:
-  case ND_SHL:
-  case ND_SHR:
-  case ND_EQ:
-  case ND_NE:
-  case ND_LT:
-  case ND_LE:
-  case ND_ASSIGN:
-  case ND_COMMA:
-  case ND_LOGAND:
-  case ND_LOGOR:
+  case ND_BINARY:
   case ND_EXCH:
-  case ND_SA_ADD:
-  case ND_SA_SUB:
-  case ND_SA_MUL:
-  case ND_SA_DIV:
-  case ND_SA_MOD:
-  case ND_SA_BITAND:
-  case ND_SA_BITOR:
-  case ND_SA_BITXOR:
-  case ND_SA_SHL:
-  case ND_SA_SHR:
   case ND_VA_START:
   case ND_VA_COPY:
     write_node_child(ctx, &cl, n->lhs);

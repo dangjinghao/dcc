@@ -271,10 +271,16 @@ static Node *new_node(NodeKind kind, Token *tok) {
   return node;
 }
 
-static Node *new_binary(NodeKind kind, Node *lhs, Node *rhs, Token *tok) {
-  Node *node = new_node(kind, tok);
+static Node *new_binary_node(BinaryOp op, Node *lhs, Node *rhs, Token *tok) {
+  Node *node = new_node(ND_BINARY, tok);
+  node->binary_op = op;
   node->lhs = lhs;
   node->rhs = rhs;
+  return node;
+}
+
+static Node *new_binary(BinaryOp op, Node *lhs, Node *rhs, Token *tok) {
+  Node *node = new_binary_node(op, lhs, rhs, tok);
   sema_expr(node);
   return node;
 }
@@ -1138,8 +1144,8 @@ static void compute_vla_size(Parser *p, Node *seq, Type *ty, Token *tok) {
     base_sz = new_num(type_size(elem), tok);
 
   ty->vla.size = new_lvar(p, "", ty_ulong);
-  Node *expr = new_binary(ND_ASSIGN, new_var_node(ty->vla.size, tok),
-                          new_binary(ND_MUL, ty->vla.len, base_sz, tok), tok);
+  Node *expr = new_binary(BO_ASSIGN, new_var_node(ty->vla.size, tok),
+                          new_binary(BO_MUL, ty->vla.len, base_sz, tok), tok);
   seq_add_node(seq, expr);
 }
 
@@ -1255,7 +1261,7 @@ static Node *declaration(Parser *p, Type *basety, VarAttr *attr,
       Obj *var = new_lvar(p, get_ident(decl.name), ty);
       after_declaration(p, var);
       Token *name_tok = decl.name;
-      Node *expr = new_binary(ND_ASSIGN, new_vla_ptr(var, name_tok),
+      Node *expr = new_binary(BO_ASSIGN, new_vla_ptr(var, name_tok),
                               new_alloca(new_var_node(ty->vla.size, name_tok)),
                               name_tok);
       cur = cur->next = new_expr_stmt(expr, name_tok);
@@ -1750,7 +1756,7 @@ static Node *init_desg_expr(InitDesg *desg, Token *tok) {
 
   Node *lhs = init_desg_expr(desg->next, tok);
   Node *rhs = new_num(desg->idx, tok);
-  return new_unary(ND_DEREF, new_binary(ND_ADD, lhs, rhs, tok), tok);
+  return new_unary(ND_DEREF, new_binary(BO_ADD, lhs, rhs, tok), tok);
 }
 
 static void create_lvar_init(Node *seq, Initializer *init, Type *ty,
@@ -1783,9 +1789,7 @@ static void create_lvar_init(Node *seq, Initializer *init, Type *ty,
   }
 
   Node *lhs = init_desg_expr(desg, tok);
-  Node *assign_expr = new_node(ND_ASSIGN, tok);
-  assign_expr->lhs = lhs;
-  assign_expr->rhs = init->expr;
+  Node *assign_expr = new_binary_node(BO_ASSIGN, lhs, init->expr, tok);
   // Initialization is already converted and may target const objects.
   sema_init_assign(assign_expr);
   seq_add_node(seq, assign_expr);
@@ -2243,14 +2247,14 @@ static Node *parse_conditional_rhs(Parser *p, Node *cond, Token *tok,
     // [GNU] Compile `a ?: b` as `tmp = a, (tmp ? tmp : b)`.
     cond = sema_value(cond);
     Obj *var = new_lvar(p, "", cond->ty);
-    Node *lhs = new_binary(ND_ASSIGN, new_var_node(var, tok), cond, tok);
+    Node *lhs = new_binary(BO_ASSIGN, new_var_node(var, tok), cond, tok);
     Node *rhs = new_node(ND_COND, tok);
     rhs->cond = new_var_node(var, tok);
     rhs->then = new_var_node(var, tok);
     rhs->_else = parse_expr(p, min_bp);
     sema_expr(rhs);
-    // Use ND_COMMA to preserve constant evaluation support.
-    return new_binary(ND_COMMA, lhs, rhs, tok);
+    // Use comma to preserve constant evaluation support.
+    return new_binary(BO_COMMA, lhs, rhs, tok);
   }
 
   Node *node = new_node(ND_COND, tok);
@@ -2342,65 +2346,65 @@ static Node *parse_infix(Parser *p, Node *lhs, Token *tok, int min_bp) {
 
   switch (tok->kind) {
   case TK_COMMA:
-    return new_binary(ND_COMMA, lhs, rhs, tok);
+    return new_binary(BO_COMMA, lhs, rhs, tok);
   case TK_ASSIGN:
-    return new_binary(ND_ASSIGN, lhs, rhs, tok);
+    return new_binary(BO_ASSIGN, lhs, rhs, tok);
   case TK_PLUS_ASSIGN:
-    return new_binary(ND_SA_ADD, lhs, rhs, tok);
+    return new_binary(BO_ADD_ASSIGN, lhs, rhs, tok);
   case TK_MINUS_ASSIGN:
-    return new_binary(ND_SA_SUB, lhs, rhs, tok);
+    return new_binary(BO_SUB_ASSIGN, lhs, rhs, tok);
   case TK_MUL_ASSIGN:
-    return new_binary(ND_SA_MUL, lhs, rhs, tok);
+    return new_binary(BO_MUL_ASSIGN, lhs, rhs, tok);
   case TK_SLASH_ASSIGN:
-    return new_binary(ND_SA_DIV, lhs, rhs, tok);
+    return new_binary(BO_DIV_ASSIGN, lhs, rhs, tok);
   case TK_PERCENT_ASSIGN:
-    return new_binary(ND_SA_MOD, lhs, rhs, tok);
+    return new_binary(BO_MOD_ASSIGN, lhs, rhs, tok);
   case TK_AMP_ASSIGN:
-    return new_binary(ND_SA_BITAND, lhs, rhs, tok);
+    return new_binary(BO_BITAND_ASSIGN, lhs, rhs, tok);
   case TK_PIPE_ASSIGN:
-    return new_binary(ND_SA_BITOR, lhs, rhs, tok);
+    return new_binary(BO_BITOR_ASSIGN, lhs, rhs, tok);
   case TK_CARET_ASSIGN:
-    return new_binary(ND_SA_BITXOR, lhs, rhs, tok);
+    return new_binary(BO_BITXOR_ASSIGN, lhs, rhs, tok);
   case TK_SHL_ASSIGN:
-    return new_binary(ND_SA_SHL, lhs, rhs, tok);
+    return new_binary(BO_SHL_ASSIGN, lhs, rhs, tok);
   case TK_SHR_ASSIGN:
-    return new_binary(ND_SA_SHR, lhs, rhs, tok);
+    return new_binary(BO_SHR_ASSIGN, lhs, rhs, tok);
   case TK_PLUS:
-    return new_binary(ND_ADD, lhs, rhs, tok);
+    return new_binary(BO_ADD, lhs, rhs, tok);
   case TK_MINUS:
-    return new_binary(ND_SUB, lhs, rhs, tok);
+    return new_binary(BO_SUB, lhs, rhs, tok);
   case TK_STAR:
-    return new_binary(ND_MUL, lhs, rhs, tok);
+    return new_binary(BO_MUL, lhs, rhs, tok);
   case TK_SLASH:
-    return new_binary(ND_DIV, lhs, rhs, tok);
+    return new_binary(BO_DIV, lhs, rhs, tok);
   case TK_PERCENT:
-    return new_binary(ND_MOD, lhs, rhs, tok);
+    return new_binary(BO_MOD, lhs, rhs, tok);
   case TK_SHL:
-    return new_binary(ND_SHL, lhs, rhs, tok);
+    return new_binary(BO_SHL, lhs, rhs, tok);
   case TK_SHR:
-    return new_binary(ND_SHR, lhs, rhs, tok);
+    return new_binary(BO_SHR, lhs, rhs, tok);
   case TK_LT:
-    return new_binary(ND_LT, lhs, rhs, tok);
+    return new_binary(BO_LT, lhs, rhs, tok);
   case TK_LE:
-    return new_binary(ND_LE, lhs, rhs, tok);
+    return new_binary(BO_LE, lhs, rhs, tok);
   case TK_GT:
-    return new_binary(ND_LT, rhs, lhs, tok);
+    return new_binary(BO_LT, rhs, lhs, tok);
   case TK_GE:
-    return new_binary(ND_LE, rhs, lhs, tok);
+    return new_binary(BO_LE, rhs, lhs, tok);
   case TK_EQ:
-    return new_binary(ND_EQ, lhs, rhs, tok);
+    return new_binary(BO_EQ, lhs, rhs, tok);
   case TK_NE:
-    return new_binary(ND_NE, lhs, rhs, tok);
+    return new_binary(BO_NE, lhs, rhs, tok);
   case TK_AMP:
-    return new_binary(ND_BITAND, lhs, rhs, tok);
+    return new_binary(BO_BITAND, lhs, rhs, tok);
   case TK_CARET:
-    return new_binary(ND_BITXOR, lhs, rhs, tok);
+    return new_binary(BO_BITXOR, lhs, rhs, tok);
   case TK_PIPE:
-    return new_binary(ND_BITOR, lhs, rhs, tok);
+    return new_binary(BO_BITOR, lhs, rhs, tok);
   case TK_LOGAND:
-    return new_binary(ND_LOGAND, lhs, rhs, tok);
+    return new_binary(BO_LOGAND, lhs, rhs, tok);
   case TK_LOGOR:
-    return new_binary(ND_LOGOR, lhs, rhs, tok);
+    return new_binary(BO_LOGOR, lhs, rhs, tok);
   default:
     error_tok(tok, "invalid expression");
   }
@@ -2423,9 +2427,7 @@ static Node *parse_compound_literal(Parser *p, Type *ty, Token *start) {
   Node *rhs = new_var_node(var, init_tok);
   // Keep the original type so outer contexts such as sizeof/_Alignof
   // can decide whether to decay it. Keep using comma, not seq format.
-  Node *node = new_node(ND_COMMA, start);
-  node->lhs = lhs;
-  node->rhs = rhs;
+  Node *node = new_binary_node(BO_COMMA, lhs, rhs, start);
   sema_comma_preserve(node);
   return node;
 }
@@ -2514,13 +2516,13 @@ static Node *parse_prefix(Parser *p, bool allow_cast) {
   // Read ++i as i+=1
   if (tok->kind == TK_INC) {
     advance(p);
-    return new_binary(ND_SA_ADD, parse_unary(p), new_num(1, tok), tok);
+    return new_binary(BO_ADD_ASSIGN, parse_unary(p), new_num(1, tok), tok);
   }
 
   // Read --i as i-=1
   if (tok->kind == TK_DEC) {
     advance(p);
-    return new_binary(ND_SA_SUB, parse_unary(p), new_num(1, tok), tok);
+    return new_binary(BO_SUB_ASSIGN, parse_unary(p), new_num(1, tok), tok);
   }
 
   // [GNU] labels-as-values
@@ -2972,7 +2974,7 @@ static Node *parse_postfix(Parser *p, Node *node, Token *tok) {
     // x[y] is short for *(x+y)
     Node *idx = expr(p);
     expect(p, TK_RBRACKET);
-    return new_unary(ND_DEREF, new_binary(ND_ADD, node, idx, tok), tok);
+    return new_unary(ND_DEREF, new_binary(BO_ADD, node, idx, tok), tok);
   }
   case TK_DOT: {
     Token *member = advance(p);

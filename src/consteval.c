@@ -202,17 +202,17 @@ static EvalStatus eval_int_binary(Node *node, uint64_t a, uint64_t b,
   if (width <= 0)
     return EVAL_INVALID;
 
-  switch (node->kind) {
-  case ND_ADD:
-  case ND_SUB:
-  case ND_MUL: {
+  switch (node->binary_op) {
+  case BO_ADD:
+  case BO_SUB:
+  case BO_MUL: {
     if (is_unsigned(ty)) {
       // Unsigned arithmetic wraps modulo the target type width.
       uint64_t ua = convert_int_constant(ty, a);
       uint64_t ub = convert_int_constant(ty, b);
-      if (node->kind == ND_ADD)
+      if (node->binary_op == BO_ADD)
         *out = ua + ub;
-      else if (node->kind == ND_SUB)
+      else if (node->binary_op == BO_SUB)
         *out = ua - ub;
       else
         *out = ua * ub;
@@ -223,11 +223,11 @@ static EvalStatus eval_int_binary(Node *node, uint64_t a, uint64_t b,
     int64_t min = int_min_value(width);
     int64_t max = int_max_value(width);
     int64_t result;
-    if (node->kind == ND_ADD) {
+    if (node->binary_op == BO_ADD) {
       if ((sb > 0 && sa > max - sb) || (sb < 0 && sa < min - sb))
         goto overflow;
       result = sa + sb;
-    } else if (node->kind == ND_SUB) {
+    } else if (node->binary_op == BO_SUB) {
       if ((sb < 0 && sa > max + sb) || (sb > 0 && sa < min + sb))
         goto overflow;
       result = sa - sb;
@@ -242,24 +242,24 @@ static EvalStatus eval_int_binary(Node *node, uint64_t a, uint64_t b,
     *reason = EVAL_REASON_INT_OVERFLOW;
     return EVAL_INVALID;
   }
-  case ND_DIV:
-  case ND_MOD:
+  case BO_DIV:
+  case BO_MOD:
     if (is_unsigned(ty)) {
       uint64_t ua = convert_int_constant(ty, a);
       uint64_t ub = convert_int_constant(ty, b);
       if (!ub) {
-        *reason =
-            node->kind == ND_DIV ? EVAL_REASON_DIV_ZERO : EVAL_REASON_MOD_ZERO;
+        *reason = node->binary_op == BO_DIV ? EVAL_REASON_DIV_ZERO
+                                            : EVAL_REASON_MOD_ZERO;
         return EVAL_INVALID;
       }
-      *out = node->kind == ND_DIV ? ua / ub : ua % ub;
+      *out = node->binary_op == BO_DIV ? ua / ub : ua % ub;
       return EVAL_OK;
     } else {
       int64_t sa = convert_int_signed(ty, a);
       int64_t sb = convert_int_signed(ty, b);
       if (!sb) {
-        *reason =
-            node->kind == ND_DIV ? EVAL_REASON_DIV_ZERO : EVAL_REASON_MOD_ZERO;
+        *reason = node->binary_op == BO_DIV ? EVAL_REASON_DIV_ZERO
+                                            : EVAL_REASON_MOD_ZERO;
         return EVAL_INVALID;
       }
       int64_t min = int_min_value(width);
@@ -267,26 +267,27 @@ static EvalStatus eval_int_binary(Node *node, uint64_t a, uint64_t b,
         *reason = EVAL_REASON_INT_OVERFLOW;
         return EVAL_INVALID;
       }
-      *out = node->kind == ND_DIV ? (uint64_t)(sa / sb) : (uint64_t)(sa % sb);
+      *out =
+          node->binary_op == BO_DIV ? (uint64_t)(sa / sb) : (uint64_t)(sa % sb);
       return EVAL_OK;
     }
-  case ND_BITAND:
+  case BO_BITAND:
     *out = a & b;
     return EVAL_OK;
-  case ND_BITOR:
+  case BO_BITOR:
     *out = a | b;
     return EVAL_OK;
-  case ND_BITXOR:
+  case BO_BITXOR:
     *out = a ^ b;
     return EVAL_OK;
-  case ND_SHL:
-  case ND_SHR: {
+  case BO_SHL:
+  case BO_SHR: {
     uint64_t shift = b;
     if (shift >= (uint64_t)width) {
       *reason = EVAL_REASON_SHIFT_COUNT;
       return EVAL_INVALID;
     }
-    if (node->kind == ND_SHL) {
+    if (node->binary_op == BO_SHL) {
       if (!is_unsigned(ty)) {
         int64_t sa = convert_int_signed(ty, a);
         if (sa < 0) {
@@ -334,19 +335,19 @@ static EvalStatus eval_int_compare(Node *node, uint64_t a, uint64_t b,
   a = convert_int_constant(ty, a);
   b = convert_int_constant(ty, b);
   bool result = false;
-  switch (node->kind) {
-  case ND_EQ:
+  switch (node->binary_op) {
+  case BO_EQ:
     result = a == b;
     break;
-  case ND_NE:
+  case BO_NE:
     result = a != b;
     break;
-  case ND_LT:
+  case BO_LT:
     result = is_unsigned(ty)
                  ? a < b
                  : convert_int_signed(ty, a) < convert_int_signed(ty, b);
     break;
-  case ND_LE:
+  case BO_LE:
     result = is_unsigned(ty)
                  ? a <= b
                  : convert_int_signed(ty, a) <= convert_int_signed(ty, b);
@@ -399,19 +400,21 @@ static EvalStatus eval_lval_addr(Node *node, EvalCtx *ctx, ConstValue *out) {
     *out = tmp;
     return EVAL_OK;
   }
-  case ND_ADD:
-  case ND_SUB: {
-    ConstValue tmp;
-    EvalStatus st = eval_node(node, ctx, out ? &tmp : NULL);
-    if (st != EVAL_OK)
-      return st;
-    if (!out)
-      return EVAL_OK;
-    if (tmp.kind != CONST_ADDR)
+  case ND_BINARY:
+    if (node->binary_op != BO_ADD && node->binary_op != BO_SUB)
       return fail_eval(ctx, node, EVAL_INVALID);
-    *out = tmp;
-    return EVAL_OK;
-  }
+    {
+      ConstValue tmp;
+      EvalStatus st = eval_node(node, ctx, out ? &tmp : NULL);
+      if (st != EVAL_OK)
+        return st;
+      if (!out)
+        return EVAL_OK;
+      if (tmp.kind != CONST_ADDR)
+        return fail_eval(ctx, node, EVAL_INVALID);
+      *out = tmp;
+      return EVAL_OK;
+    }
   default:
     return fail_eval(ctx, node, EVAL_INVALID);
   }
@@ -548,17 +551,17 @@ static EvalStatus eval_compare(Node *node, EvalCtx *ctx, ConstValue *out) {
         !value_as_float(r, node->rhs->ty, &b))
       return fail_eval(ctx, node, EVAL_INVALID);
     bool result = false;
-    switch (node->kind) {
-    case ND_EQ:
+    switch (node->binary_op) {
+    case BO_EQ:
       result = a == b;
       break;
-    case ND_NE:
+    case BO_NE:
       result = a != b;
       break;
-    case ND_LT:
+    case BO_LT:
       result = a < b;
       break;
-    case ND_LE:
+    case BO_LE:
       result = a <= b;
       break;
     default:
@@ -580,27 +583,27 @@ static EvalStatus eval_compare(Node *node, EvalCtx *ctx, ConstValue *out) {
       return fail_eval(ctx, node, EVAL_INVALID);
     bool result = false;
     if (!same_addr_base(l.addr.base, r.addr.base)) {
-      if (node->kind == ND_EQ) {
+      if (node->binary_op == BO_EQ) {
         *out = make_int(node->ty, 0);
         return EVAL_OK;
       }
-      if (node->kind == ND_NE) {
+      if (node->binary_op == BO_NE) {
         *out = make_int(node->ty, 1);
         return EVAL_OK;
       }
       return fail_eval(ctx, node, EVAL_INVALID);
     }
-    switch (node->kind) {
-    case ND_EQ:
+    switch (node->binary_op) {
+    case BO_EQ:
       result = l.addr.offset == r.addr.offset;
       break;
-    case ND_NE:
+    case BO_NE:
       result = l.addr.offset != r.addr.offset;
       break;
-    case ND_LT:
+    case BO_LT:
       result = l.addr.offset < r.addr.offset;
       break;
-    case ND_LE:
+    case BO_LE:
       result = l.addr.offset <= r.addr.offset;
       break;
     default:
@@ -624,9 +627,10 @@ static EvalStatus eval_binary(Node *node, EvalCtx *ctx, ConstValue *out) {
   bool is_static = ctx->rules == EVAL_RULES_STATIC;
   bool is_strict = ctx->rules == EVAL_RULES_ICE;
   bool is_float = is_flonum(node->ty);
-  bool is_ptr_sub = node->kind == ND_SUB && is_pointer_type(node->lhs->ty) &&
+  bool is_ptr_sub = node->binary_op == BO_SUB &&
+                    is_pointer_type(node->lhs->ty) &&
                     is_pointer_type(node->rhs->ty);
-  bool is_ptr_add = (node->kind == ND_ADD || node->kind == ND_SUB) &&
+  bool is_ptr_add = (node->binary_op == BO_ADD || node->binary_op == BO_SUB) &&
                     is_pointer_type(node->lhs->ty);
 
   if (is_float && !is_static)
@@ -653,17 +657,17 @@ static EvalStatus eval_binary(Node *node, EvalCtx *ctx, ConstValue *out) {
         !value_as_float(r, node->rhs->ty, &b))
       return fail_eval(ctx, node, EVAL_INVALID);
     long double val;
-    switch (node->kind) {
-    case ND_ADD:
+    switch (node->binary_op) {
+    case BO_ADD:
       val = a + b;
       break;
-    case ND_SUB:
+    case BO_SUB:
       val = a - b;
       break;
-    case ND_MUL:
+    case BO_MUL:
       val = a * b;
       break;
-    case ND_DIV:
+    case BO_DIV:
       if (b == 0)
         return fail_eval_reason(ctx, node, EVAL_INVALID, EVAL_REASON_DIV_ZERO);
       val = a / b;
@@ -702,8 +706,8 @@ static EvalStatus eval_binary(Node *node, EvalCtx *ctx, ConstValue *out) {
     if (size <= 0)
       return fail_eval(ctx, node, EVAL_INVALID);
     uint64_t delta = (uint64_t)r.integer * (uint64_t)size;
-    uint64_t off = node->kind == ND_ADD ? (uint64_t)l.addr.offset + delta
-                                        : (uint64_t)l.addr.offset - delta;
+    uint64_t off = node->binary_op == BO_ADD ? (uint64_t)l.addr.offset + delta
+                                             : (uint64_t)l.addr.offset - delta;
     *out = make_addr(node->ty, l.addr.base, (int64_t)off);
     return EVAL_OK;
   }
@@ -718,6 +722,89 @@ static EvalStatus eval_binary(Node *node, EvalCtx *ctx, ConstValue *out) {
     return fail_eval_reason(ctx, node, st, reason);
   *out = make_int(node->ty, val);
   return EVAL_OK;
+}
+
+static EvalStatus eval_logical(Node *node, EvalCtx *ctx, ConstValue *out) {
+  if (!out) {
+    EvalStatus st = eval_node(node->lhs, ctx, NULL);
+    if (st != EVAL_OK)
+      return st;
+    return eval_node(node->rhs, ctx, NULL);
+  }
+  ConstValue l;
+  EvalStatus st = eval_node(node->lhs, ctx, &l);
+  if (st != EVAL_OK)
+    return st;
+  bool ltruth = value_truth(l);
+  bool short_circuit = node->binary_op == BO_LOGAND ? !ltruth : ltruth;
+  if (short_circuit) {
+    if (ctx->rules != EVAL_RULES_STATIC) {
+      st = eval_node(node->rhs, ctx, NULL);
+      if (st != EVAL_OK)
+        return st;
+    }
+    *out = make_int(node->ty, node->binary_op == BO_LOGOR);
+    return EVAL_OK;
+  }
+  ConstValue r;
+  st = eval_node(node->rhs, ctx, &r);
+  if (st != EVAL_OK)
+    return st;
+  *out = make_int(node->ty, value_truth(r));
+  return EVAL_OK;
+}
+
+static EvalStatus eval_comma(Node *node, EvalCtx *ctx, ConstValue *out) {
+  if (!out) {
+    EvalStatus st = eval_node(node->lhs, ctx, NULL);
+    if (st != EVAL_OK)
+      return st;
+    return eval_node(node->rhs, ctx, NULL);
+  }
+  if (ctx->rules == EVAL_RULES_ICE)
+    return fail_eval(ctx, node, EVAL_INVALID);
+  ConstValue discard;
+  EvalStatus st = eval_node(node->lhs, ctx, &discard);
+  if (st != EVAL_OK)
+    return st;
+  ConstValue v;
+  st = eval_node(node->rhs, ctx, &v);
+  if (st != EVAL_OK)
+    return st;
+  if (is_integer(node->ty) && v.kind == CONST_INT) {
+    v.integer = convert_int_constant(node->ty, v.integer);
+    v.ty = node->ty;
+  }
+  *out = v;
+  return EVAL_OK;
+}
+
+static EvalStatus eval_binary_node(Node *node, EvalCtx *ctx, ConstValue *out) {
+  switch (node->binary_op) {
+  case BO_ADD:
+  case BO_SUB:
+  case BO_MUL:
+  case BO_DIV:
+  case BO_MOD:
+  case BO_BITAND:
+  case BO_BITOR:
+  case BO_BITXOR:
+  case BO_SHL:
+  case BO_SHR:
+    return eval_binary(node, ctx, out);
+  case BO_EQ:
+  case BO_NE:
+  case BO_LT:
+  case BO_LE:
+    return eval_compare(node, ctx, out);
+  case BO_LOGAND:
+  case BO_LOGOR:
+    return eval_logical(node, ctx, out);
+  case BO_COMMA:
+    return eval_comma(node, ctx, out);
+  default:
+    return fail_eval(ctx, node, EVAL_NOT_CONSTANT);
+  }
 }
 
 static EvalStatus eval_unary(Node *node, EvalCtx *ctx, ConstValue *out) {
@@ -797,23 +884,8 @@ static EvalStatus eval_node(Node *node, EvalCtx *ctx, ConstValue *out) {
       *out = make_int(node->ty, node->val);
     return EVAL_OK;
 
-  case ND_ADD:
-  case ND_SUB:
-  case ND_MUL:
-  case ND_DIV:
-  case ND_MOD:
-  case ND_BITAND:
-  case ND_BITOR:
-  case ND_BITXOR:
-  case ND_SHL:
-  case ND_SHR:
-    return eval_binary(node, ctx, out);
-
-  case ND_EQ:
-  case ND_NE:
-  case ND_LT:
-  case ND_LE:
-    return eval_compare(node, ctx, out);
+  case ND_BINARY:
+    return eval_binary_node(node, ctx, out);
 
   case ND_NEG:
   case ND_BITNOT:
@@ -858,62 +930,6 @@ static EvalStatus eval_node(Node *node, EvalCtx *ctx, ConstValue *out) {
       v.floating = round_float(node->ty, v.floating);
     }
     v.ty = node->ty;
-    *out = v;
-    return EVAL_OK;
-  }
-
-  case ND_LOGAND:
-  case ND_LOGOR: {
-    if (!out) {
-      EvalStatus st = eval_node(node->lhs, ctx, NULL);
-      if (st != EVAL_OK)
-        return st;
-      return eval_node(node->rhs, ctx, NULL);
-    }
-    ConstValue l;
-    EvalStatus st = eval_node(node->lhs, ctx, &l);
-    if (st != EVAL_OK)
-      return st;
-    bool ltruth = value_truth(l);
-    bool short_circuit = node->kind == ND_LOGAND ? !ltruth : ltruth;
-    if (short_circuit) {
-      if (ctx->rules != EVAL_RULES_STATIC) {
-        st = eval_node(node->rhs, ctx, NULL);
-        if (st != EVAL_OK)
-          return st;
-      }
-      *out = make_int(node->ty, node->kind == ND_LOGOR);
-      return EVAL_OK;
-    }
-    ConstValue r;
-    st = eval_node(node->rhs, ctx, &r);
-    if (st != EVAL_OK)
-      return st;
-    *out = make_int(node->ty, value_truth(r));
-    return EVAL_OK;
-  }
-
-  case ND_COMMA: {
-    if (!out) {
-      EvalStatus st = eval_node(node->lhs, ctx, NULL);
-      if (st != EVAL_OK)
-        return st;
-      return eval_node(node->rhs, ctx, NULL);
-    }
-    if (ctx->rules == EVAL_RULES_ICE)
-      return fail_eval(ctx, node, EVAL_INVALID);
-    ConstValue discard;
-    EvalStatus st = eval_node(node->lhs, ctx, &discard);
-    if (st != EVAL_OK)
-      return st;
-    ConstValue v;
-    st = eval_node(node->rhs, ctx, &v);
-    if (st != EVAL_OK)
-      return st;
-    if (is_integer(node->ty) && v.kind == CONST_INT) {
-      v.integer = convert_int_constant(node->ty, v.integer);
-      v.ty = node->ty;
-    }
     *out = v;
     return EVAL_OK;
   }

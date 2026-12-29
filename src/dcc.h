@@ -275,30 +275,13 @@ Type *type_usual_arithmetic_conversion(Type *t1, Type *t2);
 typedef enum {
   ND_NULL_EXPR, // Do nothing
   ND_NEG,       // unary -
-  ND_ADD,       // +
-  ND_SUB,       // -
-  ND_MUL,       // *
-  ND_DIV,       // /
-  ND_MOD,       // %
-  ND_BITAND,    // &
-  ND_BITOR,     // |
-  ND_BITXOR,    // ^
-  ND_SHL,       // <<
-  ND_SHR,       // >>
-  ND_EQ,        // ==
-  ND_NE,        // !=
-  ND_LT,        // <
-  ND_LE,        // <=
-  ND_ASSIGN,    // =
+  ND_BINARY,    // Binary operator; see BinaryOp
   ND_COND,      // ?:
-  ND_COMMA,     // ,
   ND_MEMBER,    // . (struct member access)
   ND_ADDR,      // unary &
   ND_DEREF,     // unary *
   ND_NOT,       // !
   ND_BITNOT,    // ~
-  ND_LOGAND,    // &&
-  ND_LOGOR,     // ||
   ND_RETURN,    // "return"
   ND_IF,        // "if"
   ND_FOR,       // "for" or "while"
@@ -321,16 +304,6 @@ typedef enum {
   ND_ASM,       // "asm"
   ND_CAS,       // Atomic compare-and-swap
   ND_EXCH,      // Atomic exchange
-  ND_SA_ADD,    // +=
-  ND_SA_SUB,    // -=
-  ND_SA_MUL,    // *=
-  ND_SA_DIV,    // /=
-  ND_SA_MOD,    // %=
-  ND_SA_BITAND, // &=
-  ND_SA_BITOR,  // |=
-  ND_SA_BITXOR, // ^=
-  ND_SA_SHL,    // <<=
-  ND_SA_SHR,    // >>=
   ND_ALLOCA,    // alloca
   ND_VA_START,  // va_start
   ND_VA_END,    // va_end
@@ -341,6 +314,37 @@ typedef enum {
   // used to replace comma lowering
   ND__SEQ,
 } NodeKind;
+
+typedef enum {
+  BO_ADD,           // +
+  BO_SUB,           // -
+  BO_MUL,           // *
+  BO_DIV,           // /
+  BO_MOD,           // %
+  BO_BITAND,        // &
+  BO_BITOR,         // |
+  BO_BITXOR,        // ^
+  BO_SHL,           // <<
+  BO_SHR,           // >>
+  BO_EQ,            // ==
+  BO_NE,            // !=
+  BO_LT,            // <
+  BO_LE,            // <=
+  BO_LOGAND,        // &&
+  BO_LOGOR,         // ||
+  BO_ASSIGN,        // =
+  BO_COMMA,         // ,
+  BO_ADD_ASSIGN,    // +=
+  BO_SUB_ASSIGN,    // -=
+  BO_MUL_ASSIGN,    // *=
+  BO_DIV_ASSIGN,    // /=
+  BO_MOD_ASSIGN,    // %=
+  BO_BITAND_ASSIGN, // &=
+  BO_BITOR_ASSIGN,  // |=
+  BO_BITXOR_ASSIGN, // ^=
+  BO_SHL_ASSIGN,    // <<=
+  BO_SHR_ASSIGN,    // >>=
+} BinaryOp;
 
 // Ordered sequence of expression nodes for ND__SEQ.
 ARRAY_DEFINE(NodeSeq, Node *, seq_push, 8)
@@ -369,8 +373,13 @@ typedef enum {
 struct Node {
   NodeKind kind : 16;         // Node kind
   ValueCategory category : 8; // Value category before decay
-  CastKind cast_kind : 8;     // Cast classification; CAST_NONE if not a cast
-  Node *next;                 // Next node
+  // Active member selected by kind: cast_kind for ND_CAST, binary_op for
+  // ND_BINARY.
+  union {
+    CastKind cast_kind : 8;
+    BinaryOp binary_op : 8;
+  };
+  Node *next; // Next node
   Type *ty; // Type, e.g. int or pointer to int or function calling return type
   Token *tok; // Representative token
 
