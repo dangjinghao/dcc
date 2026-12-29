@@ -60,6 +60,35 @@ int local_multi(void) {
   return x * 100 + y * 10 + b + z;
 }
 
+// Omitted names in function type parameters are function type suffixes.
+typedef int decl_arg_t;
+typedef int decl_fn_t(int);
+typedef int ellipsis_fn_t(...);
+
+int zero_arg_fn(void) { return 7; }
+
+int f1(int (), int);
+int f1(int (*fn)(), int y) { return fn() + y; }
+
+int f2(int (int x), int);
+int f2(int (*fn)(int), int y) { return fn(y); }
+
+int f3(int (int), int);
+int f3(int (*fn)(int), int y) { return fn(y) * 2; }
+
+int f4(int (*[4])(int), int);
+int f4(int (**fns)(int), int y) { return fns[0](y) + fns[1](y); }
+
+int f5(int (int()), int (*)());
+int apply_zero(int (*cb)()) { return cb() + 1; }
+int f5(int (*fn)(int (*)()), int (*cb)()) { return fn(cb); }
+
+int f6(int (decl_arg_t), int);
+int f6(int (*fn)(decl_arg_t), int y) { return fn(y) + 100; }
+
+int paren_param(int (value), int add) { return value + add; }
+int (paren_var) = 17;
+
 int main() {
   ASSERT(1, multi_a);
   ASSERT(2, multi_b);
@@ -91,6 +120,23 @@ int main() {
   ASSERT(19, callback_param(factory_inc, 11, mixed));
 
   ASSERT(736, local_multi());
+
+  ASSERT(12, f1(zero_arg_fn, 5));
+  ASSERT(11, f2(factory_inc, 10));
+  ASSERT(22, f3(factory_inc, 10));
+  int (*fns[4])(int) = {factory_inc, factory_dec, factory_inc,
+                        factory_dec};
+  ASSERT(20, f4(fns, 10));
+  ASSERT(8, f5(apply_zero, zero_arg_fn));
+  ASSERT(113, f6(factory_inc, 12));
+  ASSERT(13, paren_param(9, 4));
+  ASSERT(17, paren_var);
+
+  ASSERT(1, __builtin_types_compatible_p(int (int), decl_fn_t));
+  ASSERT(1, __builtin_types_compatible_p(int (decl_arg_t), decl_fn_t));
+  ASSERT(1, __builtin_types_compatible_p(int (), int (void)));
+  ASSERT(1, __builtin_types_compatible_p(int (...), ellipsis_fn_t));
+  ASSERT(0, __builtin_types_compatible_p(int (int), int (*)(int)));
 
   printf("ok\n");
 }

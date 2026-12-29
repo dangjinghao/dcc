@@ -916,8 +916,11 @@ static Declarator func_params(Parser *p, Type *ty) {
   p->param = NULL;
 
   while (!check(p, TK_RPAREN)) {
-    if (param_types.len > 0)
+    if (param_types.len > 0) {
       expect(p, TK_COMMA);
+      if (check(p, TK_RPAREN))
+        error_tok(peek(p), "expected parameter declaration");
+    }
 
     if (check(p, TK_ELLIPSIS)) {
       is_variadic = true;
@@ -1075,6 +1078,17 @@ static Type *pointers(Parser *p, Type *ty) {
   return ty;
 }
 
+// A "(...)" suffix with no name is a function type, not a grouped declarator.
+static bool is_grouped_declarator(Parser *p, bool allow_abstract) {
+  if (!check(p, TK_LPAREN))
+    return false;
+  if (!allow_abstract)
+    return true;
+  Token *tok = lookahead(p, 1);
+  return tok->kind != TK_RPAREN && tok->kind != TK_ELLIPSIS &&
+         !is_typename(p, tok);
+}
+
 // declarator = pointers ("(" ident ")" | "(" declarator ")" | ident)
 // type-suffix
 static Declarator declarator_inner(Parser *p, Declarator decl) {
@@ -1084,7 +1098,7 @@ static Declarator declarator_inner(Parser *p, Declarator decl) {
     decl.params = (ParamDeclArray){};
   decl.ty = ty;
 
-  if (check(p, TK_LPAREN)) {
+  if (is_grouped_declarator(p, p->param != NULL)) {
     Token *start = peek(p);
     Type dummy = {};
     p->trial_depth++;
@@ -1121,7 +1135,7 @@ static Declarator declarator(Parser *p, Type *ty) {
 static Type *abstract_declarator(Parser *p, Type *ty) {
   ty = pointers(p, ty);
 
-  if (check(p, TK_LPAREN)) {
+  if (is_grouped_declarator(p, true)) {
     Token *start = peek(p);
     Type dummy = {};
     p->trial_depth++;
