@@ -9,6 +9,16 @@ int shadow_param(int x) {
   return x;
 }
 
+// Inner ordinary variable shadows a parameter, then the parameter is restored.
+int shadow_param_local(int x) {
+  {
+    int x = 11;
+    if (x != 11)
+      return 0;
+  }
+  return x;
+}
+
 // Inner extern shadows a typedef, then the typedef is restored.
 int shadow_typedef(void) {
   typedef int T;
@@ -47,6 +57,7 @@ int get_y(void) { return y; }
 
 int main() {
   ASSERT(1, shadow_param(1));
+  ASSERT(9, shadow_param_local(9));
   ASSERT(7, get_x());
   ASSERT(3, shadow_typedef());
   ASSERT(9, get_T());

@@ -227,6 +227,7 @@ static void parse_gvar_decl(Parser *p, VarAttr *attr, Declarator *decl,
 static bool parse_func_decl(Parser *p, VarAttr *attr, Declarator *decl);
 static void attribute_list(Parser *p, Type *ty, bool record_definition);
 static void parse_asm_label(Parser *p, Obj *fn);
+static char *get_ident(Token *tok);
 
 static int align_down(int n, int align) {
   return align_to(n - align + 1, align);
@@ -385,11 +386,23 @@ static VarScope *lookup_current_scope(Parser *p, char *name) {
 static void bind_var(Parser *p, Token *tok, char *name, Obj *var) {
   VarScope *sc = lookup_current_scope(p, name);
   if (sc) {
+    if (var->kind == OBJ_LOCAL && sc->var)
+      error_tok(tok, "redefinition of %s", name);
     if (sc->var != var)
       error_tok(tok, "redeclared as a different kind of symbol");
     return;
   }
   push_scope(p, name)->var = var;
+}
+
+// A block-scope typedef or enum constant must not replace a same-scope
+// variable or parameter.
+static void reject_block_var_conflict(Parser *p, Token *tok, char *name) {
+  if (p->scope->next == NULL)
+    return;
+  VarScope *sc = lookup_current_scope(p, name);
+  if (sc && sc->var)
+    error_tok(tok, "redeclared as a different kind of symbol");
 }
 
 // Resolve C linkage for a file-scope variable or function declaration,
@@ -522,13 +535,14 @@ static Obj *new_var(char *name, Type *ty, ObjKind kind) {
   return var;
 }
 
-static Obj *new_lvar(Parser *p, char *name, Type *ty) {
+static Obj *new_lvar(Parser *p, Token *name_tok, Type *ty) {
+  char *name = name_tok ? get_ident(name_tok) : "";
   Obj *var = new_var(name, ty, OBJ_LOCAL);
   // Temporaries parsed outside functions are not owned by any function.
   if (p->fn)
     obj_array_push(&p->fn->obj->fn->locals, var);
-  if (name && *name)
-    push_scope(p, name)->var = var;
+  if (name_tok)
+    bind_var(p, name_tok, name, var);
   return var;
 }
 
@@ -1102,6 +1116,7 @@ static Type *enum_specifier(Parser *p) {
 
     Token *name_tok = peek(p);
     char *name = get_ident(name_tok);
+    reject_block_var_conflict(p, name_tok, name);
     advance(p);
 
     if (consume(p, TK_ASSIGN)) {
@@ -1167,7 +1182,7 @@ static void compute_vla_size(Parser *p, Expr *seq, Type *ty, Token *tok) {
   else
     base_sz = new_num(type_size(elem), tok);
 
-  ty->vla.size = new_lvar(p, "", ty_ulong);
+  ty->vla.size = new_lvar(p, NULL, ty_ulong);
   Expr *expr = new_binary(BO_ASSIGN, new_var_node(ty->vla.size, tok),
                           new_binary(BO_MUL, ty->vla.len, base_sz, tok), tok);
   seq_add_node(seq, expr);
@@ -1287,7 +1302,7 @@ static Stmt *declaration(Parser *p, Type *basety, VarAttr *attr,
       if (check(p, TK_ASSIGN))
         error_tok(peek(p), "variable-sized object may not be initialized");
 
-      Obj *var = new_lvar(p, get_ident(decl.name), ty);
+      Obj *var = new_lvar(p, decl.name, ty);
       after_declaration(p, var);
       Token *name_tok = decl.name;
       Expr *expr = new_binary(BO_ASSIGN, new_vla_ptr(var, name_tok),
@@ -1297,7 +1312,7 @@ static Stmt *declaration(Parser *p, Type *basety, VarAttr *attr,
       continue;
     }
 
-    Obj *var = new_lvar(p, get_ident(decl.name), ty);
+    Obj *var = new_lvar(p, decl.name, ty);
     after_declaration(p, var);
     if (attr && attr->align)
       var->align = attr->align;
@@ -2242,13 +2257,11 @@ static Stmt *stmt(Parser *p) {
   return expr_stmt(p);
 }
 
-// compound-stmt = (typedef | declaration | stmt)* "}"
-static Stmt *compound_stmt(Parser *p) {
+// Parse a compound statement in the current scope.
+static Stmt *compound_stmt_body(Parser *p) {
   BlockStmt *node = new_block_stmt(peek(p));
   Stmt head = {};
   Stmt *cur = &head;
-
-  enter_scope(p);
 
   while (!check(p, TK_RBRACE)) {
     if (is_typename(p, peek(p)) && lookahead(p, 1)->kind != TK_COLON) {
@@ -2266,11 +2279,17 @@ static Stmt *compound_stmt(Parser *p) {
     }
   }
 
-  leave_scope(p);
-
   node->body = head.next;
   expect(p, TK_RBRACE);
   return &node->base;
+}
+
+// compound-stmt = (typedef | declaration | stmt)* "}"
+static Stmt *compound_stmt(Parser *p) {
+  enter_scope(p);
+  Stmt *node = compound_stmt_body(p);
+  leave_scope(p);
+  return node;
 }
 
 // expr-stmt = expr? ";"
@@ -2313,7 +2332,7 @@ static Expr *parse_conditional_rhs(Parser *p, Expr *cond, Token *tok,
   if (consume(p, TK_COLON)) {
     // [GNU] Compile `a ?: b` as `tmp = a, (tmp ? tmp : b)`.
     cond = sema_value(cond);
-    Obj *var = new_lvar(p, "", cond->ty);
+    Obj *var = new_lvar(p, NULL, cond->ty);
     Expr *lhs = new_binary(BO_ASSIGN, new_var_node(var, tok), cond, tok);
     CondExpr *rhs = new_cond_expr(tok);
     rhs->cond = new_var_node(var, tok);
@@ -2489,7 +2508,7 @@ static Expr *parse_compound_literal(Parser *p, Type *ty, Token *start) {
     return new_var_node(var, start);
   }
 
-  Obj *var = new_lvar(p, "", ty);
+  Obj *var = new_lvar(p, NULL, ty);
   Expr *lhs = lvar_initializer(p, var);
   Expr *rhs = new_var_node(var, init_tok);
   // Keep the original type so outer contexts such as sizeof/_Alignof
@@ -3373,7 +3392,9 @@ static void parse_typedef(Parser *p, Type *basety) {
       decl.ty = copy_type(decl.ty);
       attribute_list(p, decl.ty, false);
     }
-    push_scope(p, get_ident(decl.name))->type_def = decl.ty;
+    char *name = get_ident(decl.name);
+    reject_block_var_conflict(p, decl.name, name);
+    push_scope(p, name)->type_def = decl.ty;
   }
 }
 
@@ -3383,7 +3404,7 @@ static void create_param_lvars(Parser *p, Type *fty, ParamDeclArray *params) {
     ParamDecl *param = &params->data[i];
     if (!param->name)
       error_tok(param->name_pos, "parameter name omitted");
-    new_lvar(p, get_ident(param->name), fty->func.params[i]);
+    new_lvar(p, param->name, fty->func.params[i]);
   }
 }
 
@@ -3543,7 +3564,7 @@ static bool parse_func_decl(Parser *p, VarAttr *attr, Declarator *decl) {
   p->fn = &fn_ctx;
   enter_scope(p);
   if (is_large_agg_type(fty->func.ret))
-    new_lvar(p, "", pointer_to(fty->func.ret));
+    new_lvar(p, NULL, pointer_to(fty->func.ret));
   // Use decl->ty rather than fty so parameter locals keep the definition's
   // declared types instead of the composite type.
   create_param_lvars(p, decl->ty, &decl->params);
@@ -3555,7 +3576,8 @@ static bool parse_func_decl(Parser *p, VarAttr *attr, Declarator *decl) {
       p, fn->name, array_of(ty_char, strlen(fn->name) + 1), body_tok);
   push_scope(p, "__func__")->var = func_name_str;
   push_scope(p, "__FUNCTION__")->var = func_name_str;
-  func->body = compound_stmt(p);
+  // The function body's outermost scope is shared with the parameters.
+  func->body = compound_stmt_body(p);
   leave_scope(p);
   resolve_goto_labels(&fn_ctx);
   p->fn = prev_fn;
