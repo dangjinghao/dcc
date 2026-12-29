@@ -1,3 +1,4 @@
+// expected-error: not a modifiable lvalue
 struct S {
   const int x;
 };

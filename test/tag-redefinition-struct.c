@@ -1,3 +1,4 @@
+// expected-error: redefinition of struct S
 struct S {
   int a;
 };

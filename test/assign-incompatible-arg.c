@@ -1,3 +1,4 @@
+// expected-error: incompatible assignment
 struct A {
   int x;
 };
