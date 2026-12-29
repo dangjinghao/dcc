@@ -63,3 +63,23 @@ void sem_cond_array_ptr(int flag, int (*p)[], int (*q)[3]) { flag ? p : q; }
 /* Pointer semantics probes. */
 void sem_ptr_diff(int *p, int *q) { p - q; }
 void sem_ptr_cmp(int *p, int *q) { p < q; }
+
+/* Nested switch traversal probes: case_next/default_case are auxiliary links. */
+int sem_nested_switch(int x, int y) {
+  switch (x) {
+  case 1:
+    switch (y) {
+    case 2:
+      return 3;
+    default:
+      return 4;
+    }
+  case 6:
+    break;
+  default:
+    return 5;
+  }
+  return 0;
+}
+
+double sem_double_literal(void) { return 1.25; }

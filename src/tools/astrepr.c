@@ -173,8 +173,46 @@ static void write_node(ReprCtx *ctx, Node *n);
 static void write_type(ReprCtx *ctx, Type *ty);
 static void write_member(ReprCtx *ctx, Member *mem);
 
-static void write_node_list(ReprCtx *ctx, ChildList *cl, Node *n) {
+static void write_node_child(ReprCtx *ctx, ChildList *cl, Node *n) {
+  if (!n)
+    return;
+  childlist_add_start(cl);
+  write_node(ctx, n);
+}
+
+static void write_type_child(ReprCtx *ctx, ChildList *cl, Type *ty) {
+  if (!ty)
+    return;
+  childlist_add_start(cl);
+  write_type(ctx, ty);
+}
+
+static void write_obj_child(ReprCtx *ctx, ChildList *cl, Obj *o) {
+  if (!o)
+    return;
+  childlist_add_start(cl);
+  write_obj(ctx, o);
+}
+
+static void write_member_child(ReprCtx *ctx, ChildList *cl, Member *mem) {
+  if (!mem)
+    return;
+  childlist_add_start(cl);
+  write_member(ctx, mem);
+}
+
+// Statement and argument lists both use next today, so they share this
+// traversal; the comment records both relationships for the layout migration.
+static void write_next_list(ReprCtx *ctx, ChildList *cl, Node *n) {
   for (Node *cur = n; cur; cur = cur->next) {
+    childlist_add_start(cl);
+    write_node(ctx, cur);
+  }
+}
+
+// Switch case links are auxiliary references; never walk them via next.
+static void write_case_list(ReprCtx *ctx, ChildList *cl, Node *n) {
+  for (Node *cur = n; cur; cur = cur->case_next) {
     childlist_add_start(cl);
     write_node(ctx, cur);
   }
@@ -299,26 +337,89 @@ static void write_obj(ReprCtx *ctx, Obj *o) {
   fprintf(ctx->out, "}");
 }
 
+static bool is_stmt(NodeKind kind) {
+  switch (kind) {
+  case ND_RETURN:
+  case ND_IF:
+  case ND_FOR:
+  case ND_DO:
+  case ND_SWITCH:
+  case ND_CASE:
+  case ND_BLOCK:
+  case ND_GOTO:
+  case ND_GOTO_EXPR:
+  case ND_LABEL:
+  case ND_EXPR_STMT:
+  case ND_ASM:
+    return true;
+  default:
+    return false;
+  }
+}
+
 static char *node_label(Node *n) {
   const char *kind = NodeKind_string[n->kind];
-  char *label = NULL;
-  if (n->kind == ND_NUM) {
-    label = format("%s %llu", kind, (unsigned long long)n->val);
-  } else if (n->kind == ND_VAR && n->var && n->var->name) {
-    label = format("%s %s", kind, n->var->name);
-  } else if (n->kind == ND_LABEL && n->label) {
-    label = format("%s %s", kind, n->label);
-  } else {
-    label = format("%s", kind);
+  char *label = NodeKind_string[n->kind];
+
+  switch (n->kind) {
+  case ND_NUM:
+    if (n->ty && is_flonum(n->ty))
+      label = format("%s %Lg", kind, n->fval);
+    else
+      label = format("%s %llu", kind, (unsigned long long)n->val);
+    break;
+  case ND_VAR:
+    if (n->var && n->var->name)
+      label = format("%s %s", kind, n->var->name);
+    break;
+  case ND_LABEL:
+    if (n->label)
+      label = format("%s %s", kind, n->label);
+    break;
+  default:
+    break;
   }
-  if (n->category != VC_NONE)
+
+  // Statements do not own ty or category.
+  if (!is_stmt(n->kind) && n->category != VC_NONE)
     label = format("%s %s", label, ValueCategory_string[n->category]);
-  if (n->kind == ND_CAST)
+
+  switch (n->kind) {
+  case ND_CAST:
     label = format("%s %s", label, CastKind_string[n->cast_kind]);
-  if (n->compute_ty)
-    label =
-        format("%s compute=%s", label, TypeKind_string[n->compute_ty->kind]);
+    break;
+  case ND_SA_ADD:
+  case ND_SA_SUB:
+  case ND_SA_MUL:
+  case ND_SA_DIV:
+  case ND_SA_MOD:
+  case ND_SA_BITAND:
+  case ND_SA_BITOR:
+  case ND_SA_BITXOR:
+  case ND_SA_SHL:
+  case ND_SA_SHR:
+    if (n->compute_ty)
+      label =
+          format("%s compute=%s", label, TypeKind_string[n->compute_ty->kind]);
+    break;
+  default:
+    break;
+  }
   return label;
+}
+
+static void write_cas(ReprCtx *ctx, ChildList *cl, Node *n) {
+  if (!n->cas_addr && !n->cas_old && !n->cas_new)
+    return;
+  childlist_add_start(cl);
+  fprintf(ctx->out, "{\"name\":\"cas\"");
+  ChildList casl;
+  childlist_init(&casl, ctx->out);
+  write_node_child(ctx, &casl, n->cas_addr);
+  write_node_child(ctx, &casl, n->cas_old);
+  write_node_child(ctx, &casl, n->cas_new);
+  childlist_close(&casl);
+  fprintf(ctx->out, "}");
 }
 
 static void write_node(ReprCtx *ctx, Node *n) {
@@ -339,84 +440,120 @@ static void write_node(ReprCtx *ctx, Node *n) {
   ChildList cl;
   childlist_init(&cl, ctx->out);
 
-  if (n->ty) {
-    childlist_add_start(&cl);
-    write_type(ctx, n->ty);
-  }
-  if (n->lhs) {
-    childlist_add_start(&cl);
-    write_node(ctx, n->lhs);
-  }
-  if (n->rhs) {
-    childlist_add_start(&cl);
-    write_node(ctx, n->rhs);
-  }
-  if (n->cond) {
-    childlist_add_start(&cl);
-    write_node(ctx, n->cond);
-  }
-  if (n->then) {
-    childlist_add_start(&cl);
-    write_node(ctx, n->then);
-  }
-  if (n->_else) {
-    childlist_add_start(&cl);
-    write_node(ctx, n->_else);
-  }
-  if (n->init) {
-    childlist_add_start(&cl);
-    write_node(ctx, n->init);
-  }
-  if (n->inc) {
-    childlist_add_start(&cl);
-    write_node(ctx, n->inc);
-  }
-  if (n->body) {
-    write_node_list(ctx, &cl, n->body);
-  }
-  if (n->args) {
-    write_node_list(ctx, &cl, n->args);
-  }
-  if (n->kind == ND__SEQ && n->_seq) {
-    for (int idx = 0; idx < n->_seq->len; idx++) {
-      childlist_add_start(&cl);
-      write_node(ctx, n->_seq->data[idx]);
+  // Read only the fields owned by the current node kind. Expression kinds
+  // carry ty/category; statement kinds do not.
+  if (!is_stmt(n->kind))
+    write_type_child(ctx, &cl, n->ty);
+
+  switch (n->kind) {
+  case ND_NULL_EXPR:
+  case ND_NUM:
+  case ND_LABEL_VAL:
+  case ND_GOTO:
+  case ND_ASM:
+    // goto_next/asm_str are not syntax-tree children.
+    break;
+  case ND_VAR:
+  case ND_VLA_PTR:
+  case ND_MEMZERO:
+    write_obj_child(ctx, &cl, n->var);
+    break;
+  case ND_ADD:
+  case ND_SUB:
+  case ND_MUL:
+  case ND_DIV:
+  case ND_MOD:
+  case ND_BITAND:
+  case ND_BITOR:
+  case ND_BITXOR:
+  case ND_SHL:
+  case ND_SHR:
+  case ND_EQ:
+  case ND_NE:
+  case ND_LT:
+  case ND_LE:
+  case ND_ASSIGN:
+  case ND_COMMA:
+  case ND_LOGAND:
+  case ND_LOGOR:
+  case ND_EXCH:
+  case ND_SA_ADD:
+  case ND_SA_SUB:
+  case ND_SA_MUL:
+  case ND_SA_DIV:
+  case ND_SA_MOD:
+  case ND_SA_BITAND:
+  case ND_SA_BITOR:
+  case ND_SA_BITXOR:
+  case ND_SA_SHL:
+  case ND_SA_SHR:
+  case ND_VA_START:
+  case ND_VA_COPY:
+    write_node_child(ctx, &cl, n->lhs);
+    write_node_child(ctx, &cl, n->rhs);
+    break;
+  case ND_NEG:
+  case ND_NOT:
+  case ND_BITNOT:
+  case ND_ADDR:
+  case ND_DEREF:
+  case ND_CAST:
+  case ND_ALLOCA:
+  case ND_VA_END:
+  case ND_POST_DEC:
+  case ND_POST_INC:
+  case ND_RETURN:
+  case ND_EXPR_STMT:
+  case ND_GOTO_EXPR:
+  case ND_CASE:
+  case ND_LABEL:
+    write_node_child(ctx, &cl, n->lhs);
+    break;
+  case ND_COND:
+  case ND_IF:
+    write_node_child(ctx, &cl, n->cond);
+    write_node_child(ctx, &cl, n->then);
+    write_node_child(ctx, &cl, n->_else);
+    break;
+  case ND_MEMBER:
+    write_node_child(ctx, &cl, n->lhs);
+    write_member_child(ctx, &cl, n->member);
+    break;
+  case ND_FUNCALL:
+    write_node_child(ctx, &cl, n->lhs);
+    write_next_list(ctx, &cl, n->args);
+    break;
+  case ND_STMT_EXPR:
+  case ND_BLOCK:
+    write_next_list(ctx, &cl, n->body);
+    break;
+  case ND_CAS:
+    write_cas(ctx, &cl, n);
+    break;
+  case ND__SEQ:
+    if (n->_seq) {
+      for (int idx = 0; idx < n->_seq->len; idx++) {
+        childlist_add_start(&cl);
+        write_node(ctx, n->_seq->data[idx]);
+      }
     }
-  }
-  if (n->case_next) {
-    write_node_list(ctx, &cl, n->case_next);
-  }
-  if (n->default_case) {
-    childlist_add_start(&cl);
-    write_node(ctx, n->default_case);
-  }
-  if (n->cas_addr || n->cas_old || n->cas_new) {
-    childlist_add_start(&cl);
-    fprintf(ctx->out, "{\"name\":\"cas\"");
-    ChildList casl;
-    childlist_init(&casl, ctx->out);
-    if (n->cas_addr) {
-      childlist_add_start(&casl);
-      write_node(ctx, n->cas_addr);
-    }
-    if (n->cas_old) {
-      childlist_add_start(&casl);
-      write_node(ctx, n->cas_old);
-    }
-    if (n->cas_new) {
-      childlist_add_start(&casl);
-      write_node(ctx, n->cas_new);
-    }
-    childlist_close(&casl);
-    fprintf(ctx->out, "}");
-  }
-  if (n->var) {
-    childlist_add_start(&cl);
-    write_obj(ctx, n->var);
-  }
-  if (n->member) {
-    childlist_add_start(&cl);
-    write_member(ctx, n->member);
+    break;
+  case ND_FOR:
+    write_node_child(ctx, &cl, n->cond);
+    write_node_child(ctx, &cl, n->then);
+    write_node_child(ctx, &cl, n->init);
+    write_node_child(ctx, &cl, n->inc);
+    break;
+  case ND_DO:
+    write_node_child(ctx, &cl, n->cond);
+    write_node_child(ctx, &cl, n->then);
+    break;
+  case ND_SWITCH:
+    write_node_child(ctx, &cl, n->cond);
+    write_node_child(ctx, &cl, n->then);
+    write_case_list(ctx, &cl, n->case_next);
+    write_node_child(ctx, &cl, n->default_case);
+    break;
   }
 
   childlist_close(&cl);
