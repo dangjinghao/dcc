@@ -3161,7 +3161,7 @@ static Type *union_decl(Parser *p) {
   int align = type_align(ty);
   int size = type_size(ty);
   for (Member *mem = record->members; mem; mem = mem->next) {
-    if (align < mem->align)
+    if (!record->is_packed && align < mem->align)
       align = mem->align;
     int mem_size = type_size(mem->ty);
     if (size < mem_size)

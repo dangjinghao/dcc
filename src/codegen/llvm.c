@@ -340,8 +340,7 @@ static int eightbyte_data_bits(Type *ty, int start_offset) {
 }
 
 static void sse_eightbyte_scan(Type *ty, int offset, int start_offset,
-                               int *sse_bytes, int *first_float_offset,
-                               bool *has_double) {
+                               unsigned *float_lane_mask, bool *has_double) {
   ty = unwrap_atomic(ty);
   if (!ty)
     return;
@@ -351,7 +350,7 @@ static void sse_eightbyte_scan(Type *ty, int offset, int start_offset,
       return;
     for (int i = 0; i < ty->array.len; i++)
       sse_eightbyte_scan(ty->array.elem, offset + i * elem_size, start_offset,
-                         sse_bytes, first_float_offset, has_double);
+                         float_lane_mask, has_double);
     return;
   }
   if (ty->kind == TY_STRUCT || ty->kind == TY_UNION) {
@@ -360,8 +359,8 @@ static void sse_eightbyte_scan(Type *ty, int offset, int start_offset,
     for (Member *m = ty->record->members; m; m = m->next) {
       if (m->is_bitfield)
         continue;
-      sse_eightbyte_scan(m->ty, offset + m->offset, start_offset, sse_bytes,
-                         first_float_offset, has_double);
+      sse_eightbyte_scan(m->ty, offset + m->offset, start_offset,
+                         float_lane_mask, has_double);
     }
     return;
   }
@@ -373,25 +372,23 @@ static void sse_eightbyte_scan(Type *ty, int offset, int start_offset,
   if (begin >= end)
     return;
   if (ty->kind == TY_FLOAT) {
-    if (*sse_bytes == 0)
-      *first_float_offset = begin - start_offset;
-    *sse_bytes += end - begin;
+    if (offset == start_offset)
+      *float_lane_mask |= 1u;
+    if (offset == start_offset + 4)
+      *float_lane_mask |= 2u;
   } else if (ty->kind == TY_DOUBLE || ty->kind == TY_LDOUBLE) {
     *has_double = true;
   }
 }
 
 static LLVMTypeRef sse_eightbyte_type(Type *ty, int start_offset) {
-  int sse_bytes = 0;
-  int first_float_offset = 0;
+  unsigned float_lane_mask = 0;
   bool has_double = false;
-  sse_eightbyte_scan(unwrap_atomic(ty), 0, start_offset, &sse_bytes,
-                     &first_float_offset, &has_double);
-  if (has_double)
-    return LLVMDoubleTypeInContext(C);
-  if (first_float_offset == 0 && sse_bytes == 8)
+  sse_eightbyte_scan(unwrap_atomic(ty), 0, start_offset, &float_lane_mask,
+                     &has_double);
+  if (float_lane_mask == 3)
     return LLVMVectorType(LLVMFloatTypeInContext(C), 2);
-  if (first_float_offset == 0 && sse_bytes > 0 && sse_bytes < 8)
+  if (float_lane_mask == 1 && !has_double)
     return LLVMFloatTypeInContext(C);
   return LLVMDoubleTypeInContext(C);
 }
@@ -509,6 +506,26 @@ static bool reserve_arg_regs(ABIRegCounts *available, ABIRegCounts needed) {
 
 static LLVMTypeRef byte_array_type(Type *ty) {
   return LLVMArrayType2(LLVMInt8TypeInContext(C), type_size(ty));
+}
+
+// Union values use exact-size integer chunks so copies preserve padding and
+// alignment without splitting x86_fp80 into bytes. A zero-length vector field
+// keeps larger alignments without assuming i128/i256 alignment.
+// Ref: AMD64 psABI 3.2.3 (classification follows C object layout).
+static LLVMTypeRef union_llvm_type(Type *ty) {
+  int size = type_size(ty);
+  int align = type_align(ty);
+  if (size <= 0)
+    return LLVMInt8TypeInContext(C);
+  int chunk = align < 8 ? align : 8;
+  LLVMTypeRef chunks =
+      LLVMArrayType2(LLVMIntTypeInContext(C, chunk * 8), size / chunk);
+  if (align <= 8)
+    return chunks;
+  LLVMTypeRef anchor =
+      LLVMArrayType2(LLVMVectorType(LLVMInt8TypeInContext(C), align), 0);
+  LLVMTypeRef fields[] = {chunks, anchor};
+  return LLVMStructTypeInContext(C, fields, 2, false);
 }
 
 typedef enum {
@@ -688,18 +705,8 @@ static LLVMTypeRef type_convert(Type *ty) {
     free(params);
     return r;
   }
-  case TY_UNION: {
-    // find max type member and init union as this type
-    Member *members = ty->record->members;
-    if (!members)
-      return LLVMInt8TypeInContext(C);
-    Type *max_ty = members->ty;
-    for (Member *mem = members; mem; mem = mem->next) {
-      if (type_size(max_ty) < type_size(mem->ty))
-        max_ty = mem->ty;
-    }
-    return type_convert(max_ty);
-  }
+  case TY_UNION:
+    return union_llvm_type(ty);
   case TY_VLA:
     return type_convert(pointer_to(ty->vla.elem));
   default:
@@ -708,33 +715,17 @@ static LLVMTypeRef type_convert(Type *ty) {
   unreachable();
 }
 
-// Write an integer value into a byte buffer at the given offset,
-// using the size-dependent width for correct layout.
+// x86-64 little-endian buffer helpers.
 static void write_buf(char *buf, uint64_t val, int sz) {
-  if (sz == 1)
-    *buf = val;
-  else if (sz == 2)
-    *(uint16_t *)buf = val;
-  else if (sz == 4)
-    *(uint32_t *)buf = val;
-  else if (sz == 8)
-    *(uint64_t *)buf = val;
-  else
-    unreachable();
+  assert(sz == 1 || sz == 2 || sz == 4 || sz == 8);
+  memcpy(buf, &val, sz);
 }
 
-// Read an integer from a byte buffer with the given size.
 static uint64_t read_buf(char *buf, int sz) {
-  if (sz == 1)
-    return *(uint8_t *)buf;
-  else if (sz == 2)
-    return *(uint16_t *)buf;
-  else if (sz == 4)
-    return *(uint32_t *)buf;
-  else if (sz == 8)
-    return *(uint64_t *)buf;
-  else
-    unreachable();
+  assert(sz == 1 || sz == 2 || sz == 4 || sz == 8);
+  uint64_t v = 0;
+  memcpy(&v, buf, sz);
+  return v;
 }
 
 static uint64_t bitfield_mask(int width) {
@@ -927,7 +918,7 @@ static void collect_relocs_rec(Type *ty, Initializer *init, int base_offset,
     reloc_array_push(relocs, (RelocEntry){base_offset, type_size(ty), val});
 }
 
-static LLVMValueRef init_bitfield_struct_global(Type *ty, Initializer *init) {
+static LLVMValueRef init_storage_global(Type *ty, Initializer *init) {
   int sz = type_size(ty);
   uint8_t *buf = calloc(sz, 1);
   fill_init_buf(ty, init, buf);
@@ -970,7 +961,9 @@ static LLVMValueRef init_bitfield_struct_global(Type *ty, Initializer *init) {
     free(gap_bytes);
   }
 
-  bool packed = ty->record->is_packed || n_reloc > 0;
+  bool packed = ((ty->kind == TY_STRUCT || ty->kind == TY_UNION) &&
+                 ty->record->is_packed) ||
+                n_reloc > 0;
   LLVMValueRef r = LLVMConstStructInContext(C, elems, n_elems, packed);
   free(elems);
   free(reloc_list.data);
@@ -990,28 +983,9 @@ static LLVMValueRef init_global_data(Type *ty, Initializer *init) {
     init_val = LLVMConstArray2(type_convert(uty->array.elem), cv_array,
                                uty->array.len);
     free(cv_array);
-  } else if (uty->kind == TY_UNION) {
-    Member *init_mem = init->mem;
-    if (init_mem) {
-      // create specific union type
-      LLVMValueRef val =
-          init_global_data(init_mem->ty, init->children[init_mem->idx]);
-      int padding = type_size(ty) - type_size(init_mem->ty);
-      if (padding > 0) {
-        LLVMValueRef pad =
-            LLVMConstNull(LLVMArrayType(LLVMInt8TypeInContext(C), padding));
-        // unnamed struct value { init_val, <pad-array> }
-        init_val =
-            LLVMConstStructInContext(C, (LLVMValueRef[]){val, pad}, 2, false);
-      } else {
-        init_val = val;
-      }
-    } else {
-      init_val = LLVMConstNull(type_convert(ty));
-    }
   } else if (uty->kind == TY_STRUCT) {
     if (is_struct_bitfield(uty)) {
-      init_val = init_bitfield_struct_global(uty, init);
+      init_val = init_storage_global(uty, init);
     } else {
       Member *members = uty->record->members;
       size_t member_count = next_iter_count(members);
@@ -2985,6 +2959,20 @@ static void codegen_global_declare(Obj *var) {
   var->codegen_data = (intptr_t)vr;
 }
 
+static bool contains_union(Type *ty) {
+  ty = unwrap_atomic(ty);
+  if (ty->kind == TY_UNION)
+    return true;
+  if (ty->kind == TY_ARRAY)
+    return contains_union(ty->array.elem);
+  if (ty->kind == TY_STRUCT) {
+    for (Member *m = ty->record->members; m; m = m->next)
+      if (contains_union(m->ty))
+        return true;
+  }
+  return false;
+}
+
 // stage 2. initialize global variable
 static void codegen_global_init(Obj *prog) {
   for (Obj *var = prog; var; var = var->next) {
@@ -2997,7 +2985,11 @@ static void codegen_global_init(Obj *prog) {
       if (var->init) {
         // Flexible array initializers may carry trailing storage in init->ty
         // while var->ty keeps the declared object type.
-        LLVMValueRef init_val = init_global_data(var->init->ty, var->init);
+        Type *init_ty_src = var->init->ty;
+        LLVMValueRef init_val =
+            contains_union(init_ty_src)
+                ? init_storage_global(init_ty_src, var->init)
+                : init_global_data(init_ty_src, var->init);
         LLVMTypeRef init_ty = LLVMTypeOf(init_val);
         LLVMTypeRef declared_ty = type_convert(var->ty);
         if (init_ty != declared_ty) {
@@ -3037,6 +3029,29 @@ void codegen(TranslationUnit *tu, FILE *out, bool gen_asm) {
   C = LLVMContextCreate();
   char *module_id = opt_cc1_filename ?: "<unknown>";
   M = LLVMModuleCreateWithNameInContext(module_id, C);
+
+  LLVMInitializeNativeTarget();
+  LLVMInitializeNativeAsmPrinter();
+  LLVMInitializeNativeAsmParser();
+
+  char *triple = LLVMGetDefaultTargetTriple();
+
+  LLVMTargetRef target = NULL;
+  char *err = NULL;
+  if (LLVMGetTargetFromTriple(triple, &target, &err)) {
+    error("LLVM backend failed to get target machine from triple: %s", err);
+  }
+
+  LLVMTargetMachineRef T = LLVMCreateTargetMachine(
+      target, triple, "generic", "", LLVMCodeGenLevelDefault,
+      opt_fpic ? LLVMRelocPIC : LLVMRelocStatic, LLVMCodeModelSmall);
+
+  // Standalone opt needs the target data layout for the same alignment.
+  LLVMSetTarget(M, triple);
+  LLVMTargetDataRef dl = LLVMCreateTargetDataLayout(T);
+  LLVMSetModuleDataLayout(M, dl);
+  LLVMDisposeTargetData(dl);
+
   B = LLVMCreateBuilderInContext(C);
 
   codegen_global_declare(tu->globals);
@@ -3048,21 +3063,6 @@ void codegen(TranslationUnit *tu, FILE *out, bool gen_asm) {
     }
   }
   if (gen_asm) {
-    LLVMInitializeNativeTarget();
-    LLVMInitializeNativeAsmPrinter();
-    LLVMInitializeNativeAsmParser();
-
-    char *triple = LLVMGetDefaultTargetTriple();
-
-    LLVMTargetRef target = NULL;
-    char *err = NULL;
-    if (LLVMGetTargetFromTriple(triple, &target, &err)) {
-      error("LLVM backend failed to get target machine from triple: %s", err);
-    }
-
-    LLVMTargetMachineRef T = LLVMCreateTargetMachine(
-        target, triple, "generic", "", LLVMCodeGenLevelDefault,
-        opt_fpic ? LLVMRelocPIC : LLVMRelocStatic, LLVMCodeModelSmall);
     LLVMMemoryBufferRef asm_output_buffer = NULL;
     if (LLVMTargetMachineEmitToMemoryBuffer(T, M, LLVMAssemblyFile, &err,
                                             &asm_output_buffer)) {
@@ -3074,8 +3074,6 @@ void codegen(TranslationUnit *tu, FILE *out, bool gen_asm) {
     fwrite(asm_data, sizeof(char), asm_size, out);
     fflush(out);
     LLVMDisposeMemoryBuffer(asm_output_buffer);
-    LLVMDisposeTargetMachine(T);
-    LLVMDisposeMessage(triple);
   } else {
     // print IR to out
     char *ir = LLVMPrintModuleToString(M);
@@ -3085,6 +3083,8 @@ void codegen(TranslationUnit *tu, FILE *out, bool gen_asm) {
   }
 
   // cleanup
+  LLVMDisposeTargetMachine(T);
+  LLVMDisposeMessage(triple);
   LLVMDisposeBuilder(B);
   LLVMDisposeModule(M);
   LLVMContextDispose(C);
