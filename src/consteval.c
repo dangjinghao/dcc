@@ -1068,6 +1068,23 @@ static ConstValue eval_static_expr(Expr *node) {
   return v;
 }
 
+// Return the checked initializer tree only for a compatible direct file-scope
+// compound literal wrapped by an implicit lvalue conversion.
+static Initializer *compound_literal_initializer(Expr *expr, Type *dst) {
+  if (expr->kind != ND_CAST || expr->cast_kind != CAST_LVALUE_TO_RVALUE)
+    return NULL;
+  Expr *inner = as_cast_expr(expr)->lhs;
+  if (inner->kind != ND_VAR)
+    return NULL;
+  Obj *var = as_var_expr(inner)->var;
+  if (!var->is_compound_literal || !is_compatible_unqualified(dst, var->ty))
+    return NULL;
+  // A literal with trailing flexible-array data would be truncated here.
+  if (type_size(var->ty) > type_size(dst))
+    error_tok(expr->tok, "cannot copy flexible array initializer");
+  return var->init;
+}
+
 // Evaluate the initializer tree's explicit non-aggregate leaves and cache the
 // result on each leaf. Omitted members remain zero-initialized without value.
 static void eval_static_init(Initializer *init, bool is_bitfield) {
@@ -1085,9 +1102,18 @@ static void eval_static_init(Initializer *init, bool is_bitfield) {
     return;
   }
 
-  if (ty->kind == TY_STRUCT) {
-    if (init->expr)
+  if ((ty->kind == TY_STRUCT || ty->kind == TY_UNION) && init->expr) {
+    Initializer *lit = compound_literal_initializer(init->expr, init->ty);
+    if (!lit)
       eval_error(init->expr);
+    // Reuse the literal's checked children and active union member.
+    init->children = lit->children;
+    init->mem = lit->mem;
+    init->expr = NULL;
+    return;
+  }
+
+  if (ty->kind == TY_STRUCT) {
     if (!init->children)
       return;
     for (Member *m = ty->record->members; m; m = m->next) {
@@ -1099,8 +1125,6 @@ static void eval_static_init(Initializer *init, bool is_bitfield) {
   }
 
   if (ty->kind == TY_UNION) {
-    if (init->expr)
-      eval_error(init->expr);
     if (!init->mem || !init->children)
       return;
     Member *m = init->mem;

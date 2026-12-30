@@ -2655,6 +2655,7 @@ static Expr *parse_compound_literal(Parser *p, Type *ty, Token *start) {
     Obj *var = new_anon_gvar(p, ty);
     // global compound literal reference this anonymous var
     var->is_live = true;
+    var->is_compound_literal = true;
     gvar_initializer(p, var);
     return new_var_node(var, start);
   }
