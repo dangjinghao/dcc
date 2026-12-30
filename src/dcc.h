@@ -511,9 +511,17 @@ struct FuncallExpr {
   ExprArray args;
 };
 
+// Per-VLA saved stack pointer, linked into the active VLA chain.
+typedef struct VlaScope VlaScope;
+struct VlaScope {
+  VlaScope *parent;
+  intptr_t save;
+};
+
 struct StmtExpr {
   Expr base;
   Stmt *body;
+  VlaScope *vla_restore;
 };
 
 struct VarExpr {
@@ -562,6 +570,7 @@ struct ExchExpr {
 struct AllocaExpr {
   Expr base;
   Expr *lhs;
+  VlaScope *vla; // Owning VLA, NULL for __builtin_alloca.
 };
 
 struct VaArgExpr {
@@ -680,6 +689,7 @@ struct GotoExprStmt {
 struct BlockStmt {
   Stmt base;
   Stmt *body;
+  VlaScope *vla_restore;
 };
 
 struct AsmStmt {
@@ -691,6 +701,8 @@ struct GotoStmt {
   Stmt base;
   char *label;
   char *unique_label;
+  VlaScope *vla_chain;   // Active VLA chain at this jump.
+  VlaScope *vla_restore; // Oldest VLA exited by this jump.
 };
 
 struct IfStmt {
@@ -708,6 +720,7 @@ struct ForStmt {
   Expr *inc;
   char *break_label;
   char *cont_label;
+  VlaScope *vla_restore; // Oldest VLA declared in the for-init scope.
 };
 
 struct DoStmt {
@@ -734,6 +747,7 @@ struct SwitchStmt {
   char *break_label;
   CaseStmt *case_next;
   CaseStmt *default_case;
+  VlaScope *vla_chain; // VLA chain at switch dispatch.
 };
 
 struct LabelStmt {
@@ -742,6 +756,7 @@ struct LabelStmt {
   char *unique_label;
   Stmt *stmt;
   LabelStmt *goto_next; // Label definition chain
+  VlaScope *vla_chain;  // Active VLA chain at the label.
 };
 
 // Checked downcasts for generic Stmt pointers.
@@ -771,6 +786,9 @@ struct Function {
   Stmt *body;
   ObjArray locals;
   int param_count;
+  // Explicit alloca has an independent lifetime and computed goto can enter
+  // VLA scopes; conservatively disable all VLA restores in such functions.
+  bool disable_vla_restore;
 };
 
 struct Obj {

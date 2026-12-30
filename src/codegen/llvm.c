@@ -19,6 +19,7 @@ static LLVMValueRef F;
 
 static HashMap block_labels;
 static HashMap func_labels_as_values;
+static bool skip_vla_restore;
 
 static LLVMValueRef cmp_nz(LLVMValueRef v);
 static LLVMValueRef cmp_ez(LLVMValueRef v);
@@ -1149,6 +1150,32 @@ static void new_block(char *name) {
   LLVMBasicBlockRef blk_name = LLVMAppendBasicBlockInContext(C, F, name);
   llvm_build_terminator_br(blk_name);
   LLVMPositionBuilderAtEnd(B, blk_name);
+}
+
+static LLVMValueRef llvm_stack_save(void) {
+  unsigned id =
+      LLVMLookupIntrinsicID("llvm.stacksave", strlen("llvm.stacksave"));
+  LLVMTypeRef ptr_ty = LLVMPointerTypeInContext(C, 0);
+  LLVMValueRef decl = LLVMGetIntrinsicDeclaration(M, id, &ptr_ty, 1);
+  return LLVMBuildCall2(B, LLVMGlobalGetValueType(decl), decl, NULL, 0,
+                        "vla_save");
+}
+
+static void llvm_stack_restore(LLVMValueRef save) {
+  unsigned id =
+      LLVMLookupIntrinsicID("llvm.stackrestore", strlen("llvm.stackrestore"));
+  LLVMTypeRef ptr_ty = LLVMPointerTypeInContext(C, 0);
+  LLVMValueRef decl = LLVMGetIntrinsicDeclaration(M, id, &ptr_ty, 1);
+  LLVMValueRef args[] = {save};
+  LLVMBuildCall2(B, LLVMGlobalGetValueType(decl), decl, args, 1, "");
+}
+
+static void llvm_vla_restore(VlaScope *vla) {
+  if (!vla || !vla->save || skip_vla_restore)
+    return;
+  if (LLVMGetBasicBlockTerminator(LLVMGetInsertBlock(B)))
+    return;
+  llvm_stack_restore((LLVMValueRef)vla->save);
 }
 
 enum { I8, I16, I32, I64, U8, U16, U32, U64, F32, F64, F80, PTR };
@@ -2446,6 +2473,7 @@ static LLVMValueRef gen_expr_stmt_expr(StmtExpr *node) {
   LLVMValueRef r = NULL;
   for (Stmt *n = node->body; n; n = n->next)
     r = gen_stmt(n);
+  llvm_vla_restore(node->vla_restore);
   return r;
 }
 
@@ -2677,6 +2705,8 @@ static LLVMValueRef gen_expr(Expr *node) {
   case ND_ALLOCA: {
     AllocaExpr *alloca = as_alloca_expr(node);
     LLVMValueRef sz = gen_expr(alloca->lhs);
+    if (alloca->vla && !skip_vla_restore)
+      alloca->vla->save = (intptr_t)llvm_stack_save();
     return LLVMBuildArrayAlloca(B, LLVMInt8TypeInContext(C), sz,
                                 "builtin_alloca");
   }
@@ -2749,11 +2779,13 @@ static LLVMValueRef gen_stmt(Stmt *node) {
     new_block("block");
     for (Stmt *n = stmt->body; n; n = n->next)
       gen_stmt(n);
+    llvm_vla_restore(stmt->vla_restore);
     return NULL;
   }
   case ND_RETURN: {
     ReturnStmt *stmt = as_return_stmt(node);
     new_block("return");
+    // VLA stack frames are released by the function epilogue on return.
     if (!stmt->expr) {
       // return;
       LLVMBuildRetVoid(B);
@@ -2839,6 +2871,7 @@ static LLVMValueRef gen_stmt(Stmt *node) {
     llvm_build_terminator_br(bb_cond);
 
     LLVMPositionBuilderAtEnd(B, bb_merge);
+    llvm_vla_restore(stmt->vla_restore);
     return NULL;
   }
   case ND_DO: {
@@ -2878,6 +2911,7 @@ static LLVMValueRef gen_stmt(Stmt *node) {
   case ND_GOTO: {
     GotoStmt *stmt = as_goto_stmt(node);
     new_block("goto");
+    llvm_vla_restore(stmt->vla_restore);
 
     LLVMBasicBlockRef bb = hashmap_get(&block_labels, stmt->unique_label);
     if (!bb) {
@@ -3110,6 +3144,7 @@ static void build_function_body(Obj *var) {
   assert(fn);
   F = (LLVMValueRef)var->codegen_data;
   assert(F);
+  skip_vla_restore = fn->disable_vla_restore;
   // Restore labels for the current function that were created during global
   // initialization
   // e.g. static void *p[]={&&l1,&&l2,&&l3};
@@ -3124,6 +3159,7 @@ static void build_function_body(Obj *var) {
   gen_stmt(fn->body);
   build_function_default_return(var);
   F = NULL;
+  skip_vla_restore = false;
   hashmap_clear(&func_labels_as_values);
 }
 

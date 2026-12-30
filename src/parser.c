@@ -23,6 +23,7 @@ struct Scope {
   // the other is for struct/union/enum tags.
   HashMap vars;
   HashMap tags;
+  VlaScope *vla_entry; // Active VLA chain on scope entry.
 };
 
 // Variable attributes such as typedef or extern.
@@ -80,12 +81,14 @@ typedef struct ControlContext ControlContext;
 struct ControlContext {
   ControlContext *prev;
   Stmt *node;
+  VlaScope *vla; // Active VLA chain at break/continue destination.
 };
 
 typedef struct {
   char *label;
   Token *tok;
   char **unique_label;
+  GotoStmt *goto_stmt; // NULL for labels-as-values.
 } PendingGoto;
 
 ARRAY_DEFINE(PendingGotoArray, PendingGoto, pending_goto_array_push, 8)
@@ -96,6 +99,7 @@ typedef struct {
   PendingGotoArray gotos;
   LabelStmt *labels;
   ControlContext *control;
+  VlaScope *vla_head; // Newest active local VLA declaration.
 } FunctionContext;
 
 typedef struct Parser Parser;
@@ -289,10 +293,44 @@ static int check_alignment(int64_t val, Token *tok, bool allow_zero) {
 static void enter_scope(Parser *p) {
   Scope *sc = calloc(1, sizeof(Scope));
   sc->next = p->scope;
+  if (p->fn)
+    sc->vla_entry = p->fn->vla_head;
   p->scope = sc;
 }
 
-static void leave_scope(Parser *p) { p->scope = p->scope->next; }
+static void leave_scope(Parser *p) {
+  if (p->fn)
+    p->fn->vla_head = p->scope->vla_entry;
+  p->scope = p->scope->next;
+}
+
+// A jump is legal when the destination VLA chain is an ancestor of source.
+// If exited is non-NULL, it receives the oldest VLA left by the jump.
+static bool vla_jump_legal(VlaScope *target, VlaScope *source,
+                           VlaScope **exited) {
+  VlaScope *oldest = NULL;
+  while (source && source != target) {
+    oldest = source;
+    source = source->parent;
+  }
+  if (source != target)
+    return false;
+  if (exited)
+    *exited = oldest;
+  return true;
+}
+
+// Oldest VLA on source chain that is not active on target chain.
+static VlaScope *vla_oldest_exited(VlaScope *source, VlaScope *target) {
+  VlaScope *oldest = NULL;
+  return vla_jump_legal(target, source, &oldest) ? oldest : NULL;
+}
+
+static VlaScope *scope_vla_restore(Parser *p) {
+  if (!p->fn)
+    return NULL;
+  return vla_oldest_exited(p->fn->vla_head, p->scope->vla_entry);
+}
 
 // Find a variable in the scope chain.
 static VarScope *lookup_var(Parser *p, Token *tok) {
@@ -1378,9 +1416,10 @@ static Expr *sizeof_type(Parser *p, Type *ty, Token *tok) {
   return seq;
 }
 
-static Expr *new_alloca(Expr *sz) {
+static Expr *new_alloca(Expr *sz, VlaScope *vla) {
   AllocaExpr *node = new_alloca_expr(sz->tok);
   node->lhs = sz;
+  node->vla = vla;
   sema_expr(&node->base);
   return &node->base;
 }
@@ -1484,10 +1523,16 @@ static Stmt *declaration(Parser *p, Type *basety, VarAttr *attr,
 
       Obj *var = new_lvar(p, decl.name, ty);
       after_declaration(p, var);
+      VlaScope *vla = NULL;
+      if (p->fn) {
+        vla = calloc(1, sizeof(VlaScope));
+        vla->parent = p->fn->vla_head;
+        p->fn->vla_head = vla;
+      }
       Token *name_tok = decl.name;
-      Expr *expr = new_binary(BO_ASSIGN, new_vla_ptr(var, name_tok),
-                              new_alloca(new_var_node(ty->vla.size, name_tok)),
-                              name_tok);
+      Expr *expr = new_binary(
+          BO_ASSIGN, new_vla_ptr(var, name_tok),
+          new_alloca(new_var_node(ty->vla.size, name_tok), vla), name_tok);
       cur = cur->next = make_expr_stmt(expr, name_tok);
       continue;
     }
@@ -2120,6 +2165,7 @@ static Stmt *asm_stmt(Parser *p) {
 static void enter_control(Parser *p, ControlContext *ctx, Stmt *node) {
   ctx->prev = p->fn->control;
   ctx->node = node;
+  ctx->vla = p->fn->vla_head;
   p->fn->control = ctx;
 }
 
@@ -2127,15 +2173,15 @@ static void leave_control(Parser *p, ControlContext *ctx) {
   p->fn->control = ctx->prev;
 }
 
-static Stmt *find_break_target(FunctionContext *fn) {
-  return fn->control ? fn->control->node : NULL;
+static ControlContext *find_break_context(FunctionContext *fn) {
+  return fn->control;
 }
 
 // Skip switches to find the nearest enclosing loop.
-static Stmt *find_continue_target(FunctionContext *fn) {
+static ControlContext *find_continue_context(FunctionContext *fn) {
   for (ControlContext *ctx = fn->control; ctx; ctx = ctx->prev)
     if (ctx->node->kind == ND_FOR || ctx->node->kind == ND_DO)
-      return ctx->node;
+      return ctx;
   return NULL;
 }
 
@@ -2172,7 +2218,8 @@ static char *stmt_cont_label(Stmt *node) {
 }
 
 // Read the current identifier and record a pending label reference.
-static char *parse_label_ref(Parser *p, char **unique_label) {
+static char *parse_label_ref(Parser *p, char **unique_label,
+                             GotoStmt *goto_stmt) {
   Token *label_tok = peek(p);
   char *label = get_ident(label_tok);
   advance(p);
@@ -2180,6 +2227,7 @@ static char *parse_label_ref(Parser *p, char **unique_label) {
       .label = label,
       .tok = label_tok,
       .unique_label = unique_label,
+      .goto_stmt = goto_stmt,
   };
   pending_goto_array_push(&p->fn->gotos, goto_ref);
   return label;
@@ -2246,7 +2294,8 @@ static Stmt *stmt(Parser *p) {
     expect(p, TK_RPAREN);
 
     node->break_label = new_unique_name(p);
-    ControlContext ctx;
+    node->vla_chain = p->fn->vla_head;
+    ControlContext ctx = {};
     enter_control(p, &ctx, &node->base);
     node->then = stmt(p);
     leave_control(p, &ctx);
@@ -2275,6 +2324,10 @@ static Stmt *stmt(Parser *p) {
 
     expect(p, TK_COLON);
     node->label = new_unique_name(p);
+    if (!vla_jump_legal(p->fn->vla_head, sw->vla_chain, NULL))
+      error_tok(tok,
+                "switch jumps into scope of identifier with variably modified "
+                "type");
     node->stmt = stmt(p);
     node->begin = begin;
     node->end = end;
@@ -2292,6 +2345,10 @@ static Stmt *stmt(Parser *p) {
     advance(p);
     expect(p, TK_COLON);
     node->label = new_unique_name(p);
+    if (!vla_jump_legal(p->fn->vla_head, sw->vla_chain, NULL))
+      error_tok(tok,
+                "switch jumps into scope of identifier with variably modified "
+                "type");
     node->stmt = stmt(p);
     sw->default_case = node;
     return &node->base;
@@ -2306,7 +2363,7 @@ static Stmt *stmt(Parser *p) {
 
     node->break_label = new_unique_name(p);
     node->cont_label = new_unique_name(p);
-    ControlContext ctx;
+    ControlContext ctx = {};
     enter_control(p, &ctx, &node->base);
 
     if (is_typename(p, peek(p))) {
@@ -2315,6 +2372,9 @@ static Stmt *stmt(Parser *p) {
     } else {
       node->init = expr_stmt(p);
     }
+    // Break and continue both keep for-init VLAs; the merge block restores
+    // them on normal exit.
+    ctx.vla = p->fn->vla_head;
 
     if (!check(p, TK_SEMICOLON))
       node->cond = expr(p);
@@ -2326,6 +2386,7 @@ static Stmt *stmt(Parser *p) {
 
     node->then = stmt(p);
 
+    node->vla_restore = scope_vla_restore(p);
     leave_scope(p);
     leave_control(p, &ctx);
     sema_stmt(&node->base);
@@ -2341,7 +2402,7 @@ static Stmt *stmt(Parser *p) {
 
     node->break_label = new_unique_name(p);
     node->cont_label = new_unique_name(p);
-    ControlContext ctx;
+    ControlContext ctx = {};
     enter_control(p, &ctx, &node->base);
 
     node->then = stmt(p);
@@ -2356,7 +2417,7 @@ static Stmt *stmt(Parser *p) {
 
     node->break_label = new_unique_name(p);
     node->cont_label = new_unique_name(p);
-    ControlContext ctx;
+    ControlContext ctx = {};
     enter_control(p, &ctx, &node->base);
 
     advance(p);
@@ -2382,6 +2443,8 @@ static Stmt *stmt(Parser *p) {
     if (check(p, TK_STAR)) {
       // [GNU] `goto *ptr` jumps to the address specified by `ptr`.
       GotoExprStmt *node = new_goto_expr_stmt(tok);
+      if (p->fn && p->fn->obj->fn)
+        p->fn->obj->fn->disable_vla_restore = true;
       advance(p);
       node->expr = expr(p);
       expect(p, TK_SEMICOLON);
@@ -2390,28 +2453,33 @@ static Stmt *stmt(Parser *p) {
     }
 
     GotoStmt *node = new_goto_stmt(tok);
-    node->label = parse_label_ref(p, &node->unique_label);
+    node->vla_chain = p->fn->vla_head;
+    node->label = parse_label_ref(p, &node->unique_label, node);
     expect(p, TK_SEMICOLON);
     return &node->base;
   }
 
   if (tok->kind == TK_BREAK) {
-    Stmt *target = find_break_target(p->fn);
-    if (!target)
+    ControlContext *ctx = find_break_context(p->fn);
+    if (!ctx)
       error_tok(tok, "stray break");
     GotoStmt *node = new_goto_stmt(tok);
-    node->unique_label = stmt_break_label(target);
+    node->unique_label = stmt_break_label(ctx->node);
+    node->vla_chain = p->fn->vla_head;
+    node->vla_restore = vla_oldest_exited(node->vla_chain, ctx->vla);
     advance(p);
     expect(p, TK_SEMICOLON);
     return &node->base;
   }
 
   if (tok->kind == TK_CONTINUE) {
-    Stmt *target = find_continue_target(p->fn);
-    if (!target)
+    ControlContext *ctx = find_continue_context(p->fn);
+    if (!ctx)
       error_tok(tok, "stray continue");
     GotoStmt *node = new_goto_stmt(tok);
-    node->unique_label = stmt_cont_label(target);
+    node->unique_label = stmt_cont_label(ctx->node);
+    node->vla_chain = p->fn->vla_head;
+    node->vla_restore = vla_oldest_exited(node->vla_chain, ctx->vla);
     advance(p);
     expect(p, TK_SEMICOLON);
     return &node->base;
@@ -2421,6 +2489,7 @@ static Stmt *stmt(Parser *p) {
     LabelStmt *node = new_label_stmt(tok);
     node->label = strndup(tok->loc, tok->len);
     node->unique_label = new_unique_name(p);
+    node->vla_chain = p->fn->vla_head;
     advance(p);
     advance(p);
     node->stmt = stmt(p);
@@ -2468,6 +2537,7 @@ static Stmt *compound_stmt_body(Parser *p) {
 static Stmt *compound_stmt(Parser *p) {
   enter_scope(p);
   Stmt *node = compound_stmt_body(p);
+  as_block_stmt(node)->vla_restore = scope_vla_restore(p);
   leave_scope(p);
   return node;
 }
@@ -2811,7 +2881,7 @@ static Expr *parse_prefix(Parser *p, bool allow_cast) {
       error_tok(tok, "label address used outside of a function");
     LabelValExpr *node = new_label_val_expr(tok);
     advance(p);
-    node->label = parse_label_ref(p, &node->unique_label);
+    node->label = parse_label_ref(p, &node->unique_label, NULL);
     node->parent_fn = p->fn->obj;
     sema_expr(&node->base);
     return &node->base;
@@ -3407,7 +3477,9 @@ static Expr *primary(Parser *p) {
     StmtExpr *node = new_stmt_expr(tok);
     advance(p);
     advance(p);
-    node->body = as_block_stmt(compound_stmt(p))->body;
+    BlockStmt *block = as_block_stmt(compound_stmt(p));
+    node->body = block->body;
+    node->vla_restore = block->vla_restore;
     sema_expr(&node->base);
     expect(p, TK_RPAREN);
     return &node->base;
@@ -3464,6 +3536,8 @@ static Expr *primary(Parser *p) {
 
   if (token_equal(tok, "__builtin_alloca")) {
     AllocaExpr *node = new_alloca_expr(tok);
+    if (p->fn && p->fn->obj->fn)
+      p->fn->obj->fn->disable_vla_restore = true;
     advance(p);
     expect(p, TK_LPAREN);
     node->lhs = assign(p);
@@ -3663,6 +3737,13 @@ static void resolve_goto_labels(FunctionContext *fn) {
     for (LabelStmt *y = fn->labels; y; y = y->goto_next) {
       if (!strcmp(x->label, y->label)) {
         *x->unique_label = y->unique_label;
+        if (x->goto_stmt) {
+          GotoStmt *g = x->goto_stmt;
+          if (!vla_jump_legal(y->vla_chain, g->vla_chain, &g->vla_restore))
+            error_tok(x->tok,
+                      "jump into scope of identifier with variably modified "
+                      "type");
+        }
         break;
       }
     }
