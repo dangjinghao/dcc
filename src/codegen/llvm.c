@@ -189,35 +189,56 @@ static LLVMValueRef va_arg_from_memory(LLVMValueRef ap, Type *ty) {
   return load(ty, ptr);
 }
 
+static LLVMValueRef va_offset_fits(LLVMValueRef offset, int count, int stride,
+                                   int limit, char *name) {
+  LLVMTypeRef i32 = LLVMInt32TypeInContext(C);
+  int max_offset = limit - count * stride;
+  return LLVMBuildICmp(B, LLVMIntULE, offset,
+                       LLVMConstInt(i32, (uint64_t)max_offset, false), name);
+}
+
+static LLVMValueRef va_reg_base(LLVMValueRef ap, LLVMValueRef reg_save,
+                                LLVMValueRef offset, unsigned field_offset,
+                                int count, int stride, char *name) {
+  if (count == 0)
+    return NULL;
+  LLVMTypeRef i32 = LLVMInt32TypeInContext(C);
+  LLVMTypeRef i64 = LLVMInt64TypeInContext(C);
+  LLVMValueRef index = LLVMBuildZExt(B, offset, i64, name);
+  LLVMValueRef base = va_gep_i8(reg_save, index, name);
+  LLVMValueRef next = LLVMBuildAdd(
+      B, offset, LLVMConstInt(i32, (uint64_t)(count * stride), false), name);
+  va_store_i32(ap, field_offset, next);
+  return base;
+}
+
 // Ref: Clang 19.1.7,
 // X86_64ABIInfo::EmitVAArg in clang/lib/CodeGen/Targets/X86.cpp#L2770-L2825.
 // https://github.com/llvm/llvm-project/blob/llvmorg-19.1.7/clang/lib/CodeGen/Targets/X86.cpp#L2770-L2825
-// Supports scalar GP/SSE values and integer aggregates using one or two GP
-// registers. Floating/mixed aggregates stay in memory.
+// Split-register structures:
+// https://github.com/llvm/llvm-project/blob/llvmorg-19.1.7/clang/lib/CodeGen/Targets/X86.cpp#L2830-L2918
+// Supports scalar GP/SSE values and aggregates using GP/SSE slots, including
+// mixed and split-register structures.
 static LLVMValueRef gen_expr_va_arg(VaArgExpr *node) {
   Type *ty = node->base.ty;
   LLVMValueRef ap = gen_expr(node->lhs); // Evaluate ap exactly once.
   ABIClassification cls = classify_sysv(ty);
   ABIRegCounts needed = abi_register_counts(cls);
-  bool agg = is_agg_type(ty);
-  bool int_agg = (cls.lo == ABI_INTEGER || cls.lo == ABI_NO_CLASS) &&
-                 (cls.hi == ABI_INTEGER || cls.hi == ABI_NO_CLASS);
-  bool use_gp = needed.gp > 0 && needed.sse == 0 && (!agg || int_agg);
-  bool use_fp = !agg && needed.gp == 0 && needed.sse > 0;
 
-  if (!use_gp && !use_fp)
+  if (!needed.gp && !needed.sse)
     return va_arg_from_memory(ap, ty);
 
-  LLVMTypeRef i32 = LLVMInt32TypeInContext(C);
-  int field_offset = use_gp ? 0 : 4;
-  int stride = use_gp ? 8 : 16;
-  int count = use_gp ? needed.gp : needed.sse;
-  LLVMValueRef offset =
-      va_load_i32(ap, field_offset, use_gp ? "gp_offset" : "fp_offset");
-  int limit = (use_gp ? 48 : 176) - count * stride;
-  LLVMValueRef fits = LLVMBuildICmp(B, LLVMIntULE, offset,
-                                    LLVMConstInt(i32, (uint64_t)limit, false),
-                                    use_gp ? "fits_in_gp" : "fits_in_fp");
+  LLVMTypeRef i64 = LLVMInt64TypeInContext(C);
+  LLVMValueRef gp_offset = needed.gp ? va_load_i32(ap, 0, "gp_offset") : NULL;
+  LLVMValueRef fp_offset = needed.sse ? va_load_i32(ap, 4, "fp_offset") : NULL;
+  LLVMValueRef fits = NULL;
+  if (needed.gp)
+    fits = va_offset_fits(gp_offset, needed.gp, 8, 48, "fits_in_gp");
+  if (needed.sse) {
+    LLVMValueRef fp_fits =
+        va_offset_fits(fp_offset, needed.sse, 16, 176, "fits_in_fp");
+    fits = fits ? LLVMBuildAnd(B, fits, fp_fits, "fits_in_regs") : fp_fits;
+  }
 
   LLVMBasicBlockRef in_reg_bb =
       LLVMAppendBasicBlockInContext(C, F, "vaarg.in_reg");
@@ -228,28 +249,57 @@ static LLVMValueRef gen_expr_va_arg(VaArgExpr *node) {
 
   LLVMPositionBuilderAtEnd(B, in_reg_bb);
   LLVMValueRef reg_save = va_load_ptr(ap, 16, "reg_save_area");
-  LLVMValueRef index = LLVMBuildZExt(B, offset, LLVMInt64TypeInContext(C),
-                                     use_gp ? "gp_offset64" : "fp_offset64");
-  LLVMValueRef src =
-      va_gep_i8(reg_save, index, use_gp ? "vaarg_gp" : "vaarg_fp");
-  LLVMValueRef next =
-      LLVMBuildAdd(B, offset, LLVMConstInt(i32, count * stride, false),
-                   use_gp ? "gp_offset.next" : "fp_offset.next");
-  va_store_i32(ap, field_offset, next);
-  LLVMValueRef addr = src;
-  // GP slots are only 8-byte aligned. Copy occupied slots into an aligned
-  // temporary before a stricter load; do not read past the saved GP slots.
-  // Ref: Clang 19.1.7, X86.cpp#L2872-L2885.
-  if (use_gp && type_align(ty) > 8) {
-    int size = type_size(ty);
-    int copy_size = needed.gp * 8 < size ? needed.gp * 8 : size;
-    LLVMTypeRef bytes = LLVMArrayType2(LLVMInt8TypeInContext(C), size);
-    LLVMValueRef tmp = llvm_build_alloca_at_entry(bytes, "vaarg_tmp");
-    LLVMSetAlignment(tmp, type_align(ty));
-    llvm_memcpy(tmp, src, copy_size, false);
-    addr = tmp;
+  LLVMValueRef gp_base =
+      va_reg_base(ap, reg_save, gp_offset, 0, needed.gp, 8, "vaarg_gp");
+  LLVMValueRef fp_base =
+      va_reg_base(ap, reg_save, fp_offset, 4, needed.sse, 16, "vaarg_fp");
+  int size = type_size(ty);
+  int align = type_align(ty);
+  bool direct_gp = needed.sse == 0 && needed.gp > 0 && cls.lo == ABI_INTEGER &&
+                   (cls.hi == ABI_NO_CLASS || cls.hi == ABI_INTEGER) &&
+                   align <= 8 && size <= needed.gp * 8;
+  bool direct_fp = needed.gp == 0 && needed.sse == 1 && cls.lo == ABI_SSE &&
+                   align <= 16 && size <= 8;
+  LLVMValueRef reg_v;
+  if (direct_gp || direct_fp) {
+    reg_v = load(ty, direct_gp ? gp_base : fp_base);
+  } else {
+    // Reassemble each eightbyte from its bank into aligned scratch. Copying
+    // only the occupied bytes handles padding without overreading slots.
+    LLVMTypeRef scratch_ty = LLVMArrayType2(LLVMInt8TypeInContext(C), 16);
+    LLVMValueRef scratch = llvm_build_alloca_at_entry(scratch_ty, "vaarg_tmp");
+    LLVMSetAlignment(scratch, align > 16 ? align : 16);
+    llvm_memset(scratch, 0, 16, false);
+
+    ABIClass classes[2] = {cls.lo, cls.hi};
+    int gp_slot = 0;
+    int fp_slot = 0;
+    for (int slot = 0; slot < 2; slot++) {
+      ABIClass slot_cls = classes[slot];
+      if (slot_cls == ABI_NO_CLASS)
+        continue;
+      int slot_offset = slot * 8;
+      int copy_size = size - slot_offset;
+      if (copy_size > 8)
+        copy_size = 8;
+      if (copy_size <= 0)
+        continue;
+      LLVMValueRef src;
+      if (slot_cls == ABI_INTEGER) {
+        src = va_gep_i8(gp_base, LLVMConstInt(i64, gp_slot * 8, false),
+                        "vaarg_gp_slot");
+        gp_slot++;
+      } else {
+        src = va_gep_i8(fp_base, LLVMConstInt(i64, fp_slot * 16, false),
+                        "vaarg_fp_slot");
+        fp_slot++;
+      }
+      LLVMValueRef dst = va_gep_i8(
+          scratch, LLVMConstInt(i64, slot_offset, false), "vaarg_slot");
+      llvm_memcpy(dst, src, copy_size, false);
+    }
+    reg_v = load(ty, scratch);
   }
-  LLVMValueRef reg_v = load(ty, addr);
   LLVMBuildBr(B, end_bb);
 
   LLVMPositionBuilderAtEnd(B, in_mem_bb);
