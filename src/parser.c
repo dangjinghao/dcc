@@ -142,6 +142,27 @@ static Token *lookahead(Parser *p, int n) {
   return tok;
 }
 
+// Skip balanced GNU attribute lists in lookahead without parsing them or
+// producing diagnostics. Stop at EOF so malformed input never advances past it.
+static Token *skip_attribute_lists(Token *tok) {
+  while (tok->kind == TK___ATTRIBUTE__) {
+    tok++;
+    if (tok->kind != TK_LPAREN)
+      break;
+    int depth = 0;
+    do {
+      if (tok->kind == TK_LPAREN)
+        depth++;
+      else if (tok->kind == TK_RPAREN)
+        depth--;
+      if (tok->kind == TK_EOF)
+        return tok;
+      tok++;
+    } while (depth > 0);
+  }
+  return tok;
+}
+
 // Consume and return the current token without moving past EOF.
 static Token *advance(Parser *p) {
   Token *tok = p->tok;
@@ -1067,9 +1088,16 @@ static Declarator type_suffix(Parser *p, Declarator decl) {
   return decl;
 }
 
-// pointers = ("*" (type-qualifier)*)*
+// pointers = (attribute* "*" (type-qualifier)*)*
+// Only attributes directly before '*' are accepted here, including at the
+// start of a grouped declarator such as int (ATTR *)(void).
 static Type *pointers(Parser *p, Type *ty) {
-  while (consume(p, TK_STAR)) {
+  for (;;) {
+    if (check(p, TK___ATTRIBUTE__) &&
+        skip_attribute_lists(peek(p))->kind == TK_STAR)
+      attribute_list(p, copy_type(ty), false);
+    if (!consume(p, TK_STAR))
+      break;
     ty = pointer_to(ty);
     int quals = 0;
     bool is_atomic = false;
@@ -1094,7 +1122,7 @@ static bool is_grouped_declarator(Parser *p, bool allow_abstract) {
     return false;
   if (!allow_abstract)
     return true;
-  Token *tok = lookahead(p, 1);
+  Token *tok = skip_attribute_lists(lookahead(p, 1));
   return tok->kind != TK_RPAREN && tok->kind != TK_ELLIPSIS &&
          !is_typename(p, tok);
 }
@@ -2888,7 +2916,17 @@ static void attribute_list(Parser *p, Type *ty, bool record_definition) {
         continue;
       }
 
-      if (consume_text(p, "noinline")) {
+      if (consume_text(p, "noinline") || consume_text(p, "__noinline__")) {
+        continue;
+      }
+
+      if (check_text(p, "stdcall") || check_text(p, "__stdcall__")) {
+        Token *tok = advance(p);
+        // The current target is x86-64, where stdcall has no ABI effect.
+        // Trial declarator parses replay tokens, so only warn on the real
+        // parse.
+        if (!p->trial_depth)
+          warn_tok(tok, "'stdcall' attribute ignored on x86-64");
         continue;
       }
 
