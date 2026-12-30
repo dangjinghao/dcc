@@ -977,6 +977,46 @@ void sema_expr(Expr *node) {
   node->category = sema_value_category(node);
 }
 
+// Compare converted case values in the promoted control type's domain.
+static bool switch_value_less(Type *ty, uint64_t a, uint64_t b) {
+  return is_unsigned(ty) ? a < b : (int64_t)a < (int64_t)b;
+}
+
+// Promote the switch control and normalize its labels to that same type.
+static void sema_switch(SwitchStmt *stmt) {
+  stmt->cond = sema_value(stmt->cond);
+  if (!is_integer(stmt->cond->ty))
+    error_tok(stmt->cond->tok, "switch quantity not an integer");
+  stmt->cond = integer_promotion(stmt->cond);
+  Type *ty = stmt->cond->ty;
+
+  for (CaseStmt **link = &stmt->case_next; *link;) {
+    CaseStmt *c = *link;
+    c->begin = convert_int_constant(ty, c->begin);
+    c->end = convert_int_constant(ty, c->end);
+    if (switch_value_less(ty, c->end, c->begin)) {
+      warn_tok(c->base.tok, "empty case range");
+      // Remove only the dispatch edge. The body is reachable by fallthrough.
+      *link = c->case_next;
+      continue;
+    }
+    link = &c->case_next;
+  }
+
+  // Cases are in reverse source order, so c->case_next onward are earlier
+  // labels.
+  for (CaseStmt *c = stmt->case_next; c; c = c->case_next) {
+    for (CaseStmt *prev = c->case_next; prev; prev = prev->case_next) {
+      if (!switch_value_less(ty, c->end, prev->begin) &&
+          !switch_value_less(ty, prev->end, c->begin)) {
+        if (c->begin == c->end && prev->begin == prev->end)
+          error_tok(c->base.tok, "duplicate case value");
+        error_tok(c->base.tok, "overlapping case range");
+      }
+    }
+  }
+}
+
 // Process only the expression fields owned by a statement node.
 void sema_stmt(Stmt *node) {
   if (!node)
@@ -1010,7 +1050,7 @@ void sema_stmt(Stmt *node) {
   }
   case ND_SWITCH: {
     SwitchStmt *stmt = as_switch_stmt(node);
-    stmt->cond = new_cast(stmt->cond, ty_long);
+    sema_switch(stmt);
     break;
   }
   default:

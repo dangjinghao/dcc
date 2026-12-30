@@ -7,7 +7,7 @@
 
 // Normalize an integer bit pattern to the representation of `ty` without
 // relying on signed overflow or out-of-range host conversions.
-static uint64_t convert_int_constant(Type *ty, uint64_t val) {
+uint64_t convert_int_constant(Type *ty, uint64_t val) {
   ty = unwrap_atomic(ty);
   if (ty->kind == TY_BOOL)
     return val != 0;

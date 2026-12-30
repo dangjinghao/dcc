@@ -2939,6 +2939,7 @@ static LLVMValueRef gen_stmt(Stmt *node) {
 static void gen_switch_cmp_algo_rev_direct(SwitchStmt *node,
                                            LLVMBasicBlockRef switch_after) {
   LLVMValueRef v = gen_expr(node->cond);
+  LLVMTypeRef cond_ty = LLVMTypeOf(v);
 
   for (CaseStmt *n = node->case_next; n; n = n->case_next) {
     LLVMBasicBlockRef bb_case = hashmap_get(&block_labels, n->label);
@@ -2946,18 +2947,15 @@ static void gen_switch_cmp_algo_rev_direct(SwitchStmt *node,
     LLVMValueRef case_cmp = NULL;
     if (n->begin == n->end) {
       case_cmp =
-          LLVMBuildICmp(B, LLVMIntEQ, v,
-                        LLVMConstInt(LLVMInt64TypeInContext(C), n->begin, true),
+          LLVMBuildICmp(B, LLVMIntEQ, v, LLVMConstInt(cond_ty, n->begin, false),
                         "switch_cmp");
     } else {
-      // gnu ext: case range
+      // gnu ext: case range; unsigned subtraction wraps in the control type.
       LLVMValueRef sub = LLVMBuildSub(
-          B, v, LLVMConstInt(LLVMInt64TypeInContext(C), n->begin, true),
-          "switch_range_sub");
-      case_cmp = LLVMBuildICmp(
-          B, LLVMIntULE, sub,
-          LLVMConstInt(LLVMInt64TypeInContext(C), n->end - n->begin, true),
-          "switch_rang_cmp");
+          B, v, LLVMConstInt(cond_ty, n->begin, false), "switch_range_sub");
+      case_cmp = LLVMBuildICmp(B, LLVMIntULE, sub,
+                               LLVMConstInt(cond_ty, n->end - n->begin, false),
+                               "switch_rang_cmp");
     }
     LLVMBasicBlockRef case_after =
         LLVMAppendBasicBlockInContext(C, F, "case_after");

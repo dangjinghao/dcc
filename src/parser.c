@@ -2310,14 +2310,12 @@ static Stmt *stmt(Parser *p) {
 
     CaseStmt *node = new_case_stmt(tok);
     advance(p);
-    int begin = const_expr(p);
-    int end;
+    uint64_t begin = (uint64_t)const_expr(p);
+    uint64_t end;
 
     if (consume(p, TK_ELLIPSIS)) {
       // [GNU] Case ranges, e.g. "case 1 ... 5:"
-      end = const_expr(p);
-      if (end < begin)
-        error_tok(peek(p), "empty case range specified");
+      end = (uint64_t)const_expr(p);
     } else {
       end = begin;
     }
@@ -2328,11 +2326,13 @@ static Stmt *stmt(Parser *p) {
       error_tok(tok,
                 "switch jumps into scope of identifier with variably modified "
                 "type");
-    node->stmt = stmt(p);
     node->begin = begin;
     node->end = end;
+    // Prepend before parsing the body so case labels remain in reverse source
+    // order, including stacked labels.
     node->case_next = sw->case_next;
     sw->case_next = node;
+    node->stmt = stmt(p);
     return &node->base;
   }
 
@@ -2340,6 +2340,8 @@ static Stmt *stmt(Parser *p) {
     SwitchStmt *sw = find_switch(p->fn);
     if (!sw)
       error_tok(tok, "stray default");
+    if (sw->default_case)
+      error_tok(tok, "multiple default labels in one switch");
 
     CaseStmt *node = new_case_stmt(tok);
     advance(p);
@@ -2349,8 +2351,9 @@ static Stmt *stmt(Parser *p) {
       error_tok(tok,
                 "switch jumps into scope of identifier with variably modified "
                 "type");
-    node->stmt = stmt(p);
+    // Register before parsing the body so stacked default labels are rejected.
     sw->default_case = node;
+    node->stmt = stmt(p);
     return &node->base;
   }
 

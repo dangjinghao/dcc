@@ -736,8 +736,8 @@ struct CaseStmt {
   char *label;
   Stmt *stmt;
   CaseStmt *case_next;
-  long begin;
-  long end;
+  uint64_t begin;
+  uint64_t end;
 };
 
 struct SwitchStmt {
@@ -918,6 +918,7 @@ typedef struct {
   EvalReason reason;
 } EvalFailure;
 
+uint64_t convert_int_constant(Type *ty, uint64_t val);
 EvalStatus eval_ice(Expr *node, int64_t *out, EvalFailure *failure);
 EvalStatus eval_array_len(Expr *node, int64_t *out, EvalFailure *failure);
 noreturn void eval_error_reason(Expr *node, EvalReason reason);
