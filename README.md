@@ -36,7 +36,7 @@ cmake --build build
     The `single-exec` runner passes 218 of 220 tests on x86-64.
 
     - `00204.c` produces incorrect output for variadic struct arguments.
-    - `00216.c` fails on consecutive designators for an anonymous struct inside a union.
+    - `00216.c` prints extra bytes because `sizeof(gw)` includes storage for the initialized flexible array member.
 
 - [rui314/chibicc](https://github.com/rui314/chibicc/tree/90d1f7f199cc55b13c7fdb5839d1409806633fdb)
 - [rui314/libpng](https://github.com/rui314/libpng/tree/dbe3e0c43e549a1602286144d94b0666549b18e6)

@@ -1596,25 +1596,16 @@ static Member *struct_designator(Parser *p, Type *ty) {
     error_tok(peek(p), "expected a field designator");
   Token *tok = peek(p);
 
-  for (Member *mem = ty->record->members; mem; mem = mem->next) {
-    // Anonymous struct member
-    if (mem->ty->kind == TY_STRUCT && !mem->name) {
-      if (get_struct_member(mem->ty, tok)) {
-        p->tok = start;
-        return mem;
-      }
-      continue;
-    }
+  Member *mem = get_struct_member(ty, tok);
+  if (!mem)
+    error_tok(tok, "struct has no such member");
 
-    // Regular struct member
-    if (mem->name->len == tok->len &&
-        !strncmp(mem->name->loc, tok->loc, tok->len)) {
-      advance(p);
-      return mem;
-    }
-  }
-
-  error_tok(tok, "struct has no such member");
+  // An anonymous member leaves the same designator for its child.
+  if (mem->name)
+    advance(p);
+  else
+    p->tok = start;
+  return mem;
 }
 
 // designation = ("[" const-expr "]" | "." ident)* "="? initializer
@@ -1645,6 +1636,10 @@ static void designation(Parser *p, Initializer *init) {
 
   if (check(p, TK_DOT) && init->ty->kind == TY_UNION) {
     Member *mem = struct_designator(p, init->ty);
+    // Discard the previous member's fields in case it is selected again.
+    if (init->mem && init->mem != mem)
+      init->children[init->mem->idx] = new_initializer(init->mem->ty, false);
+    init->expr = NULL;
     init->mem = mem;
     designation(p, init->children[mem->idx]);
     return;
@@ -1815,16 +1810,17 @@ static void struct_initializer2(Parser *p, Initializer *init, Member *mem) {
 }
 
 static void union_initializer(Parser *p, Initializer *init) {
-  // Unlike structs, union initializers take only one initializer,
-  // and that initializes the first union member by default.
-  // You can initialize other member using a designated initializer.
+  // Several designators can initialize fields of the same union member.
   if (check(p, TK_LBRACE) && lookahead(p, 1)->kind == TK_DOT) {
     advance(p);
-    Member *mem = struct_designator(p, init->ty);
-    init->mem = mem;
-    designation(p, init->children[mem->idx]);
-    expect(p, TK_RBRACE);
-    return;
+    for (;;) {
+      if (!check(p, TK_DOT))
+        error_tok(peek(p), "expected a field designator");
+      designation(p, init);
+      if (consume_end(p))
+        return;
+      expect(p, TK_COMMA);
+    }
   }
 
   init->mem = init->ty->record->members;
@@ -3161,8 +3157,8 @@ static Type *union_decl(Parser *p) {
 static Member *get_struct_member(Type *ty, Token *tok) {
   for (Member *mem = ty->record->members; mem; mem = mem->next) {
     // Anonymous struct member
-    if (is_agg_type(mem->ty) && !mem->name) {
-      if (get_struct_member(mem->ty, tok))
+    if (!mem->name) {
+      if (is_agg_type(mem->ty) && get_struct_member(mem->ty, tok))
         return mem;
       continue;
     }
