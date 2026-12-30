@@ -3786,8 +3786,6 @@ static bool parse_func_decl(Parser *p, VarAttr *attr, Declarator *decl) {
   FunctionContext *prev_fn = p->fn;
   p->fn = &fn_ctx;
   enter_scope(p);
-  if (is_large_agg_type(fty->func.ret))
-    new_lvar(p, NULL, pointer_to(fty->func.ret));
   // Use decl->ty rather than fty so parameter locals keep the definition's
   // declared types instead of the composite type.
   create_param_lvars(p, decl->ty, &decl->params);
