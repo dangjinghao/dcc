@@ -3438,10 +3438,11 @@ static Expr *primary(Parser *p) {
     Type *ty = typename(p);
     expect(p, TK_RPAREN);
 
-    AbiClass cls = classify_sysv(ty);
-    if (cls.gp && !cls.sse)
+    ABIClassification cls = classify_sysv(ty);
+    ABIRegCounts regs = abi_register_counts(cls);
+    if (regs.gp && !regs.sse)
       return new_num(0, start);
-    if (is_flonum(ty) && cls.sse && !cls.gp)
+    if (is_flonum(ty) && regs.sse && !regs.gp)
       return new_num(1, start);
     return new_num(2, start);
   }

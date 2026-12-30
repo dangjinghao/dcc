@@ -245,13 +245,29 @@ bool is_flonum(Type *ty);
 bool is_numeric(Type *ty);
 bool is_agg_type(Type *ty);
 bool is_large_agg_type(Type *ty);
-enum { CLASS_INT = 0, CLASS_SSE = 1 };
+typedef enum {
+  ABI_NO_CLASS,
+  ABI_INTEGER,
+  ABI_SSE,
+  ABI_SSEUP,
+  ABI_X87,
+  ABI_X87UP,
+  ABI_COMPLEX_X87,
+  ABI_MEMORY,
+} ABIClass;
+
+typedef struct {
+  ABIClass lo;
+  ABIClass hi;
+} ABIClassification;
+
 typedef struct {
   int gp;
   int sse;
-} AbiClass;
-int eightbyte_class(Type *ty, int start_offset);
-AbiClass classify_sysv(Type *ty);
+} ABIRegCounts;
+
+ABIClassification classify_sysv(Type *ty);
+ABIRegCounts abi_register_counts(ABIClassification cls);
 int type_size(Type *ty);
 int type_align(Type *ty);
 void type_set_align(Type *ty, int align);

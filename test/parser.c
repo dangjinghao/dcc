@@ -19,11 +19,16 @@ static TranslationUnit parse_file(char *path) {
   return tu;
 }
 
-static Obj *find_function(Obj *globals, const char *name) {
+static Obj *find_global(Obj *globals, const char *name) {
   for (Obj *o = globals; o; o = o->next)
     if (o->name && strcmp(o->name, name) == 0)
       return o;
   return NULL;
+}
+
+static Obj *find_function(Obj *globals, const char *name) {
+  Obj *o = find_global(globals, name);
+  return o && o->kind == OBJ_FUNCTION ? o : NULL;
 }
 
 static Expr *check_probe(Obj *globals, const char *name) {
@@ -198,6 +203,81 @@ static void check_type_api(void) {
   Type *vf = composite_type(vla, array_of(ty_int, 5));
   check(vf && vf->kind == TY_ARRAY && vf->array.len == 5,
         "VLA selects fixed length");
+}
+
+static void check_abi_type(Obj *globals, const char *name, ABIClass lo,
+                           ABIClass hi, int gp, int sse) {
+  Obj *obj = find_global(globals, name);
+  check(obj && obj->ty, "missing ABI type probe");
+  ABIClassification cls = classify_sysv(obj->ty);
+  ABIRegCounts regs = abi_register_counts(cls);
+  check(cls.lo == lo && cls.hi == hi, "ABI classification mismatch");
+  check(regs.gp == gp && regs.sse == sse,
+        "ABI register count mismatch");
+}
+
+static void check_abi_reg_class(Obj *globals, const char *name,
+                                uint64_t expected) {
+  Expr *expr = check_probe(globals, name);
+  check(expr && expr->kind == ND_NUM, "ABI reg class probe kind mismatch");
+  check(as_integer_expr(expr)->val == expected,
+        "ABI reg class probe value mismatch");
+}
+
+static void check_abi_api(Obj *globals) {
+  check_abi_type(globals, "abi_type_mixed_is", ABI_INTEGER, ABI_SSE, 1, 1);
+  check_abi_type(globals, "abi_type_mixed_si", ABI_SSE, ABI_INTEGER, 1, 1);
+  check_abi_type(globals, "abi_type_nested_array", ABI_SSE, ABI_INTEGER, 1,
+                 1);
+  check_abi_type(globals, "abi_type_packed", ABI_MEMORY, ABI_MEMORY, 0, 0);
+  check_abi_type(globals, "abi_type_padding", ABI_INTEGER, ABI_NO_CLASS, 1,
+                 0);
+  check_abi_type(globals, "abi_type_bitfield", ABI_INTEGER, ABI_NO_CLASS, 1,
+                 0);
+  check_abi_type(globals, "abi_type_bitfield_hi", ABI_INTEGER, ABI_INTEGER,
+                 2, 0);
+  check_abi_type(globals, "abi_type_long_double", ABI_X87, ABI_X87UP, 0, 0);
+
+  ABIClassification ld = classify_sysv(ty_ldouble);
+  check(ld.lo == ABI_X87 && ld.hi == ABI_X87UP,
+        "long double classification mismatch");
+  ABIRegCounts ld_regs = abi_register_counts(ld);
+  check(ld_regs.gp == 0 && ld_regs.sse == 0,
+        "long double must not use argument registers");
+
+  // A bit-field spanning the eightbyte boundary uses its actual bits.
+  Type *bf = struct_type();
+  Member bf_mem = {};
+  Token bf_name = {};
+  bf_mem.ty = ty_ullong;
+  bf_mem.name = &bf_name;
+  bf_mem.is_bitfield = true;
+  bf_mem.bit_width = 8;
+  bf_mem.bit_offset = 60;
+  bf->record->members = &bf_mem;
+  bf->record->size = 16;
+  bf->record->align = 8;
+  bf->record->state = TAG_COMPLETE;
+  ABIClassification split = classify_sysv(bf);
+  check(split.lo == ABI_INTEGER && split.hi == ABI_INTEGER,
+        "straddling bit-field classification mismatch");
+
+  // Unnamed bit-fields are padding and contribute NO_CLASS.
+  bf_mem.name = NULL;
+  ABIClassification padding = classify_sysv(bf);
+  check(padding.lo == ABI_NO_CLASS && padding.hi == ABI_NO_CLASS,
+        "unnamed bit-field should be padding");
+
+  check_abi_reg_class(globals, "abi_reg_int", 0);
+  check_abi_reg_class(globals, "abi_reg_double", 1);
+  check_abi_reg_class(globals, "abi_reg_long_double", 2);
+  check_abi_reg_class(globals, "abi_reg_mixed_is", 2);
+  check_abi_reg_class(globals, "abi_reg_mixed_si", 2);
+  check_abi_reg_class(globals, "abi_reg_nested_array", 2);
+  check_abi_reg_class(globals, "abi_reg_packed", 2);
+  check_abi_reg_class(globals, "abi_reg_padding", 0);
+  check_abi_reg_class(globals, "abi_reg_bitfield", 0);
+  check_abi_reg_class(globals, "abi_reg_long_double_struct", 2);
 }
 
 static IntegerExpr num_node_ty(uint64_t val, Type *ty) {
@@ -533,6 +613,7 @@ int main(int argc, char **argv) {
         "assignment rhs should use floating conversion");
 
   check_call_api(tu1.globals);
+  check_abi_api(tu1.globals);
 
   Expr *shift = check_probe(tu1.globals, "sem_shift");
   check_binary(shift, BO_SHL, "shift kind/op mismatch");

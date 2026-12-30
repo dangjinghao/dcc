@@ -97,3 +97,38 @@ void sem_variadic_promote(float f, unsigned char c) { variadic(1, f, c, 2.5f); }
 
 /* Builtin expect operand probes. */
 long sem_builtin_expect(int x) { return __builtin_expect(x, 0); }
+
+/* SysV ABI classification and __builtin_reg_class probes. */
+struct AbiMixedIS { int i; double d; };
+struct AbiMixedSI { double d; int i; };
+struct AbiNestedElem { float f; };
+struct AbiNestedArray { struct AbiNestedElem a[2]; int b; };
+struct __attribute__((packed)) AbiPacked { char c; int x; };
+struct AbiPadding { int x; } __attribute__((aligned(16)));
+struct AbiBitfield { unsigned long long a : 3; unsigned long long b : 4; };
+struct AbiBitfieldHi { unsigned long long a; unsigned long long b : 4; };
+struct AbiLongDouble { long double x; };
+
+struct AbiMixedIS abi_type_mixed_is;
+struct AbiMixedSI abi_type_mixed_si;
+struct AbiNestedArray abi_type_nested_array;
+struct AbiPacked abi_type_packed;
+struct AbiPadding abi_type_padding;
+struct AbiBitfield abi_type_bitfield;
+struct AbiBitfieldHi abi_type_bitfield_hi;
+struct AbiLongDouble abi_type_long_double;
+
+int abi_reg_int(void) { return __builtin_reg_class(int); }
+int abi_reg_double(void) { return __builtin_reg_class(double); }
+int abi_reg_long_double(void) { return __builtin_reg_class(long double); }
+int abi_reg_mixed_is(void) { return __builtin_reg_class(struct AbiMixedIS); }
+int abi_reg_mixed_si(void) { return __builtin_reg_class(struct AbiMixedSI); }
+int abi_reg_nested_array(void) {
+  return __builtin_reg_class(struct AbiNestedArray);
+}
+int abi_reg_packed(void) { return __builtin_reg_class(struct AbiPacked); }
+int abi_reg_padding(void) { return __builtin_reg_class(struct AbiPadding); }
+int abi_reg_bitfield(void) { return __builtin_reg_class(struct AbiBitfield); }
+int abi_reg_long_double_struct(void) {
+  return __builtin_reg_class(struct AbiLongDouble);
+}

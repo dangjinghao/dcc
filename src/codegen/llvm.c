@@ -131,90 +131,138 @@ static bool is_struct_bitfield(Type *ty) {
   return false;
 }
 
-static int eightbyte_data_size(Type *ty, int start_offset) {
+static int eightbyte_data_bits(Type *ty, int start_offset) {
   ty = unwrap_atomic(ty);
-  int bytes = 0;
+  int end_offset = start_offset;
   for (Member *m = ty->record->members; m; m = m->next) {
     int begin = m->offset < start_offset ? start_offset : m->offset;
     int mem_size = type_size(m->ty);
     int end = m->offset + mem_size < start_offset + 8 ? m->offset + mem_size
                                                       : start_offset + 8;
-    if (begin < end)
-      bytes += end - begin;
+    if (begin < end && end > end_offset)
+      end_offset = end;
   }
-  return bytes;
+  int bytes = end_offset - start_offset;
+  if (bytes <= 0)
+    bytes = 8;
+  return bytes * 8;
+}
+
+static void sse_eightbyte_scan(Type *ty, int offset, int start_offset,
+                               int *sse_bytes, int *first_float_offset,
+                               bool *has_double) {
+  ty = unwrap_atomic(ty);
+  if (!ty)
+    return;
+  if (ty->kind == TY_ARRAY) {
+    int elem_size = type_size(ty->array.elem);
+    if (elem_size <= 0 || ty->array.len <= 0)
+      return;
+    for (int i = 0; i < ty->array.len; i++)
+      sse_eightbyte_scan(ty->array.elem, offset + i * elem_size, start_offset,
+                         sse_bytes, first_float_offset, has_double);
+    return;
+  }
+  if (ty->kind == TY_STRUCT || ty->kind == TY_UNION) {
+    if (!ty->record)
+      return;
+    for (Member *m = ty->record->members; m; m = m->next) {
+      if (m->is_bitfield)
+        continue;
+      sse_eightbyte_scan(m->ty, offset + m->offset, start_offset, sse_bytes,
+                         first_float_offset, has_double);
+    }
+    return;
+  }
+  int size = type_size(ty);
+  if (size <= 0)
+    return;
+  int begin = offset < start_offset ? start_offset : offset;
+  int end = offset + size < start_offset + 8 ? offset + size : start_offset + 8;
+  if (begin >= end)
+    return;
+  if (ty->kind == TY_FLOAT) {
+    if (*sse_bytes == 0)
+      *first_float_offset = begin - start_offset;
+    *sse_bytes += end - begin;
+  } else if (ty->kind == TY_DOUBLE || ty->kind == TY_LDOUBLE) {
+    *has_double = true;
+  }
 }
 
 static LLVMTypeRef sse_eightbyte_type(Type *ty, int start_offset) {
-  ty = unwrap_atomic(ty);
   int sse_bytes = 0;
-  for (Member *m = ty->record->members; m; m = m->next) {
-    Type *mt = m->ty;
-    while (mt->kind == TY_ARRAY)
-      mt = mt->array.elem;
-    mt = unwrap_atomic(mt);
-    int offset = m->offset, size = type_size(m->ty);
-    int begin = offset < start_offset ? start_offset : offset;
-    int end =
-        offset + size < start_offset + 8 ? offset + size : start_offset + 8;
-    if (begin < end) {
-      int overlap = end - begin;
-      if (mt->kind == TY_FLOAT)
-        sse_bytes += overlap;
-      else if (mt->kind == TY_DOUBLE || mt->kind == TY_LDOUBLE)
-        return LLVMDoubleTypeInContext(C);
-      else if (is_agg_type(mt) && !is_large_agg_type(mt)) {
-        LLVMTypeRef sub = sse_eightbyte_type(mt, start_offset - offset);
-        if (sub)
-          return sub;
-      }
-    }
-  }
-  if (sse_bytes == 8)
+  int first_float_offset = 0;
+  bool has_double = false;
+  sse_eightbyte_scan(unwrap_atomic(ty), 0, start_offset, &sse_bytes,
+                     &first_float_offset, &has_double);
+  if (has_double)
+    return LLVMDoubleTypeInContext(C);
+  if (first_float_offset == 0 && sse_bytes == 8)
     return LLVMVectorType(LLVMFloatTypeInContext(C), 2);
-  if (sse_bytes > 0)
+  if (first_float_offset == 0 && sse_bytes > 0 && sse_bytes < 8)
     return LLVMFloatTypeInContext(C);
-  return LLVMDoubleTypeInContext(C); // pure double eightbyte
+  return LLVMDoubleTypeInContext(C);
+}
+
+static bool abi_slot_is_sse(ABIClass cls) {
+  // Keep the previous fixed-argument lowering for x87-containing structs
+  // while classification itself reports the ABI X87/X87UP classes.
+  return cls == ABI_SSE || cls == ABI_X87 || cls == ABI_X87UP;
 }
 
 static LLVMTypeRef abi_coerce_arg_type(Type *ty) {
   if (!is_agg_type(ty) || is_large_agg_type(ty) || type_size(ty) > 16)
     return type_convert(ty);
 
-  int cls0 = eightbyte_class(ty, 0);
-  LLVMTypeRef t0;
-  if (cls0 == CLASS_SSE)
-    t0 = sse_eightbyte_type(ty, 0);
-  else
-    t0 = LLVMIntTypeInContext(C, eightbyte_data_size(ty, 0) * 8);
+  ABIClassification cls = classify_sysv(ty);
+  LLVMTypeRef slots[2];
+  int nslots = 0;
+  if (cls.lo != ABI_NO_CLASS) {
+    if (abi_slot_is_sse(cls.lo))
+      slots[nslots] = sse_eightbyte_type(ty, 0);
+    else
+      slots[nslots] = LLVMIntTypeInContext(C, eightbyte_data_bits(ty, 0));
+    nslots++;
+  }
+  if (type_size(ty) > 8 && cls.hi != ABI_NO_CLASS) {
+    if (abi_slot_is_sse(cls.hi))
+      slots[nslots] = sse_eightbyte_type(ty, 8);
+    else
+      slots[nslots] = LLVMIntTypeInContext(C, eightbyte_data_bits(ty, 8));
+    nslots++;
+  }
+  if (nslots == 0)
+    return type_convert(ty);
+  if (nslots == 1)
+    return slots[0];
+  return LLVMStructTypeInContext(C, slots, 2, false);
+}
 
-  if (type_size(ty) <= 8)
-    return t0;
-
-  int cls1 = eightbyte_class(ty, 8);
-  LLVMTypeRef t1;
-  if (cls1 == CLASS_SSE)
-    t1 = sse_eightbyte_type(ty, 8);
-  else
-    t1 = LLVMIntTypeInContext(C, eightbyte_data_size(ty, 8) * 8);
-
-  LLVMTypeRef fields[2] = {t0, t1};
-  return LLVMStructTypeInContext(C, fields, 2, false);
+static LLVMValueRef abi_coerce_tmp(Type *ty, char *name) {
+  LLVMTypeRef buf = LLVMArrayType2(LLVMInt8TypeInContext(C), 16);
+  LLVMValueRef tmp = llvm_build_alloca_at_entry(buf, name);
+  int align = type_align(ty);
+  LLVMSetAlignment(tmp, align > 16 ? align : 16);
+  return tmp;
 }
 
 static LLVMValueRef coerce_value(LLVMValueRef v, Type *ty,
                                  LLVMTypeRef to_type) {
-
-  LLVMValueRef tmp = llvm_build_alloca_at_entry(type_convert(ty), "coerce_tmp");
+  LLVMValueRef tmp = abi_coerce_tmp(ty, "coerce_tmp");
   store(ty, tmp, v);
-  return LLVMBuildLoad2(B, to_type, tmp, "");
+  LLVMValueRef r = LLVMBuildLoad2(B, to_type, tmp, "");
+  LLVMSetAlignment(r, 1);
+  return r;
 }
 
-static LLVMValueRef uncoerce_value(LLVMValueRef v, Type *ty,
-                                   LLVMTypeRef from_type) {
-  LLVMValueRef tmp = llvm_build_alloca_at_entry(from_type, "uncoerce_tmp");
-  LLVMBuildStore(B, v, tmp);
-  return LLVMBuildLoad2(B, type_convert(ty), tmp, "");
+static LLVMValueRef uncoerce_value(LLVMValueRef v, Type *ty) {
+  LLVMValueRef tmp = abi_coerce_tmp(ty, "uncoerce_tmp");
+  LLVMValueRef st = LLVMBuildStore(B, v, tmp);
+  LLVMSetAlignment(st, 1);
+  LLVMValueRef r = LLVMBuildLoad2(B, type_convert(ty), tmp, "");
+  LLVMSetAlignment(r, 1);
+  return r;
 }
 
 static bool needs_abi_coercion(Type *ty) {
@@ -224,8 +272,9 @@ static bool needs_abi_coercion(Type *ty) {
 // Reserve all slots or none, so later arguments can still use the registers.
 // Ref: AMD64 psABI 3.2.3 and Clang's X86_64ABIInfo::computeInfo.
 // https://github.com/llvm/llvm-project/blob/llvmorg-19.1.7/clang/lib/CodeGen/Targets/X86.cpp#L2721-L2734
-static bool reserve_arg_regs(AbiClass *available, Type *ty) {
-  AbiClass needed = classify_sysv(ty);
+static bool reserve_arg_regs(ABIRegCounts *available, Type *ty) {
+  ABIClassification cls = classify_sysv(ty);
+  ABIRegCounts needed = abi_register_counts(cls);
   if ((!needed.gp && !needed.sse) || needed.gp > available->gp ||
       needed.sse > available->sse)
     return false;
@@ -1150,6 +1199,7 @@ static LLVMValueRef gen_addr(Expr *node) {
 
       LLVMValueRef sagg_addr = llvm_build_alloca_at_entry(
           type_convert(node->ty), "small_agg_funcall_addr");
+      LLVMSetAlignment(sagg_addr, type_align(node->ty));
       store(node->ty, sagg_addr, v);
       return sagg_addr;
     }
@@ -1184,6 +1234,7 @@ static LLVMValueRef gen_addr(Expr *node) {
         LLVMValueRef val = gen_expr(node);
         LLVMValueRef tmp =
             llvm_build_alloca_at_entry(type_convert(node->ty), "tmp");
+        LLVMSetAlignment(tmp, type_align(node->ty));
         store(node->ty, tmp, val);
         return tmp;
       }
@@ -1589,12 +1640,13 @@ static LLVMValueRef gen_expr_funcall(FuncallExpr *node) {
   if (is_agg_type(F_ty->func.ret) && is_large_agg_type(F_ty->func.ret)) {
     large_agg_ptr = llvm_build_alloca_at_entry(type_convert(F_ty->func.ret),
                                                "funcall_agg_ptr");
+    LLVMSetAlignment(large_agg_ptr, type_align(F_ty->func.ret));
     // passed as first argument
     args[arg_idx++] = large_agg_ptr;
   }
 
   bool variadic = F_ty->func.kind != FUNC_FIXED;
-  AbiClass available = {large_agg_ptr ? 5 : 6, 8};
+  ABIRegCounts available = {large_agg_ptr ? 5 : 6, 8};
 
   array_for_index(&node->args, i) {
     Expr *arg = node->args.data[i];
@@ -1651,8 +1703,7 @@ static LLVMValueRef gen_expr_funcall(FuncallExpr *node) {
   if (is_agg_type(node->base.ty)) {
     if (!is_large_agg_type(node->base.ty)) {
       if (needs_abi_coercion(node->base.ty))
-        r = uncoerce_value(r, node->base.ty,
-                           abi_coerce_arg_type(node->base.ty));
+        r = uncoerce_value(r, node->base.ty);
       return r;
     }
     assert(large_agg_ptr);
@@ -2562,11 +2613,13 @@ static void codegen_alloca_function_local_argument(Function *fn) {
                                        "lagg_arg_gep");
       } else {
         arg_vr = llvm_build_alloca_at_entry(type_convert(alloc_ty), p->name);
+        LLVMSetAlignment(arg_vr, type_align(alloc_ty));
         // store arg to alloca variable
         store(alloc_ty, arg_vr, arg);
       }
     } else {
       arg_vr = llvm_build_alloca_at_entry(type_convert(alloc_ty), p->name);
+      LLVMSetAlignment(arg_vr, type_align(alloc_ty));
       // store arg to alloca variable
       store(alloc_ty, arg_vr, arg);
     }
@@ -2582,6 +2635,7 @@ static void alloca_function_local_variable(Function *fn) {
                          : local_var->ty;
     LLVMValueRef lv =
         llvm_build_alloca_at_entry(type_convert(alloc_ty), local_var->name);
+    LLVMSetAlignment(lv, type_align(alloc_ty));
     local_var->codegen_data = (intptr_t)lv;
   }
 }

@@ -24,6 +24,7 @@ set(DCC_CORE_SOURCES src/tokenizer.c
                      src/consteval.c
                      src/strings.c
                      src/type.c
+                     src/abi.c
                      src/sema.c
                      src/hashmap.c
                      src/unicode.c
