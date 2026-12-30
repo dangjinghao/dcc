@@ -501,6 +501,12 @@ static void write_expr(ReprCtx *ctx, Expr *n) {
     write_expr_child(ctx, &cl, va->rhs);
     break;
   }
+  case ND_EXPECT: {
+    ExpectExpr *expect = as_expect_expr(n);
+    write_expr_child(ctx, &cl, expect->value);
+    write_expr_child(ctx, &cl, expect->expected);
+    break;
+  }
   case ND_UNARY: {
     UnaryExpr *unary = as_unary_expr(n);
     write_expr_child(ctx, &cl, unary->lhs);

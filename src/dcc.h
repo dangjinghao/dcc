@@ -300,6 +300,7 @@ Type *type_usual_arithmetic_conversion(Type *t1, Type *t2);
   X(ND_VA_START, VaStartExpr, va_start_expr)                                   \
   X(ND_VA_END, VaEndExpr, va_end_expr)                                         \
   X(ND_VA_COPY, VaCopyExpr, va_copy_expr)                                      \
+  X(ND_EXPECT, ExpectExpr, expect_expr)                                        \
   X(ND__SEQ, SeqExpr, seq_expr)
 
 typedef enum {
@@ -553,6 +554,12 @@ struct VaCopyExpr {
   Expr base;
   Expr *lhs;
   Expr *rhs;
+};
+
+struct ExpectExpr {
+  Expr base;
+  Expr *value;
+  Expr *expected;
 };
 
 struct SeqExpr {
@@ -865,6 +872,7 @@ EvalStatus eval_ice(Expr *node, int64_t *out, EvalFailure *failure);
 EvalStatus eval_array_len(Expr *node, int64_t *out, EvalFailure *failure);
 noreturn void eval_error_reason(Expr *node, EvalReason reason);
 bool is_null_pointer_constant(Expr *node);
+bool try_fold_integer(Expr *node, int64_t *out);
 void sema_static_initializer(Initializer *init);
 
 //

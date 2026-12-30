@@ -912,6 +912,13 @@ void sema_expr(Expr *node) {
     alloca->base.ty = pointer_to(ty_void);
     break;
   }
+  case ND_EXPECT: {
+    ExpectExpr *expect = as_expect_expr(node);
+    expect->value = sema_assign_convert(ty_long, expect->value);
+    expect->expected = sema_assign_convert(ty_long, expect->expected);
+    expect->base.ty = ty_long;
+    break;
+  }
   case ND_VA_START:
   case ND_VA_END:
   case ND_VA_COPY:

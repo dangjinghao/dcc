@@ -20,6 +20,20 @@ int main() {
   ASSERT(1, __builtin_expect(!!(1 == 1), 0));
   ASSERT(0, __builtin_expect(!!(1 == 0), 0));
 
+  n = 0;
+  hint = 10;
+  ASSERT(1, __builtin_expect(++n, ++hint));
+  ASSERT(1, n);
+  ASSERT(11, hint);
+
+  hint = 0;
+  ASSERT(0, __builtin_expect(0 && n, ++hint));
+  ASSERT(0, hint);
+
+  hint = 0;
+  ASSERT(4, __builtin_expect(1.5 + 2.5, ++hint));
+  ASSERT(0, hint);
+
   printf("OK\n");
   return 0;
 }

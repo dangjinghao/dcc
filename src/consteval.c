@@ -1010,6 +1010,9 @@ static EvalStatus eval_node(Expr *node, EvalCtx *ctx, ConstValue *out) {
   case ND_CAST:
     return eval_cast(as_cast_expr(node), ctx, out);
 
+  case ND_EXPECT:
+    return eval_node(as_expect_expr(node)->value, ctx, out);
+
   case ND_LABEL_VAL: {
     LabelValExpr *label = as_label_val_expr(node);
     if (ctx->rules != EVAL_RULES_STATIC)
@@ -1177,6 +1180,10 @@ static EvalStatus eval_constant(Expr *node, EvalRules rules, int64_t *out,
 
 EvalStatus eval_ice(Expr *node, int64_t *out, EvalFailure *failure) {
   return eval_constant(node, EVAL_RULES_ICE, out, failure);
+}
+
+bool try_fold_integer(Expr *node, int64_t *out) {
+  return eval_constant(node, EVAL_RULES_STATIC, out, NULL) == EVAL_OK;
 }
 
 // GNU array bounds historically allow constant pointer arithmetic and an

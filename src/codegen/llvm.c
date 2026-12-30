@@ -2181,6 +2181,17 @@ static LLVMValueRef gen_expr(Expr *node) {
     return LLVMBuildArrayAlloca(B, LLVMInt8TypeInContext(C), sz,
                                 "builtin_alloca");
   }
+  case ND_EXPECT: {
+    ExpectExpr *expect = as_expect_expr(node);
+    int64_t folded;
+    if (try_fold_integer(node, &folded))
+      return LLVMConstInt(type_convert(node->ty), folded,
+                          !is_unsigned(node->ty));
+    // Nonconstant expect still evaluates both operands in order at -O0.
+    LLVMValueRef value = gen_expr(expect->value);
+    gen_expr(expect->expected);
+    return value;
+  }
   case ND_FUNCALL: {
     FuncallExpr *call = as_funcall_expr(node);
     assert(unwrap_atomic(call->lhs->ty)->kind == TY_PTR);

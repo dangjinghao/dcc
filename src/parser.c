@@ -3461,19 +3461,20 @@ static Expr *primary(Parser *p) {
   }
 
   if (token_equal(tok, "__builtin_expect")) {
+    ExpectExpr *node = new_expect_expr(tok);
     advance(p);
     expect(p, TK_LPAREN);
     if (check(p, TK_RPAREN))
       error_tok(peek(p), "too few arguments");
-    Expr *exp = sema_assign_convert(ty_long, assign(p));
+    node->value = assign(p);
     if (!consume(p, TK_COMMA))
       error_tok(peek(p), "too few arguments");
-    // Type-check the prediction without evaluating it at runtime.
-    sema_assign_convert(ty_long, assign(p));
+    node->expected = assign(p);
     if (check(p, TK_COMMA))
       error_tok(peek(p), "too many arguments");
     expect(p, TK_RPAREN);
-    return exp;
+    sema_expr(&node->base);
+    return &node->base;
   }
 
   if (tok->kind == TK_IDENT) {

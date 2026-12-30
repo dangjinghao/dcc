@@ -94,3 +94,6 @@ void sem_nested_args(void) { arg_pair(arg_pair(1, 2), arg_pair(3, 4)); }
 void sem_fixed_many(int, double, char, short, long, float);
 void sem_fixed_many_call(void) { sem_fixed_many(1.5, 2, 3, 4, 5, 6); }
 void sem_variadic_promote(float f, unsigned char c) { variadic(1, f, c, 2.5f); }
+
+/* Builtin expect operand probes. */
+long sem_builtin_expect(int x) { return __builtin_expect(x, 0); }
