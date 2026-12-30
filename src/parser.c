@@ -1210,8 +1210,7 @@ static Type *enum_specifier(Parser *p) {
                                               : find_tag(p, tag);
     if (existing) {
       check_tag_kind(tag, existing, TY_ENUM);
-      if (has_body && (existing->enumeration->integer_ty ||
-                       existing->enumeration->defining))
+      if (has_body && existing->enumeration->state != TAG_FORWARD)
         error_tag_redefinition(tag, TY_ENUM);
       ty = existing;
     } else {
@@ -1228,7 +1227,7 @@ static Type *enum_specifier(Parser *p) {
 
   // Bind the tag before reading the list so self-references remain incomplete
   // and nested definitions are rejected as redefinitions.
-  ty->enumeration->defining = true;
+  ty->enumeration->state = TAG_DEFINING;
   expect(p, TK_LBRACE);
 
   // Read an enum-list.
@@ -1263,7 +1262,7 @@ static Type *enum_specifier(Parser *p) {
 
   // Match GCC/Clang: enums with any negative value use int, otherwise uint.
   ty->enumeration->integer_ty = has_negative ? ty_int : ty_uint;
-  ty->enumeration->defining = false;
+  ty->enumeration->state = TAG_COMPLETE;
   return ty;
 }
 
@@ -2761,7 +2760,7 @@ static void check_complete_member(Token *tok, Type *ty) {
   while (ty->kind == TY_ARRAY)
     ty = ty->array.elem;
   ty = unwrap_atomic(ty);
-  if ((is_agg_type(ty) && ty->record->state != RECORD_COMPLETE) ||
+  if ((is_agg_type(ty) && ty->record->state != TAG_COMPLETE) ||
       is_incomplete_enum_type(ty))
     error_tok(tok, "field has incomplete type");
 }
@@ -3016,7 +3015,7 @@ static Type *struct_union_decl(Parser *p, TypeKind kind, bool *defined) {
     Type *existing = lookup_current_tag(p, tag);
     if (existing) {
       check_tag_kind(tag, existing, kind);
-      if (existing->record->state != RECORD_FORWARD)
+      if (existing->record->state != TAG_FORWARD)
         error_tag_redefinition(tag, kind);
       if (ty) {
         if (ty->record->is_packed)
@@ -3037,7 +3036,7 @@ static Type *struct_union_decl(Parser *p, TypeKind kind, bool *defined) {
 
   // Bind the tag before reading members so a self-reference resolves to this
   // definition; also reject a nested redefinition of the same tag.
-  ty->record->state = RECORD_DEFINING;
+  ty->record->state = TAG_DEFINING;
   expect(p, TK_LBRACE);
 
   // Construct a struct object.
@@ -3089,7 +3088,7 @@ static Type *struct_decl(Parser *p) {
 
   record->align = align;
   record->size = align_to(bits, align * 8) / 8;
-  record->state = RECORD_COMPLETE;
+  record->state = TAG_COMPLETE;
   return ty;
 }
 
@@ -3115,7 +3114,7 @@ static Type *union_decl(Parser *p) {
   }
   record->align = align;
   record->size = align_to(size, align);
-  record->state = RECORD_COMPLETE;
+  record->state = TAG_COMPLETE;
   return ty;
 }
 

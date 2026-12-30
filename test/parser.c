@@ -179,10 +179,17 @@ static void check_type_api(void) {
             fixed->func.kind == FUNC_FIXED && fixed->func.count == 1,
         "composite mutated function inputs");
   Type *en = enum_type();
+  check(is_incomplete_enum_type(en) && !is_integer(en),
+        "fresh enum starts incomplete");
+  en->enumeration->state = TAG_DEFINING;
   en->enumeration->integer_ty = ty_int;
-  check(is_compatible(en, ty_int) && is_compatible(ty_int, en) &&
+  check(is_incomplete_enum_type(en) && !is_integer(en),
+        "defining enum stays incomplete even with integer_ty");
+  en->enumeration->state = TAG_COMPLETE;
+  check(!is_incomplete_enum_type(en) && is_integer(en) &&
+            is_compatible(en, ty_int) && is_compatible(ty_int, en) &&
             !is_same_type(en, ty_int),
-        "enum and int compatible but not same");
+        "complete enum and int compatible but not same");
   NullExpr len = {};
   Type *vla = vla_of(ty_int, &len.base);
   Type *vu = composite_type(vla, array_of(ty_int, -1));

@@ -145,7 +145,7 @@ static bool type_has_const(Type *ty) {
     return type_has_const(ty->vla.elem);
   case TY_STRUCT:
   case TY_UNION:
-    if (!ty->record || ty->record->state != RECORD_COMPLETE)
+    if (!ty->record || ty->record->state != TAG_COMPLETE)
       return false;
     for (Member *m = ty->record->members; m; m = m->next)
       if (type_has_const(m->ty))
@@ -172,7 +172,7 @@ static bool is_complete_object_type(Type *ty) {
     return !is_incomplete_enum_type(ty);
   case TY_STRUCT:
   case TY_UNION:
-    return ty->record && ty->record->state == RECORD_COMPLETE;
+    return ty->record && ty->record->state == TAG_COMPLETE;
   default:
     return true;
   }

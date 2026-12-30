@@ -103,12 +103,15 @@ Type *type_base(Type *ty) {
 }
 
 static Type *enum_integer_type(Type *ty) {
-  return ty->enumeration ? ty->enumeration->integer_ty : NULL;
+  if (!ty->enumeration || ty->enumeration->state != TAG_COMPLETE)
+    return NULL;
+  return ty->enumeration->integer_ty;
 }
 
 bool is_incomplete_enum_type(Type *ty) {
   ty = unwrap_atomic(ty);
-  return ty && ty->kind == TY_ENUM && !enum_integer_type(ty);
+  return ty && ty->kind == TY_ENUM &&
+         (!ty->enumeration || ty->enumeration->state != TAG_COMPLETE);
 }
 
 bool is_integer(Type *ty) {
@@ -608,7 +611,7 @@ Type *struct_full_type2(size_t nmem, Type **members, int *members_attr_align) {
     cur = cur->next = mem;
   }
   ty->record->members = head.next;
-  ty->record->state = RECORD_COMPLETE;
+  ty->record->state = TAG_COMPLETE;
   return ty;
 }
 

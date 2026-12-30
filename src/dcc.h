@@ -197,16 +197,16 @@ struct Member {
 };
 
 typedef enum {
-  RECORD_FORWARD,
-  RECORD_DEFINING,
-  RECORD_COMPLETE,
-} RecordState;
+  TAG_FORWARD = 0, // Zero-initialized tags start as forward declarations.
+  TAG_DEFINING,
+  TAG_COMPLETE,
+} TagState;
 
 struct Record {
   Member *members;
   bool is_packed;
   bool is_flexible;
-  RecordState state;
+  TagState state;
   int size;
   int align;
   Record *origin; // original definition for private flexible-array layouts
@@ -215,7 +215,7 @@ struct Record {
 struct EnumType {
   Token *tag;
   Type *integer_ty;
-  bool defining; // true while its enum-list is being parsed
+  TagState state;
 };
 
 extern Type *ty_void;
