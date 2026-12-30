@@ -122,6 +122,147 @@ static void llvm_va_copy(LLVMValueRef dest, LLVMValueRef src) {
 static LLVMValueRef gen_expr(Expr *node);
 static LLVMValueRef gen_stmt(Stmt *node);
 
+// AMD64 SysV va_list fields: uint32 gp_offset; uint32 fp_offset;
+// void *overflow_arg_area; void *reg_save_area.
+static LLVMValueRef va_list_field_ptr(LLVMValueRef ap, unsigned offset) {
+  LLVMValueRef idx =
+      LLVMConstInt(LLVMInt64TypeInContext(C), (uint64_t)offset, false);
+  return LLVMBuildGEP2(B, LLVMInt8TypeInContext(C), ap, &idx, 1, "va_field");
+}
+
+static LLVMValueRef va_load_i32(LLVMValueRef ap, unsigned offset, char *name) {
+  LLVMValueRef v = LLVMBuildLoad2(B, LLVMInt32TypeInContext(C),
+                                  va_list_field_ptr(ap, offset), name);
+  LLVMSetAlignment(v, 4);
+  return v;
+}
+
+static void va_store_i32(LLVMValueRef ap, unsigned offset, LLVMValueRef v) {
+  LLVMValueRef st = LLVMBuildStore(B, v, va_list_field_ptr(ap, offset));
+  LLVMSetAlignment(st, 4);
+}
+
+static LLVMValueRef va_load_ptr(LLVMValueRef ap, unsigned offset, char *name) {
+  LLVMValueRef v = LLVMBuildLoad2(B, LLVMPointerTypeInContext(C, 0),
+                                  va_list_field_ptr(ap, offset), name);
+  LLVMSetAlignment(v, 8);
+  return v;
+}
+
+static void va_store_ptr(LLVMValueRef ap, unsigned offset, LLVMValueRef v) {
+  LLVMValueRef st = LLVMBuildStore(B, v, va_list_field_ptr(ap, offset));
+  LLVMSetAlignment(st, 8);
+}
+
+static LLVMValueRef va_gep_i8(LLVMValueRef ptr, LLVMValueRef offset,
+                              char *name) {
+  return LLVMBuildGEP2(B, LLVMInt8TypeInContext(C), ptr, &offset, 1, name);
+}
+
+static LLVMValueRef va_align_ptr(LLVMValueRef ptr, int align) {
+  LLVMTypeRef i64 = LLVMInt64TypeInContext(C);
+  LLVMValueRef p = LLVMBuildPtrToInt(B, ptr, i64, "va_ptr");
+  p = LLVMBuildAdd(B, p, LLVMConstInt(i64, (uint64_t)align - 1, false),
+                   "va_up");
+  p = LLVMBuildUDiv(B, p, LLVMConstInt(i64, (uint64_t)align, false),
+                    "va_round");
+  p = LLVMBuildMul(B, p, LLVMConstInt(i64, (uint64_t)align, false),
+                   "va_aligned");
+  return LLVMBuildIntToPtr(B, p, LLVMPointerTypeInContext(C, 0),
+                           "va_aligned_ptr");
+}
+
+// Ref: Clang 19.1.7,
+// EmitX86_64VAArgFromMemory in clang/lib/CodeGen/Targets/X86.cpp.
+static LLVMValueRef va_arg_from_memory(LLVMValueRef ap, Type *ty) {
+  LLVMValueRef ptr = va_load_ptr(ap, 8, "overflow_arg_area");
+  int align = type_align(ty);
+  if (align > 8)
+    ptr = va_align_ptr(ptr, align);
+
+  int slot_size = align_to(type_size(ty), 8);
+  LLVMValueRef next = va_list_field_ptr(ptr, slot_size);
+  va_store_ptr(ap, 8, next);
+
+  if (is_large_agg_type(ty))
+    return ptr;
+  return load(ty, ptr);
+}
+
+// Ref: Clang 19.1.7,
+// X86_64ABIInfo::EmitVAArg in clang/lib/CodeGen/Targets/X86.cpp#L2770-L2825.
+// https://github.com/llvm/llvm-project/blob/llvmorg-19.1.7/clang/lib/CodeGen/Targets/X86.cpp#L2770-L2825
+// Supports scalar GP/SSE values and integer aggregates using one or two GP
+// registers. Floating/mixed aggregates stay in memory.
+static LLVMValueRef gen_expr_va_arg(VaArgExpr *node) {
+  Type *ty = node->base.ty;
+  LLVMValueRef ap = gen_expr(node->lhs); // Evaluate ap exactly once.
+  ABIClassification cls = classify_sysv(ty);
+  ABIRegCounts needed = abi_register_counts(cls);
+  bool agg = is_agg_type(ty);
+  bool int_agg = (cls.lo == ABI_INTEGER || cls.lo == ABI_NO_CLASS) &&
+                 (cls.hi == ABI_INTEGER || cls.hi == ABI_NO_CLASS);
+  bool use_gp = needed.gp > 0 && needed.sse == 0 && (!agg || int_agg);
+  bool use_fp = !agg && needed.gp == 0 && needed.sse > 0;
+
+  if (!use_gp && !use_fp)
+    return va_arg_from_memory(ap, ty);
+
+  LLVMTypeRef i32 = LLVMInt32TypeInContext(C);
+  int field_offset = use_gp ? 0 : 4;
+  int stride = use_gp ? 8 : 16;
+  int count = use_gp ? needed.gp : needed.sse;
+  LLVMValueRef offset =
+      va_load_i32(ap, field_offset, use_gp ? "gp_offset" : "fp_offset");
+  int limit = (use_gp ? 48 : 176) - count * stride;
+  LLVMValueRef fits = LLVMBuildICmp(B, LLVMIntULE, offset,
+                                    LLVMConstInt(i32, (uint64_t)limit, false),
+                                    use_gp ? "fits_in_gp" : "fits_in_fp");
+
+  LLVMBasicBlockRef in_reg_bb =
+      LLVMAppendBasicBlockInContext(C, F, "vaarg.in_reg");
+  LLVMBasicBlockRef in_mem_bb =
+      LLVMAppendBasicBlockInContext(C, F, "vaarg.in_mem");
+  LLVMBasicBlockRef end_bb = LLVMAppendBasicBlockInContext(C, F, "vaarg.end");
+  LLVMBuildCondBr(B, fits, in_reg_bb, in_mem_bb);
+
+  LLVMPositionBuilderAtEnd(B, in_reg_bb);
+  LLVMValueRef reg_save = va_load_ptr(ap, 16, "reg_save_area");
+  LLVMValueRef index = LLVMBuildZExt(B, offset, LLVMInt64TypeInContext(C),
+                                     use_gp ? "gp_offset64" : "fp_offset64");
+  LLVMValueRef src =
+      va_gep_i8(reg_save, index, use_gp ? "vaarg_gp" : "vaarg_fp");
+  LLVMValueRef next =
+      LLVMBuildAdd(B, offset, LLVMConstInt(i32, count * stride, false),
+                   use_gp ? "gp_offset.next" : "fp_offset.next");
+  va_store_i32(ap, field_offset, next);
+  LLVMValueRef addr = src;
+  // GP slots are only 8-byte aligned. Copy occupied slots into an aligned
+  // temporary before a stricter load; do not read past the saved GP slots.
+  // Ref: Clang 19.1.7, X86.cpp#L2872-L2885.
+  if (use_gp && type_align(ty) > 8) {
+    int size = type_size(ty);
+    int copy_size = needed.gp * 8 < size ? needed.gp * 8 : size;
+    LLVMTypeRef bytes = LLVMArrayType2(LLVMInt8TypeInContext(C), size);
+    LLVMValueRef tmp = llvm_build_alloca_at_entry(bytes, "vaarg_tmp");
+    LLVMSetAlignment(tmp, type_align(ty));
+    llvm_memcpy(tmp, src, copy_size, false);
+    addr = tmp;
+  }
+  LLVMValueRef reg_v = load(ty, addr);
+  LLVMBuildBr(B, end_bb);
+
+  LLVMPositionBuilderAtEnd(B, in_mem_bb);
+  LLVMValueRef mem_v = va_arg_from_memory(ap, ty);
+  LLVMBuildBr(B, end_bb);
+
+  LLVMPositionBuilderAtEnd(B, end_bb);
+  LLVMValueRef phi = LLVMBuildPhi(B, LLVMTypeOf(reg_v), "vaarg.result");
+  LLVMAddIncoming(phi, (LLVMValueRef[]){reg_v, mem_v},
+                  (LLVMBasicBlockRef[]){in_reg_bb, in_mem_bb}, 2);
+  return phi;
+}
+
 // Returns true if the struct type has any bitfield member.
 static bool is_struct_bitfield(Type *ty) {
   ty = unwrap_atomic(ty);
@@ -1191,6 +1332,7 @@ static LLVMValueRef gen_addr(Expr *node) {
                                member->member->idx, "mem_GEP");
   }
   case ND_FUNCALL:
+  case ND_VA_ARG:
     if (is_agg_type(node->ty)) {
       LLVMValueRef v = gen_expr(node);
       if (is_large_agg_type(node->ty)) {
@@ -1625,6 +1767,10 @@ static LLVMValueRef gen_expr_cond(CondExpr *node) {
   return NULL;
 }
 
+static LLVMTypeRef byte_array_type(Type *ty) {
+  return LLVMArrayType2(LLVMInt8TypeInContext(C), type_size(ty));
+}
+
 static LLVMValueRef gen_expr_funcall(FuncallExpr *node) {
   LLVMValueRef F = gen_expr(node->lhs);
   LLVMValueRef large_agg_ptr = NULL;
@@ -1655,8 +1801,9 @@ static LLVMValueRef gen_expr_funcall(FuncallExpr *node) {
     if (variadic && i >= (size_t)F_ty->func.count && !in_regs &&
         arg->ty->kind == TY_STRUCT && !is_large_agg_type(arg->ty)) {
       // Large aggregates are already represented by an address.
-      LLVMValueRef tmp =
-          llvm_build_alloca_at_entry(type_convert(arg->ty), "va_struct_stack");
+      // Byte array preserves C tail padding when spilled to the stack.
+      LLVMValueRef tmp = llvm_build_alloca_at_entry(byte_array_type(arg->ty),
+                                                    "va_struct_stack");
       LLVMSetAlignment(tmp, type_align(arg->ty));
       store(arg->ty, tmp, v);
       v = tmp;
@@ -1679,8 +1826,15 @@ static LLVMValueRef gen_expr_funcall(FuncallExpr *node) {
       if (!is_agg_type(ty) ||
           LLVMGetTypeKind(LLVMTypeOf(args[idx])) != LLVMPointerTypeKind)
         continue;
-      LLVMAttributeRef byval =
-          LLVMCreateTypeAttribute(C, byval_kind, type_convert(ty));
+      // Variadic extra small structs spilled to the stack need the byte array
+      // type so byval reserves C tail padding; large and fixed args keep
+      // structs.
+      bool spilled_small_struct = variadic && i >= (size_t)F_ty->func.count &&
+                                  ty->kind == TY_STRUCT &&
+                                  !is_large_agg_type(ty);
+      LLVMTypeRef byval_ty =
+          spilled_small_struct ? byte_array_type(ty) : type_convert(ty);
+      LLVMAttributeRef byval = LLVMCreateTypeAttribute(C, byval_kind, byval_ty);
       LLVMAddCallSiteAttribute(r, idx + 1, byval);
       // The LLVM struct type alone can lose the source's explicit alignment.
       if (i >= (size_t)F_ty->func.count && type_align(ty) > 8) {
@@ -2256,6 +2410,9 @@ static LLVMValueRef gen_expr(Expr *node) {
   case ND_CAS: {
     CasExpr *cas = as_cas_expr(node);
     return gen_expr_cas(cas);
+  }
+  case ND_VA_ARG: {
+    return gen_expr_va_arg(as_va_arg_expr(node));
   }
   case ND_VA_START: {
     VaStartExpr *va = as_va_start_expr(node);

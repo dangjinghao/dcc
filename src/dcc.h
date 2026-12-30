@@ -320,6 +320,7 @@ Type *type_usual_arithmetic_conversion(Type *t1, Type *t2);
   X(ND_CAS, CasExpr, cas_expr)                                                 \
   X(ND_EXCH, ExchExpr, exch_expr)                                              \
   X(ND_ALLOCA, AllocaExpr, alloca_expr)                                        \
+  X(ND_VA_ARG, VaArgExpr, va_arg_expr)                                         \
   X(ND_VA_START, VaStartExpr, va_start_expr)                                   \
   X(ND_VA_END, VaEndExpr, va_end_expr)                                         \
   X(ND_VA_COPY, VaCopyExpr, va_copy_expr)                                      \
@@ -560,6 +561,11 @@ struct ExchExpr {
 struct AllocaExpr {
   Expr base;
   Expr *lhs;
+};
+
+struct VaArgExpr {
+  Expr base;
+  Expr *lhs; // va_list pointer after decay
 };
 
 struct VaStartExpr {

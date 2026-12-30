@@ -489,6 +489,11 @@ static void write_expr(ReprCtx *ctx, Expr *n) {
     write_expr_child(ctx, &cl, exch->rhs);
     break;
   }
+  case ND_VA_ARG: {
+    VaArgExpr *va = as_va_arg_expr(n);
+    write_expr_child(ctx, &cl, va->lhs);
+    break;
+  }
   case ND_VA_START: {
     VaStartExpr *va = as_va_start_expr(n);
     write_expr_child(ctx, &cl, va->lhs);

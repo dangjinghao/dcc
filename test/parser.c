@@ -216,14 +216,6 @@ static void check_abi_type(Obj *globals, const char *name, ABIClass lo,
         "ABI register count mismatch");
 }
 
-static void check_abi_reg_class(Obj *globals, const char *name,
-                                uint64_t expected) {
-  Expr *expr = check_probe(globals, name);
-  check(expr && expr->kind == ND_NUM, "ABI reg class probe kind mismatch");
-  check(as_integer_expr(expr)->val == expected,
-        "ABI reg class probe value mismatch");
-}
-
 static void check_abi_api(Obj *globals) {
   check_abi_type(globals, "abi_type_mixed_is", ABI_INTEGER, ABI_SSE, 1, 1);
   check_abi_type(globals, "abi_type_mixed_si", ABI_SSE, ABI_INTEGER, 1, 1);
@@ -267,17 +259,22 @@ static void check_abi_api(Obj *globals) {
   ABIClassification padding = classify_sysv(bf);
   check(padding.lo == ABI_NO_CLASS && padding.hi == ABI_NO_CLASS,
         "unnamed bit-field should be padding");
+}
 
-  check_abi_reg_class(globals, "abi_reg_int", 0);
-  check_abi_reg_class(globals, "abi_reg_double", 1);
-  check_abi_reg_class(globals, "abi_reg_long_double", 2);
-  check_abi_reg_class(globals, "abi_reg_mixed_is", 2);
-  check_abi_reg_class(globals, "abi_reg_mixed_si", 2);
-  check_abi_reg_class(globals, "abi_reg_nested_array", 2);
-  check_abi_reg_class(globals, "abi_reg_packed", 2);
-  check_abi_reg_class(globals, "abi_reg_padding", 0);
-  check_abi_reg_class(globals, "abi_reg_bitfield", 0);
-  check_abi_reg_class(globals, "abi_reg_long_double_struct", 2);
+static void check_va_arg_api(Obj *globals) {
+  const char *names[] = {"sem_va_arg_param", "sem_va_arg_array"};
+  CastKind ap_casts[] = {CAST_LVALUE_TO_RVALUE, CAST_ARRAY_TO_POINTER};
+  for (int i = 0; i < 2; i++) {
+    Expr *expr = check_probe(globals, names[i]);
+    check(expr && expr->kind == ND_VA_ARG && expr->category == VC_RVALUE &&
+              expr->ty && expr->ty->kind == TY_INT,
+          "va_arg expression mismatch");
+    VaArgExpr *va = as_va_arg_expr(expr);
+    check(va->lhs && va->lhs->kind == ND_CAST &&
+              va->lhs->cast_kind == ap_casts[i] && va->lhs->ty &&
+              va->lhs->ty->kind == TY_PTR,
+          "va_arg ap conversion mismatch");
+  }
 }
 
 static IntegerExpr num_node_ty(uint64_t val, Type *ty) {
@@ -614,6 +611,7 @@ int main(int argc, char **argv) {
 
   check_call_api(tu1.globals);
   check_abi_api(tu1.globals);
+  check_va_arg_api(tu1.globals);
 
   Expr *shift = check_probe(tu1.globals, "sem_shift");
   check_binary(shift, BO_SHL, "shift kind/op mismatch");

@@ -178,6 +178,22 @@ static bool is_complete_object_type(Type *ty) {
   }
 }
 
+static bool is_va_list_struct(Type *ty) {
+  ty = unwrap_atomic(ty);
+  if (!ty || ty->kind != TY_STRUCT || (ty->quals & QUAL_CONST) ||
+      !is_complete_object_type(ty) || type_size(ty) != 24 ||
+      type_align(ty) != 8)
+    return false;
+  int offsets[] = {0, 4, 8, 16};
+  Type *fields[] = {ty_uint, ty_uint, pointer_to(ty_void), pointer_to(ty_void)};
+  Member *m = ty->record->members;
+  for (int i = 0; i < 4; i++, m = m->next)
+    if (!m || m->is_bitfield || m->offset != offsets[i] ||
+        !is_same_type(m->ty, fields[i]))
+      return false;
+  return !m;
+}
+
 static bool is_modifiable_lvalue_type(Type *ty) {
   ty = unwrap_atomic(ty);
   if (!ty || ty->kind == TY_ARRAY || ty->kind == TY_VLA)
@@ -917,6 +933,21 @@ void sema_expr(Expr *node) {
     expect->value = sema_assign_convert(ty_long, expect->value);
     expect->expected = sema_assign_convert(ty_long, expect->expected);
     expect->base.ty = ty_long;
+    break;
+  }
+  case ND_VA_ARG: {
+    VaArgExpr *va = as_va_arg_expr(node);
+    Type *ty = node->ty ? unwrap_atomic(node->ty) : NULL;
+    if (!is_complete_object_type(ty) || ty->kind == TY_ARRAY ||
+        ty->kind == TY_VLA)
+      error_tok(node->tok, "va_arg type must be a complete object type");
+    va->lhs = sema_value(va->lhs);
+    Type *ap_ty = va->lhs ? unwrap_atomic(va->lhs->ty) : NULL;
+    Type *ap_base =
+        ap_ty && ap_ty->kind == TY_PTR ? unwrap_atomic(ap_ty->ptr.base) : NULL;
+    if (!is_va_list_struct(ap_base))
+      error_tok(va->lhs ? va->lhs->tok : node->tok,
+                "va_arg first argument must be va_list");
     break;
   }
   case ND_VA_START:

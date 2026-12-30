@@ -3358,7 +3358,7 @@ static Expr *generic_selection(Parser *p) {
 //         | "_Alignof" unary
 //         | "_Generic" generic-selection
 //         | "__builtin_types_compatible_p" "(" type-name, type-name ")"
-//         | "__builtin_reg_class" "(" type-name ")" // [chibicc] used in va_arg
+//         | "__builtin_va_arg" "(" assign, type-name ")"
 //         | "__builtin_alloca" "(" assign ")"
 //         | "__builtin_va_start" "(" assign, assign ")"
 //         | "__builtin_va_end" "(" assign ")"
@@ -3432,26 +3432,30 @@ static Expr *primary(Parser *p) {
     return new_num(is_compatible_unqualified(t1, t2), start);
   }
 
-  if (token_equal(tok, "__builtin_reg_class")) {
-    advance(p);
-    expect(p, TK_LPAREN);
-    Type *ty = typename(p);
-    expect(p, TK_RPAREN);
-
-    ABIClassification cls = classify_sysv(ty);
-    ABIRegCounts regs = abi_register_counts(cls);
-    if (regs.gp && !regs.sse)
-      return new_num(0, start);
-    if (is_flonum(ty) && regs.sse && !regs.gp)
-      return new_num(1, start);
-    return new_num(2, start);
-  }
-
   if (token_equal(tok, "__builtin_alloca")) {
     AllocaExpr *node = new_alloca_expr(tok);
     advance(p);
     expect(p, TK_LPAREN);
     node->lhs = assign(p);
+    expect(p, TK_RPAREN);
+    sema_expr(&node->base);
+    return &node->base;
+  }
+
+  if (token_equal(tok, "__builtin_va_arg")) {
+    VaArgExpr *node = new_va_arg_expr(tok);
+    advance(p);
+    expect(p, TK_LPAREN);
+    if (check(p, TK_RPAREN))
+      error_tok(peek(p), "too few arguments");
+    node->lhs = assign(p);
+    if (!consume(p, TK_COMMA))
+      error_tok(peek(p), "too few arguments");
+    if (check(p, TK_RPAREN))
+      error_tok(peek(p), "too few arguments");
+    node->base.ty = typename(p);
+    if (check(p, TK_COMMA))
+      error_tok(peek(p), "too many arguments");
     expect(p, TK_RPAREN);
     sema_expr(&node->base);
     return &node->base;
