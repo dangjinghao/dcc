@@ -320,6 +320,7 @@ Type *type_usual_arithmetic_conversion(Type *t1, Type *t2);
   X(ND_MEMZERO, MemzeroExpr, memzero_expr)                                     \
   X(ND_CAS, CasExpr, cas_expr)                                                 \
   X(ND_EXCH, ExchExpr, exch_expr)                                              \
+  X(ND_ATOMIC_FETCH, AtomicFetchExpr, atomic_fetch_expr)                       \
   X(ND_ALLOCA, AllocaExpr, alloca_expr)                                        \
   X(ND_VA_ARG, VaArgExpr, va_arg_expr)                                         \
   X(ND_VA_START, VaStartExpr, va_start_expr)                                   \
@@ -444,7 +445,7 @@ struct Expr {
   ExprKind kind : 16;         // Expression kind
   ValueCategory category : 8; // Value category before decay
   // Active member selected by kind: cast_kind for ND_CAST, unary_op for
-  // ND_UNARY, binary_op for ND_BINARY.
+  // ND_UNARY, binary_op for ND_BINARY and ND_ATOMIC_FETCH.
   union {
     CastKind cast_kind : 8;
     BinaryOp binary_op : 8;
@@ -565,6 +566,14 @@ struct ExchExpr {
   Expr base;
   Expr *lhs;
   Expr *rhs;
+};
+
+struct AtomicFetchExpr {
+  Expr base;
+  Expr *lhs;       // pointer to the atomic object
+  Expr *rhs;       // value operand
+  Expr *order;     // memory-order expression
+  int order_value; // folded memory_order 0..5, or -1 if evaluated at runtime
 };
 
 struct AllocaExpr {

@@ -3453,6 +3453,21 @@ static Expr *generic_selection(Parser *p) {
   return ret;
 }
 
+static Expr *parse_atomic_fetch(Parser *p, Token *tok, BinaryOp op) {
+  AtomicFetchExpr *node = new_atomic_fetch_expr(tok);
+  node->base.binary_op = op;
+  advance(p);
+  expect(p, TK_LPAREN);
+  node->lhs = assign(p);
+  expect(p, TK_COMMA);
+  node->rhs = assign(p);
+  expect(p, TK_COMMA);
+  node->order = assign(p);
+  expect(p, TK_RPAREN);
+  sema_expr(&node->base);
+  return &node->base;
+}
+
 // primary = "(" "{" stmt+ "}" ")"
 //         | "(" expr ")"
 //         | "sizeof" "(" type-name ")"
@@ -3627,6 +3642,17 @@ static Expr *primary(Parser *p) {
     sema_expr(&node->base);
     return &node->base;
   }
+
+  if (token_equal(tok, "__builtin_atomic_fetch_add"))
+    return parse_atomic_fetch(p, tok, BO_ADD);
+  if (token_equal(tok, "__builtin_atomic_fetch_sub"))
+    return parse_atomic_fetch(p, tok, BO_SUB);
+  if (token_equal(tok, "__builtin_atomic_fetch_and"))
+    return parse_atomic_fetch(p, tok, BO_BITAND);
+  if (token_equal(tok, "__builtin_atomic_fetch_or"))
+    return parse_atomic_fetch(p, tok, BO_BITOR);
+  if (token_equal(tok, "__builtin_atomic_fetch_xor"))
+    return parse_atomic_fetch(p, tok, BO_BITXOR);
 
   if (token_equal(tok, "__builtin_expect")) {
     ExpectExpr *node = new_expect_expr(tok);

@@ -437,6 +437,56 @@ static void sema_compound_assign(CompoundAssignExpr *node) {
   }
 }
 
+static void sema_atomic_fetch(AtomicFetchExpr *node) {
+  node->lhs = sema_value(node->lhs);
+  node->rhs = sema_value(node->rhs);
+  node->order = sema_value(node->order);
+
+  if (!is_pointer_type(node->lhs->ty))
+    error_tok(node->lhs->tok, "pointer expected");
+  Type *pointee = type_base(node->lhs->ty);
+  Type *storage = unwrap_atomic(pointee);
+  if (!is_atomic_type(pointee) || !storage ||
+      !is_complete_object_type(storage) || type_has_const(pointee))
+    error_tok(node->lhs->tok, "pointer to modifiable atomic object expected");
+
+  bool is_pointer = storage->kind == TY_PTR;
+  bool is_integer_storage = is_integer(storage) && storage->kind != TY_BOOL;
+  BinaryOp op = node->base.binary_op;
+  if (!is_integer_storage && !(is_pointer && (op == BO_ADD || op == BO_SUB)))
+    error_tok(node->base.tok, "invalid atomic fetch operand type");
+
+  node->base.ty = unqualified_type(pointee);
+  if (is_pointer) {
+    if (!is_numeric(node->rhs->ty))
+      error_tok(node->rhs->tok, "invalid atomic fetch pointer operand");
+    if (!is_complete_object_type(storage->ptr.base))
+      error_tok(node->base.tok,
+                "invalid pointer arithmetic: incomplete pointer type");
+    node->rhs = sema_assign_convert(ty_long, node->rhs);
+  } else {
+    if (!is_numeric(node->rhs->ty))
+      error_tok(node->rhs->tok, "invalid atomic fetch operand");
+    node->rhs = sema_assign_convert(node->base.ty, node->rhs);
+  }
+
+  if (!is_integer(node->order->ty))
+    error_tok(node->order->tok, "invalid memory order");
+  int64_t order;
+  EvalFailure failure = {};
+  EvalStatus status = eval_ice(node->order, &order, &failure);
+  if (status == EVAL_OK) {
+    if (order < 0 || order > 5)
+      error_tok(node->order->tok, "invalid memory order");
+    node->order_value = (int)order;
+    return;
+  }
+  if (status == EVAL_INVALID && failure.reason != EVAL_REASON_NONE)
+    eval_error_reason(failure.node ? failure.node : node->order,
+                      failure.reason);
+  node->order_value = -1;
+}
+
 static void sema_comparison(BinaryExpr *node) {
   node->lhs = sema_value(node->lhs);
   node->rhs = sema_value(node->rhs);
@@ -922,6 +972,9 @@ void sema_expr(Expr *node) {
     exch->base.ty = unwrap_atomic(exch->lhs->ty)->ptr.base;
     break;
   }
+  case ND_ATOMIC_FETCH:
+    sema_atomic_fetch(as_atomic_fetch_expr(node));
+    break;
   case ND_ALLOCA: {
     AllocaExpr *alloca = as_alloca_expr(node);
     alloca->lhs = sema_value(alloca->lhs);

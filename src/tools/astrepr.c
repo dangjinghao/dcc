@@ -360,6 +360,11 @@ static char *expr_label(Expr *n) {
     label = format("%s %s", kind, BinaryOp_string[binary->base.binary_op]);
     break;
   }
+  case ND_ATOMIC_FETCH: {
+    AtomicFetchExpr *fetch = as_atomic_fetch_expr(n);
+    label = format("%s %s", kind, BinaryOp_string[fetch->base.binary_op]);
+    break;
+  }
   case ND_NUM:
     if (n->ty && is_flonum(n->ty)) {
       FloatExpr *num = as_float_expr(n);
@@ -487,6 +492,13 @@ static void write_expr(ReprCtx *ctx, Expr *n) {
     ExchExpr *exch = as_exch_expr(n);
     write_expr_child(ctx, &cl, exch->lhs);
     write_expr_child(ctx, &cl, exch->rhs);
+    break;
+  }
+  case ND_ATOMIC_FETCH: {
+    AtomicFetchExpr *fetch = as_atomic_fetch_expr(n);
+    write_expr_child(ctx, &cl, fetch->lhs);
+    write_expr_child(ctx, &cl, fetch->rhs);
+    write_expr_child(ctx, &cl, fetch->order);
     break;
   }
   case ND_VA_ARG: {

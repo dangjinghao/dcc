@@ -2564,6 +2564,72 @@ static LLVMValueRef gen_expr_cas(CasExpr *node) {
   return LLVMBuildZExt(B, success, LLVMInt8TypeInContext(C), "cas_success_ext");
 }
 
+static LLVMAtomicOrdering atomic_fetch_ordering(AtomicFetchExpr *node) {
+  switch (node->order_value) {
+  case 0:
+    return LLVMAtomicOrderingMonotonic;
+  case 1:
+  case 2:
+    return LLVMAtomicOrderingAcquire;
+  case 3:
+    return LLVMAtomicOrderingRelease;
+  case 4:
+    return LLVMAtomicOrderingAcquireRelease;
+  default:
+    return LLVMAtomicOrderingSequentiallyConsistent;
+  }
+}
+
+static LLVMValueRef gen_expr_atomic_fetch(AtomicFetchExpr *node) {
+  LLVMValueRef ptr = gen_expr(node->lhs);
+  Type *storage = unwrap_atomic(type_base(node->lhs->ty));
+  bool is_pointer = storage->kind == TY_PTR;
+  LLVMAtomicRMWBinOp op;
+  LLVMValueRef operand;
+
+  if (is_pointer) {
+    // Scale a ptrdiff_t offset by the element bytes, including runtime VLAs.
+    LLVMValueRef idx = gen_expr(node->rhs);
+    LLVMValueRef step = gen_ptr_elem_size(storage->ptr.base);
+    operand = LLVMBuildMul(B, idx, step, "atomic_fetch_ptr_bytes");
+    if (node->base.binary_op == BO_SUB)
+      operand = LLVMBuildNeg(B, operand, "atomic_fetch_ptr_neg");
+    op = LLVMAtomicRMWBinOpAdd;
+  } else {
+    operand = gen_expr(node->rhs);
+    switch (node->base.binary_op) {
+    case BO_ADD:
+      op = LLVMAtomicRMWBinOpAdd;
+      break;
+    case BO_SUB:
+      op = LLVMAtomicRMWBinOpSub;
+      break;
+    case BO_BITAND:
+      op = LLVMAtomicRMWBinOpAnd;
+      break;
+    case BO_BITOR:
+      op = LLVMAtomicRMWBinOpOr;
+      break;
+    case BO_BITXOR:
+      op = LLVMAtomicRMWBinOpXor;
+      break;
+    default:
+      unreachable();
+    }
+  }
+
+  LLVMAtomicOrdering ordering = atomic_fetch_ordering(node);
+  if (node->order_value < 0 && node->order)
+    gen_expr(node->order); // Dynamic order still evaluates once; use seq_cst.
+  LLVMValueRef old = LLVMBuildAtomicRMW(B, op, ptr, operand, ordering, false);
+  if (storage->quals & QUAL_VOLATILE)
+    LLVMSetVolatile(old, true);
+  if (is_pointer)
+    return LLVMBuildIntToPtr(B, old, LLVMPointerTypeInContext(C, 0),
+                             "atomic_fetch_ptr");
+  return old;
+}
+
 static LLVMValueRef gen_expr_mul(BinaryExpr *node) {
   if (is_flonum(node->base.ty))
     return LLVMBuildFMul(B, gen_expr(node->lhs), gen_expr(node->rhs), "fmul");
@@ -2773,6 +2839,9 @@ static LLVMValueRef gen_expr(Expr *node) {
   case ND_CAS: {
     CasExpr *cas = as_cas_expr(node);
     return gen_expr_cas(cas);
+  }
+  case ND_ATOMIC_FETCH: {
+    return gen_expr_atomic_fetch(as_atomic_fetch_expr(node));
   }
   case ND_VA_ARG: {
     return gen_expr_va_arg(as_va_arg_expr(node));
