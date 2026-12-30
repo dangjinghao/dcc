@@ -723,6 +723,25 @@ static LLVMTypeRef type_convert(Type *ty) {
   unreachable();
 }
 
+// x86-64 SysV little-endian long double is a 10-byte payload in a 16-byte slot.
+static void write_x86_fp80(void *dst, long double val) {
+  memset(dst, 0, 16);
+  memcpy(dst, &val, 10);
+}
+
+// Build floating constants without rounding x86_fp80 through double.
+static LLVMValueRef llvm_const_float(long double val, Type *ty) {
+  ty = unwrap_atomic(ty);
+  if (ty->kind == TY_LDOUBLE) {
+    uint64_t words[2];
+    write_x86_fp80(words, val);
+    LLVMValueRef bits =
+        LLVMConstIntOfArbitraryPrecision(LLVMIntTypeInContext(C, 80), 2, words);
+    return LLVMConstBitCast(bits, LLVMX86FP80TypeInContext(C));
+  }
+  return LLVMConstReal(type_convert(ty), (double)val);
+}
+
 // x86-64 little-endian buffer helpers.
 static void write_buf(char *buf, uint64_t val, int sz) {
   assert(sz == 1 || sz == 2 || sz == 4 || sz == 8);
@@ -746,7 +765,7 @@ static void write_float_buf(char *buf, long double val, Type *ty) {
     double v = (double)val;
     memcpy(buf, &v, sizeof(v));
   } else if (ty->kind == TY_LDOUBLE) {
-    memcpy(buf, &val, sizeof(val));
+    write_x86_fp80(buf, val);
   } else {
     unreachable();
   }
@@ -1019,7 +1038,7 @@ static LLVMValueRef init_global_data(Type *ty, Initializer *init) {
   } else {
     ConstValue *v = init->value;
     if (is_flonum(uty)) {
-      init_val = LLVMConstReal(llvm_ty, (double)v->floating);
+      init_val = llvm_const_float(v->floating, uty);
     } else if (v->kind == CONST_ADDR) {
       Expr *base = v->addr.base;
       int64_t offset = v->addr.offset;
@@ -1051,7 +1070,7 @@ static LLVMValueRef init_global_data(Type *ty, Initializer *init) {
         init_val = LLVMConstInt(llvm_ty, v->integer, !is_unsigned(ty));
       }
     } else {
-      init_val = LLVMConstReal(llvm_ty, (double)v->floating);
+      init_val = llvm_const_float(v->floating, uty);
     }
   }
   return init_val;
@@ -2361,7 +2380,7 @@ static LLVMValueRef gen_expr_num(Expr *node) {
   case TY_DOUBLE:
   case TY_LDOUBLE: {
     FloatExpr *num = as_float_expr(node);
-    return LLVMConstReal(type_convert(node->ty), num->fval);
+    return llvm_const_float(num->fval, node->ty);
   }
   default: {
     IntegerExpr *num = as_integer_expr(node);
