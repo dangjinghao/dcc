@@ -33,14 +33,11 @@ cmake --build build
 - [antirez/kilo](https://github.com/antirez/kilo/tree/323d93b29bd89a2cb446de90c4ed4fea1764176e)
 - [c-testsuite/c-testsuite](https://github.com/c-testsuite/c-testsuite/tree/5c7275656d751de0e68b2d340a95b5681858ed07)
 
-    Failed tests:
+    The `single-exec` runner passes 217 of 220 tests on x86-64.
 
-    - 00162.c: `const` type qualifier in array size
-    - 00170.c: anonymous enumeration
-    - 00209.c: anonymous enumeration
-    - 00210.c: `stdcall` attribute
-    - 00214.c: `__builtin_expect`
-    - 00216.c: unnamed struct/union member initializer
+    - `00204.c` produces incorrect output for variadic struct arguments.
+    - `00210.c` fails to compile at the `stdcall` attribute.
+    - `00216.c` fails to compile at a static initializer using a compound literal.
 
 - [rui314/chibicc](https://github.com/rui314/chibicc/tree/90d1f7f199cc55b13c7fdb5839d1409806633fdb)
 - [rui314/libpng](https://github.com/rui314/libpng/tree/dbe3e0c43e549a1602286144d94b0666549b18e6)
