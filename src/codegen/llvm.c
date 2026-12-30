@@ -402,11 +402,10 @@ static bool abi_slot_is_sse(ABIClass cls) {
   return cls == ABI_SSE || cls == ABI_X87 || cls == ABI_X87UP;
 }
 
-static LLVMTypeRef abi_coerce_arg_type(Type *ty) {
+static LLVMTypeRef abi_coerce_arg_type(Type *ty, ABIClassification cls) {
   if (!is_agg_type(ty) || is_large_agg_type(ty) || type_size(ty) > 16)
     return type_convert(ty);
 
-  ABIClassification cls = classify_sysv(ty);
   LLVMTypeRef slots[2];
   int nslots = 0;
   if (cls.lo != ABI_NO_CLASS) {
@@ -463,15 +462,98 @@ static bool needs_abi_coercion(Type *ty) {
 // Reserve all slots or none, so later arguments can still use the registers.
 // Ref: AMD64 psABI 3.2.3 and Clang's X86_64ABIInfo::computeInfo.
 // https://github.com/llvm/llvm-project/blob/llvmorg-19.1.7/clang/lib/CodeGen/Targets/X86.cpp#L2721-L2734
-static bool reserve_arg_regs(ABIRegCounts *available, Type *ty) {
-  ABIClassification cls = classify_sysv(ty);
-  ABIRegCounts needed = abi_register_counts(cls);
+static bool reserve_arg_regs(ABIRegCounts *available, ABIRegCounts needed) {
   if ((!needed.gp && !needed.sse) || needed.gp > available->gp ||
       needed.sse > available->sse)
     return false;
   available->gp -= needed.gp;
   available->sse -= needed.sse;
   return true;
+}
+
+static LLVMTypeRef byte_array_type(Type *ty) {
+  return LLVMArrayType2(LLVMInt8TypeInContext(C), type_size(ty));
+}
+
+typedef enum {
+  ABI_ARG_SCALAR,
+  ABI_ARG_COERCED,
+  ABI_ARG_BYVAL_SMALL,
+  ABI_ARG_BYVAL_LARGE,
+} ABIArgKind;
+
+typedef struct {
+  ABIArgKind kind;
+  LLVMTypeRef llvm_ty;
+  LLVMTypeRef byval_ty;
+  int align;
+} ABIArgDecision;
+
+// Common argument ABI decision for function types, declaration attrs, calls,
+// and parameter reception.
+// Ref: Clang 19.1.7, X86_64ABIInfo::computeInfo in
+// clang/lib/CodeGen/Targets/X86.cpp.
+static ABIArgDecision decide_abi_arg(ABIRegCounts *available, Type *ty) {
+  ABIArgDecision d = {0};
+  ABIClassification cls = classify_sysv(ty);
+  ABIRegCounts needed = abi_register_counts(cls);
+  if (!is_agg_type(ty)) {
+    reserve_arg_regs(available, needed);
+    d.kind = ABI_ARG_SCALAR;
+    d.llvm_ty = type_convert(ty);
+    return d;
+  }
+  if (is_large_agg_type(ty)) {
+    d.kind = ABI_ARG_BYVAL_LARGE;
+    d.llvm_ty = LLVMPointerTypeInContext(C, 0);
+    d.byval_ty = type_convert(ty);
+    d.align = MAX(8, type_align(ty));
+    return d;
+  }
+
+  if ((cls.lo == ABI_NO_CLASS && cls.hi == ABI_NO_CLASS) ||
+      reserve_arg_regs(available, needed)) {
+    d.kind = ABI_ARG_COERCED;
+    d.llvm_ty = abi_coerce_arg_type(ty, cls);
+    return d;
+  }
+
+  d.kind = ABI_ARG_BYVAL_SMALL;
+  d.llvm_ty = LLVMPointerTypeInContext(C, 0);
+  d.byval_ty = byte_array_type(ty);
+  d.align = MAX(8, type_align(ty));
+  return d;
+}
+
+static void add_attr_at(LLVMValueRef fn_or_call, unsigned idx,
+                        LLVMAttributeRef attr, bool callsite) {
+  if (callsite)
+    LLVMAddCallSiteAttribute(fn_or_call, idx, attr);
+  else
+    LLVMAddAttributeAtIndex(fn_or_call, idx, attr);
+}
+
+static void add_sret_attr(LLVMValueRef fn_or_call, unsigned idx, Type *ret_ty,
+                          bool callsite) {
+  unsigned kind = LLVMGetEnumAttributeKindForName("sret", strlen("sret"));
+  LLVMAttributeRef attr =
+      LLVMCreateTypeAttribute(C, kind, type_convert(ret_ty));
+  add_attr_at(fn_or_call, idx, attr, callsite);
+}
+
+static void add_byval_attrs(LLVMValueRef fn_or_call, unsigned idx,
+                            ABIArgDecision d, bool callsite) {
+  if (d.kind != ABI_ARG_BYVAL_SMALL && d.kind != ABI_ARG_BYVAL_LARGE)
+    return;
+  unsigned byval_kind =
+      LLVMGetEnumAttributeKindForName("byval", strlen("byval"));
+  LLVMAttributeRef byval = LLVMCreateTypeAttribute(C, byval_kind, d.byval_ty);
+  add_attr_at(fn_or_call, idx, byval, callsite);
+  unsigned align_kind =
+      LLVMGetEnumAttributeKindForName("align", strlen("align"));
+  LLVMAttributeRef align =
+      LLVMCreateEnumAttribute(C, align_kind, (uint64_t)d.align);
+  add_attr_at(fn_or_call, idx, align, callsite);
 }
 
 static char *get_var_real_name(Obj *var) { return var->asm_label ?: var->name; }
@@ -540,29 +622,17 @@ static LLVMTypeRef type_convert(Type *ty) {
     return r;
   }
   case TY_FUNC: {
-    size_t llvm_param_count = ty->func.count;
-    if (is_large_agg_type(ty->func.ret)) {
-      llvm_param_count++;
-    }
+    bool has_sret = is_large_agg_type(ty->func.ret);
+    size_t llvm_param_count = ty->func.count + (has_sret ? 1 : 0);
     LLVMTypeRef *params = calloc(llvm_param_count, sizeof(LLVMTypeRef));
     {
       size_t params_idx = 0;
-      if (is_large_agg_type(ty->func.ret)) {
+      if (has_sret)
         params[params_idx++] = type_convert(pointer_to(ty->func.ret));
-      }
+      ABIRegCounts available = {has_sret ? 5 : 6, 8};
       for (int i = 0; i < ty->func.count; i++) {
-        Type *p = ty->func.params[i];
-        if (is_agg_type(p)) {
-          if (is_large_agg_type(p)) {
-            params[params_idx++] = type_convert(pointer_to(p));
-            continue;
-          }
-          if (needs_abi_coercion(p)) {
-            params[params_idx++] = abi_coerce_arg_type(p);
-            continue;
-          }
-        }
-        params[params_idx++] = type_convert(p);
+        ABIArgDecision d = decide_abi_arg(&available, ty->func.params[i]);
+        params[params_idx++] = d.llvm_ty;
       }
       assert(params_idx == llvm_param_count);
     }
@@ -571,7 +641,7 @@ static LLVMTypeRef type_convert(Type *ty) {
     if (is_large_agg_type(ty->func.ret))
       ret_ty = LLVMVoidTypeInContext(C);
     else if (needs_abi_coercion(ty->func.ret))
-      ret_ty = abi_coerce_arg_type(ty->func.ret);
+      ret_ty = abi_coerce_arg_type(ty->func.ret, classify_sysv(ty->func.ret));
     else
       ret_ty = type_convert(ty->func.ret);
     // Old-style f() has no prototype; keep the existing vararg ABI.
@@ -1817,10 +1887,6 @@ static LLVMValueRef gen_expr_cond(CondExpr *node) {
   return NULL;
 }
 
-static LLVMTypeRef byte_array_type(Type *ty) {
-  return LLVMArrayType2(LLVMInt8TypeInContext(C), type_size(ty));
-}
-
 static LLVMValueRef gen_expr_funcall(FuncallExpr *node) {
   LLVMValueRef F = gen_expr(node->lhs);
   LLVMValueRef large_agg_ptr = NULL;
@@ -1832,6 +1898,8 @@ static LLVMValueRef gen_expr_funcall(FuncallExpr *node) {
     arg_count++;
   }
   LLVMValueRef *args = calloc(arg_count, sizeof(LLVMValueRef));
+  ABIArgDecision *arg_decisions =
+      calloc(node->args.len ? node->args.len : 1, sizeof(ABIArgDecision));
   size_t arg_idx = 0;
   if (is_agg_type(F_ty->func.ret) && is_large_agg_type(F_ty->func.ret)) {
     large_agg_ptr = llvm_build_alloca_at_entry(type_convert(F_ty->func.ret),
@@ -1841,24 +1909,24 @@ static LLVMValueRef gen_expr_funcall(FuncallExpr *node) {
     args[arg_idx++] = large_agg_ptr;
   }
 
-  bool variadic = F_ty->func.kind != FUNC_FIXED;
   ABIRegCounts available = {large_agg_ptr ? 5 : 6, 8};
-
   array_for_index(&node->args, i) {
     Expr *arg = node->args.data[i];
     LLVMValueRef v = gen_expr(arg);
-    bool in_regs = variadic && reserve_arg_regs(&available, arg->ty);
-    if (variadic && i >= (size_t)F_ty->func.count && !in_regs &&
-        arg->ty->kind == TY_STRUCT && !is_large_agg_type(arg->ty)) {
-      // Large aggregates are already represented by an address.
-      // Byte array preserves C tail padding when spilled to the stack.
-      LLVMValueRef tmp = llvm_build_alloca_at_entry(byte_array_type(arg->ty),
-                                                    "va_struct_stack");
-      LLVMSetAlignment(tmp, type_align(arg->ty));
+    ABIArgDecision d = decide_abi_arg(&available, arg->ty);
+    arg_decisions[i] = d;
+    if (d.kind == ABI_ARG_COERCED) {
+      v = coerce_value(v, arg->ty, d.llvm_ty);
+    } else if (d.kind == ABI_ARG_BYVAL_SMALL ||
+               (d.kind == ABI_ARG_BYVAL_LARGE &&
+                type_align(arg->ty) < d.align)) {
+      // C object size includes tail padding; byval requires ABI alignment.
+      // Copy into an aligned tmp to preserve padding and ensure alignment.
+      LLVMValueRef tmp = llvm_build_alloca_at_entry(d.byval_ty, "byval_tmp");
+      LLVMSetAlignment(tmp, d.align);
       store(arg->ty, tmp, v);
       v = tmp;
-    } else if (needs_abi_coercion(arg->ty))
-      v = coerce_value(v, arg->ty, abi_coerce_arg_type(arg->ty));
+    }
     args[arg_idx++] = v;
   }
 
@@ -1867,41 +1935,13 @@ static LLVMValueRef gen_expr_funcall(FuncallExpr *node) {
 
   LLVMValueRef r = LLVMBuildCall2(B, type_convert(F_ty), F, args, arg_count,
                                   ret_void ? "" : "funcall");
-  {
-    unsigned byval_kind =
-        LLVMGetEnumAttributeKindForName("byval", strlen("byval"));
-    array_for_index(&node->args, i) {
-      size_t idx = i + (large_agg_ptr != NULL);
-      Type *ty = node->args.data[i]->ty;
-      if (!is_agg_type(ty) ||
-          LLVMGetTypeKind(LLVMTypeOf(args[idx])) != LLVMPointerTypeKind)
-        continue;
-      // Variadic extra small structs spilled to the stack need the byte array
-      // type so byval reserves C tail padding; large and fixed args keep
-      // structs.
-      bool spilled_small_struct = variadic && i >= (size_t)F_ty->func.count &&
-                                  ty->kind == TY_STRUCT &&
-                                  !is_large_agg_type(ty);
-      LLVMTypeRef byval_ty =
-          spilled_small_struct ? byte_array_type(ty) : type_convert(ty);
-      LLVMAttributeRef byval = LLVMCreateTypeAttribute(C, byval_kind, byval_ty);
-      LLVMAddCallSiteAttribute(r, idx + 1, byval);
-      // The LLVM struct type alone can lose the source's explicit alignment.
-      if (i >= (size_t)F_ty->func.count && type_align(ty) > 8) {
-        unsigned kind = LLVMGetEnumAttributeKindForName("align", 5);
-        LLVMAddCallSiteAttribute(
-            r, idx + 1, LLVMCreateEnumAttribute(C, kind, type_align(ty)));
-      }
-    }
-    if (is_large_agg_type(F_ty->func.ret)) {
-      unsigned sret_kind =
-          LLVMGetEnumAttributeKindForName("sret", strlen("sret"));
-      LLVMTypeRef ret_type = type_convert(F_ty->func.ret);
-      LLVMAttributeRef sret_attr =
-          LLVMCreateTypeAttribute(C, sret_kind, ret_type);
-      LLVMAddCallSiteAttribute(r, 1, sret_attr);
-    }
+  array_for_index(&node->args, i) {
+    size_t idx = i + (large_agg_ptr != NULL);
+    add_byval_attrs(r, idx + 1, arg_decisions[i], true);
   }
+  if (is_large_agg_type(F_ty->func.ret))
+    add_sret_attr(r, 1, F_ty->func.ret, true);
+  free(arg_decisions);
   free(args);
 
   if (is_agg_type(node->base.ty)) {
@@ -2517,8 +2557,9 @@ static LLVMValueRef gen_stmt(Stmt *node) {
         return NULL;
       }
       if (needs_abi_coercion(stmt->expr->ty))
-        v = coerce_value(v, stmt->expr->ty,
-                         abi_coerce_arg_type(stmt->expr->ty));
+        v = coerce_value(
+            v, stmt->expr->ty,
+            abi_coerce_arg_type(stmt->expr->ty, classify_sysv(stmt->expr->ty)));
       LLVMBuildRet(B, v);
       return NULL;
     }
@@ -2779,29 +2820,16 @@ static LLVMValueRef declare_agg_function(Obj *var) {
   LLVMValueRef func =
       LLVMAddFunction(M, get_var_real_name(var), type_convert(ty));
 
-  // attach 'byval' label
+  // attach 'sret' and 'byval' labels
   LLVMAttributeIndex params_idx = 1;
+  bool has_sret = is_large_agg_type(ty->func.ret);
+  if (has_sret)
+    add_sret_attr(func, params_idx++, ty->func.ret, false);
 
-  if (is_large_agg_type(ty->func.ret)) {
-    unsigned sret_kind =
-        LLVMGetEnumAttributeKindForName("sret", strlen("sret"));
-    LLVMTypeRef ret_type = type_convert(ty->func.ret);
-    LLVMAttributeRef sret_attr =
-        LLVMCreateTypeAttribute(C, sret_kind, ret_type);
-    LLVMAddAttributeAtIndex(func, params_idx++, sret_attr);
-  }
-
+  ABIRegCounts available = {has_sret ? 5 : 6, 8};
   for (int i = 0; i < ty->func.count; i++) {
-    Type *p = ty->func.params[i];
-    if (is_large_agg_type(p)) {
-      unsigned kind_id = LLVMGetEnumAttributeKindForName("byval", 5);
-      LLVMTypeRef actual_struct_type = type_convert(p);
-      LLVMAttributeRef byval_attr =
-          LLVMCreateTypeAttribute(C, kind_id, actual_struct_type);
-
-      LLVMAddAttributeAtIndex(func, params_idx, byval_attr);
-    }
-    params_idx++;
+    ABIArgDecision d = decide_abi_arg(&available, ty->func.params[i]);
+    add_byval_attrs(func, params_idx++, d, false);
   }
   return func;
 }
@@ -2809,27 +2837,22 @@ static LLVMValueRef declare_agg_function(Obj *var) {
 static void codegen_alloca_function_local_argument(Function *fn) {
   for (int i = 0; i < fn->param_count; i++) {
     Obj *p = fn->locals.data[i];
-    LLVMValueRef arg_vr = NULL;
     LLVMValueRef arg = LLVMGetParam(F, i);
     Type *alloc_ty =
         p->ty->kind == TY_VLA ? pointer_to(p->ty->vla.elem) : p->ty;
-    if (is_agg_type(p->ty)) {
-      if (is_large_agg_type(p->ty)) {
-        // gep arg only
-        arg_vr = LLVMBuildInBoundsGEP2(B, type_convert(p->ty), arg, NULL, 0,
-                                       "lagg_arg_gep");
-      } else {
-        arg_vr = llvm_build_alloca_at_entry(type_convert(alloc_ty), p->name);
-        LLVMSetAlignment(arg_vr, type_align(alloc_ty));
-        // store arg to alloca variable
-        store(alloc_ty, arg_vr, arg);
-      }
-    } else {
-      arg_vr = llvm_build_alloca_at_entry(type_convert(alloc_ty), p->name);
-      LLVMSetAlignment(arg_vr, type_align(alloc_ty));
-      // store arg to alloca variable
-      store(alloc_ty, arg_vr, arg);
+    if (is_agg_type(p->ty) &&
+        LLVMGetTypeKind(LLVMTypeOf(arg)) == LLVMPointerTypeKind) {
+      // byval already provides a writable copy.
+      // https://releases.llvm.org/19.1.0/docs/LangRef.html#parameter-attributes
+      p->codegen_data = (intptr_t)arg;
+      continue;
     }
+    if (is_agg_type(p->ty))
+      arg = uncoerce_value(arg, p->ty);
+    LLVMValueRef arg_vr =
+        llvm_build_alloca_at_entry(type_convert(alloc_ty), p->name);
+    LLVMSetAlignment(arg_vr, type_align(alloc_ty));
+    store(alloc_ty, arg_vr, arg);
     p->codegen_data = (intptr_t)arg_vr;
   }
 }
