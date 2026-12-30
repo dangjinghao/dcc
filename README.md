@@ -27,6 +27,8 @@ cmake -S . -B build -DCMAKE_EXE_LINKER_FLAGS=-no-pie
 cmake --build build
 ```
 
+On x86-64 Linux, loads and stores of `_Atomic(long double)` use the system `libatomic`. Link programs that use these operations with `./build/dcc example.c -latomic -o example`. Read-modify-write operations on this type are currently unsupported.
+
 ## tested program
 
 - [dangjinghao/dcc](https://github.com/dangjinghao/dcc/tree/v2)

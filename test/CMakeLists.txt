@@ -11,10 +11,16 @@ function(_dcc_add_test_suite label compiler_target)
     foreach(src IN LISTS DCC_TEST_SOURCES)
         get_filename_component(name "${src}" NAME_WE)
         set(exe "${build_dir}/dcc/${name}")
+        if(name STREQUAL "atomic-long-double")
+            set(extra_flags "-latomic")
+        else()
+            set(extra_flags "")
+        endif()
 
         add_custom_command(
             OUTPUT "${exe}"
-            COMMAND "$<TARGET_FILE:${compiler_target}>" "${src}" -o "${exe}"
+            COMMAND "$<TARGET_FILE:${compiler_target}>"
+                "${src}" ${extra_flags} -o "${exe}"
             DEPENDS ${compiler_target} "${src}"
             COMMENT "[${label}] dcc/${name}.c"
         )

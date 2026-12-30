@@ -48,6 +48,66 @@ static void llvm_memcpy(LLVMValueRef dest, LLVMValueRef src, size_t n) {
   LLVMBuildMemCpy(B, dest, 1, src, 1, len);
 }
 
+// x86-64 SysV _Atomic long double is a 16-byte object, so Clang/LLVM 19
+// delegates its load/store to system libatomic's generic entry points.
+static LLVMValueRef libatomic_fn(const char *name) {
+  LLVMValueRef fn = LLVMGetNamedFunction(M, name);
+  if (fn)
+    return fn;
+  LLVMTypeRef ptr_ty = LLVMPointerTypeInContext(C, 0);
+  LLVMTypeRef params[] = {
+      LLVMInt64TypeInContext(C),
+      ptr_ty,
+      ptr_ty,
+      LLVMInt32TypeInContext(C),
+  };
+  LLVMTypeRef fn_ty =
+      LLVMFunctionType(LLVMVoidTypeInContext(C), params, 4, false);
+  return LLVMAddFunction(M, name, fn_ty);
+}
+
+static bool is_atomic_ldouble(Type *ty) {
+  return is_atomic_type(ty) && unwrap_atomic(ty)->kind == TY_LDOUBLE;
+}
+
+static LLVMValueRef atomic_ldouble_tmp(char *name) {
+  LLVMTypeRef tmp_ty = LLVMArrayType2(LLVMInt8TypeInContext(C), 16);
+  LLVMValueRef tmp = llvm_build_alloca_at_entry(tmp_ty, name);
+  LLVMSetAlignment(tmp, 16);
+  return tmp;
+}
+
+static void call_libatomic(const char *name, LLVMValueRef obj,
+                           LLVMValueRef tmp) {
+  LLVMValueRef fn = libatomic_fn(name);
+  LLVMValueRef args[] = {
+      LLVMConstInt(LLVMInt64TypeInContext(C), 16, false),
+      obj,
+      tmp,
+      LLVMConstInt(LLVMInt32TypeInContext(C), 5, false), // seq_cst
+  };
+  LLVMBuildCall2(B, LLVMGlobalGetValueType(fn), fn, args, 4, "");
+}
+
+static LLVMValueRef load_atomic_ldouble(Type *ty, LLVMValueRef ptr) {
+  LLVMValueRef tmp = atomic_ldouble_tmp("atomic_ld_tmp");
+  call_libatomic("__atomic_load", ptr, tmp);
+  // Ordinary x86_fp80 load from the aligned temp keeps full 80-bit precision.
+  LLVMValueRef v = LLVMBuildLoad2(B, type_convert(ty), tmp, "atomic_ld");
+  LLVMSetAlignment(v, 16);
+  return v;
+}
+
+static void store_atomic_ldouble(LLVMValueRef ptr, LLVMValueRef v) {
+  LLVMValueRef tmp = atomic_ldouble_tmp("atomic_st_tmp");
+  // x86_fp80 stores only its 10 payload bytes; clear the 16-byte slot first
+  // so libatomic copies zero padding into the destination object.
+  llvm_memset(tmp, 0, 16);
+  LLVMValueRef st = LLVMBuildStore(B, v, tmp);
+  LLVMSetAlignment(st, 16);
+  call_libatomic("__atomic_store", ptr, tmp);
+}
+
 // These va_list and stack intrinsics share one pointer overload type.
 static LLVMValueRef llvm_intrinsic(const char *name, LLVMValueRef *args,
                                    unsigned arg_count, const char *call_name) {
@@ -1692,6 +1752,8 @@ static int lvalue_align(Expr *node) {
 // Or load basic type/small agg type value from ptr
 static LLVMValueRef load_aligned(Type *pointee_ty, LLVMValueRef ptr,
                                  int align) {
+  if (is_atomic_ldouble(pointee_ty))
+    return load_atomic_ldouble(pointee_ty, ptr);
   switch (pointee_ty->kind) {
   case TY_ARRAY:
   case TY_FUNC:
@@ -1729,6 +1791,10 @@ static LLVMValueRef load(Type *ty, LLVMValueRef ptr) {
 
 static void store_aligned(Type *ty, LLVMValueRef ptr, LLVMValueRef v,
                           int align) {
+  if (is_atomic_ldouble(ty)) {
+    store_atomic_ldouble(ptr, v);
+    return;
+  }
   switch (ty->kind) {
   case TY_STRUCT:
   case TY_UNION: {
@@ -1943,6 +2009,9 @@ static LLVMValueRef llvm_build_alloca_at_entry(LLVMTypeRef ty, char *name) {
 }
 
 static LLVMValueRef gen_expr_post_inc_dec(UnaryExpr *node, bool is_inc) {
+  if (is_atomic_ldouble(node->lhs->ty))
+    error_tok(node->base.tok,
+              "unsupported atomic long double increment/decrement");
   LLVMValueRef ptr = gen_addr(node->lhs);
   int align = lvalue_align(node->lhs);
   Type *lhs_ty = node->lhs->ty;
@@ -2303,6 +2372,9 @@ static LLVMValueRef gen_expr_sa(CompoundAssignExpr *node) {
   Type *lhs_ty = bin->lhs->ty;
   Type *store_ty = bin->base.ty;
   Type *compute_ty = node->compute_ty;
+  if (is_atomic_ldouble(lhs_ty))
+    error_tok(node->base.base.tok,
+              "unsupported atomic long double compound assignment");
   LLVMValueRef ptr = gen_addr(bin->lhs);
   int align = lvalue_align(bin->lhs);
 
@@ -2473,6 +2545,10 @@ static LLVMValueRef gen_expr_label_val(LabelValExpr *node) {
 }
 
 static LLVMValueRef gen_expr_cas(CasExpr *node) {
+  Type *target = type_base(node->cas_addr->ty);
+  if (target && unwrap_atomic(target)->kind == TY_LDOUBLE)
+    error_tok(node->base.tok,
+              "unsupported atomic long double compare-and-swap");
   LLVMValueRef ptr = gen_expr(node->cas_addr);
   LLVMValueRef old_ptr = gen_expr(node->cas_old);
   LLVMValueRef new_val = gen_expr(node->cas_new);
@@ -2687,6 +2763,8 @@ static LLVMValueRef gen_expr(Expr *node) {
   }
   case ND_EXCH: {
     ExchExpr *exch = as_exch_expr(node);
+    if (unwrap_atomic(exch->base.ty)->kind == TY_LDOUBLE)
+      error_tok(exch->base.tok, "unsupported atomic long double exchange");
     LLVMValueRef ptr = gen_expr(exch->lhs);
     LLVMValueRef new_val = gen_expr(exch->rhs);
     return LLVMBuildAtomicRMW(B, LLVMAtomicRMWBinOpXchg, ptr, new_val,
