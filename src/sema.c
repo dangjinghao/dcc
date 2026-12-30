@@ -37,6 +37,8 @@ Expr *sema_value(Expr *node) {
     return node;
 
   Type *ty = node->ty;
+  if (is_incomplete_enum_type(ty))
+    error_tok(node->tok, "incomplete enum type");
   if (ty->kind == TY_ARRAY || ty->kind == TY_VLA)
     return new_cast_node(node, type_decay(ty), CAST_ARRAY_TO_POINTER);
   if (ty->kind == TY_FUNC)
@@ -166,6 +168,8 @@ static bool is_complete_object_type(Type *ty) {
     return ty->array.len >= 0 && is_complete_object_type(ty->array.elem);
   case TY_VLA:
     return is_complete_object_type(ty->vla.elem);
+  case TY_ENUM:
+    return !is_incomplete_enum_type(ty);
   case TY_STRUCT:
   case TY_UNION:
     return ty->record && ty->record->state == RECORD_COMPLETE;
@@ -660,6 +664,10 @@ static void sema_unary(UnaryExpr *node) {
   case UO_POST_INC:
   case UO_POST_DEC:
     sema_modifiable_lvalue(node->lhs);
+    if (is_pointer_type(node->lhs->ty) &&
+        !is_pointer_arithmetic_base(type_base(node->lhs->ty)))
+      error_tok(node->base.tok,
+                "invalid pointer arithmetic: incomplete pointer type");
     node->base.ty = node->lhs->ty;
     return;
   default:

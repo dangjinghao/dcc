@@ -215,6 +215,7 @@ struct Record {
 struct EnumType {
   Token *tag;
   Type *integer_ty;
+  bool defining; // true while its enum-list is being parsed
 };
 
 extern Type *ty_void;
@@ -237,6 +238,7 @@ extern Type *ty_float;
 extern Type *ty_double;
 extern Type *ty_ldouble;
 
+bool is_incomplete_enum_type(Type *ty);
 bool is_integer(Type *ty);
 bool is_unsigned(Type *ty);
 bool is_flonum(Type *ty);

@@ -209,6 +209,8 @@ static Type *declspec(Parser *p, VarAttr *attr);
 static Type *typename(Parser *p);
 static Type *enum_specifier(Parser *p);
 static Type *typeof_specifier(Parser *p);
+static void check_tag_kind(Token *tag, Type *ty, TypeKind kind);
+static void error_tag_redefinition(Token *tag, TypeKind kind);
 static Declarator type_suffix(Parser *p, Declarator decl);
 static Declarator declarator(Parser *p, Type *ty);
 static Declarator declarator_inner(Parser *p, Declarator decl);
@@ -760,10 +762,15 @@ static Type *declspec(Parser *p, VarAttr *attr) {
       advance(p);
       expect(p, TK_LPAREN);
 
-      if (is_typename(p, peek(p)))
-        attr->align = type_align(typename(p));
-      else
+      if (is_typename(p, peek(p))) {
+        Token *ty_tok = peek(p);
+        Type *ty = typename(p);
+        if (is_incomplete_enum_type(ty))
+          error_tok(ty_tok, "incomplete enum type");
+        attr->align = type_align(ty);
+      } else {
         attr->align = const_expr(p);
+      }
       expect(p, TK_RPAREN);
       continue;
     }
@@ -971,6 +978,9 @@ static void record_param_array(Parser *p, Type *ty, Token *tok) {
 // array-dimensions = ("static" | type-qualifier)* [expr]? "]"
 // type-suffix
 static Declarator array_dimensions(Parser *p, Declarator decl) {
+  if (is_incomplete_enum_type(decl.ty))
+    error_tok(peek(p), "array type has incomplete element type");
+
   int quals = 0;
   bool is_static = false;
   Token *qual_tok = NULL;
@@ -1189,31 +1199,36 @@ static Type *enum_specifier(Parser *p) {
   if (check(p, TK_IDENT))
     tag = advance(p);
 
-  if (tag && !check(p, TK_LBRACE)) {
-    Type *ty = find_tag(p, tag);
-    if (!ty)
-      error_tok(tag, "unknown enum type");
-    if (ty->kind != TY_ENUM)
-      error_tok(tag, "not an enum tag");
-    if (!ty->enumeration->integer_ty)
-      error_tok(tag, "incomplete enum type");
-    return ty;
-  }
+  bool has_body = check(p, TK_LBRACE);
+  bool standalone = !has_body && check(p, TK_SEMICOLON);
+  if (!has_body && !tag)
+    expect(p, TK_LBRACE);
 
+  Type *ty = NULL;
   if (tag) {
-    Type *existing = lookup_current_tag(p, tag);
+    Type *existing = (has_body || standalone) ? lookup_current_tag(p, tag)
+                                              : find_tag(p, tag);
     if (existing) {
-      if (existing->kind != TY_ENUM)
-        error_tok(tag, "not an enum tag");
-      error_tok(tag, "redefinition of enum %.*s", tag->len, tag->loc);
+      check_tag_kind(tag, existing, TY_ENUM);
+      if (has_body && (existing->enumeration->integer_ty ||
+                       existing->enumeration->defining))
+        error_tag_redefinition(tag, TY_ENUM);
+      ty = existing;
+    } else {
+      ty = enum_type();
+      ty->enumeration->tag = tag;
+      push_tag_scope(p, tag, ty);
     }
+  } else {
+    ty = enum_type();
   }
 
-  Type *ty = enum_type();
-  ty->enumeration->tag = tag;
-  if (tag)
-    push_tag_scope(p, tag, ty);
+  if (!has_body)
+    return ty;
 
+  // Bind the tag before reading the list so self-references remain incomplete
+  // and nested definitions are rejected as redefinitions.
+  ty->enumeration->defining = true;
   expect(p, TK_LBRACE);
 
   // Read an enum-list.
@@ -1248,6 +1263,7 @@ static Type *enum_specifier(Parser *p) {
 
   // Match GCC/Clang: enums with any negative value use int, otherwise uint.
   ty->enumeration->integer_ty = has_negative ? ty_int : ty_uint;
+  ty->enumeration->defining = false;
   return ty;
 }
 
@@ -1303,6 +1319,8 @@ static void compute_vla_size(Parser *p, Expr *seq, Type *ty, Token *tok) {
 }
 
 static Expr *sizeof_type(Parser *p, Type *ty, Token *tok) {
+  if (is_incomplete_enum_type(ty))
+    error_tok(tok, "incomplete enum type");
   if (ty->kind != TY_VLA)
     return new_ulong(type_size(ty), tok);
 
@@ -1390,6 +1408,9 @@ static Stmt *declaration(Parser *p, Type *basety, VarAttr *attr,
       parse_gvar_decl(p, attr, &decl, is_global);
       continue;
     }
+
+    if (is_incomplete_enum_type(ty))
+      error_tok(decl.name, "variable has incomplete type");
 
     if (attr && attr->is_static) {
       // static local variable
@@ -2622,6 +2643,8 @@ static Expr *parse_compound_literal(Parser *p, Type *ty, Token *start) {
 }
 
 static Expr *size_or_align_of_node(Expr *node, bool is_sizeof, Token *tok) {
+  if (is_incomplete_enum_type(node->ty))
+    error_tok(tok, "incomplete enum type");
   if (is_sizeof) {
     if (node->ty->kind == TY_VLA)
       return new_var_node(node->ty->vla.size, tok);
@@ -2643,6 +2666,8 @@ static Expr *parse_prefix(Parser *p, bool allow_cast) {
     Token *start = advance(p);
     Type *ty = typename(p);
     expect(p, TK_RPAREN);
+    if (is_incomplete_enum_type(ty))
+      error_tok(start, "incomplete enum type");
 
     // Parse a compound literal here so the type is parsed only once and
     // postfix operators bind to it in the Pratt loop.
@@ -2735,7 +2760,9 @@ static Expr *parse_prefix(Parser *p, bool allow_cast) {
 static void check_complete_member(Token *tok, Type *ty) {
   while (ty->kind == TY_ARRAY)
     ty = ty->array.elem;
-  if (is_agg_type(ty) && ty->record->state != RECORD_COMPLETE)
+  ty = unwrap_atomic(ty);
+  if ((is_agg_type(ty) && ty->record->state != RECORD_COMPLETE) ||
+      is_incomplete_enum_type(ty))
     error_tok(tok, "field has incomplete type");
 }
 
@@ -3316,6 +3343,8 @@ static Expr *primary(Parser *p) {
       Token *lparen = advance(p);
       Type *ty = typename(p);
       Token *rparen = expect(p, TK_RPAREN);
+      if (is_incomplete_enum_type(ty))
+        error_tok(tok, "incomplete enum type");
 
       if (check(p, TK_LBRACE)) {
         Expr *node = parse_compound_literal(p, ty, lparen);
@@ -3591,6 +3620,9 @@ static void parse_gvar_decl(Parser *p, VarAttr *attr, Declarator *decl,
       !is_completable_array_type(var->ty))
     error_tok(tok, "tentative definition of %s has incomplete type", name_str);
 
+  if (has_init && is_incomplete_enum_type(var->ty))
+    error_tok(tok, "variable has incomplete type");
+
   if (has_init) {
     advance(p);
     gvar_initializer(p, var);
@@ -3659,6 +3691,12 @@ static bool parse_func_decl(Parser *p, VarAttr *attr, Declarator *decl) {
   // Function definition
   assert(fn->is_definition);
   Type *fty = fn->ty;
+  if (is_incomplete_enum_type(fty->func.ret))
+    error_tok(name_tok, "incomplete enum type");
+  for (int i = 0; i < fty->func.count; i++) {
+    if (is_incomplete_enum_type(fty->func.params[i]))
+      error_tok(name_tok, "incomplete enum type");
+  }
   fn->is_live = true;
 
   // Allocate Function data before parameters; prototypes keep fn == NULL.

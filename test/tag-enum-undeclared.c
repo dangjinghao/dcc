@@ -1,2 +1,6 @@
-// expected-error: unknown enum type
+// expected-error: variable has incomplete type
 enum Missing;
+int main(void) {
+  enum Missing value;
+  return 0;
+}

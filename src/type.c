@@ -102,21 +102,30 @@ Type *type_base(Type *ty) {
   }
 }
 
-bool is_integer(Type *ty) {
-  ty = unwrap_atomic(ty);
-  return ty && basic_types[ty->kind].rank > 0;
+static Type *enum_integer_type(Type *ty) {
+  return ty->enumeration ? ty->enumeration->integer_ty : NULL;
 }
 
-static Type *enum_integer_type(Type *ty) {
-  return ty->enumeration && ty->enumeration->integer_ty
-             ? ty->enumeration->integer_ty
-             : ty_int;
+bool is_incomplete_enum_type(Type *ty) {
+  ty = unwrap_atomic(ty);
+  return ty && ty->kind == TY_ENUM && !enum_integer_type(ty);
+}
+
+bool is_integer(Type *ty) {
+  ty = unwrap_atomic(ty);
+  if (!ty)
+    return false;
+  if (ty->kind == TY_ENUM)
+    return enum_integer_type(ty) != NULL;
+  return basic_types[ty->kind].rank > 0;
 }
 
 bool is_unsigned(Type *ty) {
   ty = unwrap_atomic(ty);
-  if (ty->kind == TY_ENUM)
-    return is_unsigned(enum_integer_type(ty));
+  if (ty->kind == TY_ENUM) {
+    Type *int_ty = enum_integer_type(ty);
+    return int_ty && is_unsigned(int_ty);
+  }
   return basic_types[ty->kind].is_unsigned;
 }
 
@@ -141,8 +150,10 @@ bool is_large_agg_type(Type *ty) {
 
 int type_size(Type *ty) {
   switch (ty->kind) {
-  case TY_ENUM:
-    return type_size(enum_integer_type(ty));
+  case TY_ENUM: {
+    Type *int_ty = enum_integer_type(ty);
+    return int_ty ? type_size(int_ty) : -1;
+  }
   case TY_FUNC:
     return 1;
   case TY_ARRAY: {
@@ -171,8 +182,10 @@ int type_align(Type *ty) {
   if (ty->kind == TY_STRUCT || ty->kind == TY_UNION)
     return ty->record->align;
   switch (ty->kind) {
-  case TY_ENUM:
-    return type_align(enum_integer_type(ty));
+  case TY_ENUM: {
+    Type *int_ty = enum_integer_type(ty);
+    return int_ty ? type_align(int_ty) : basic_types[TY_ENUM].align;
+  }
   case TY_FUNC:
     return 1;
   case TY_ARRAY:
@@ -209,8 +222,10 @@ static int type_rank(Type *ty) {
 
 Type *type_integer_promotion(Type *ty) {
   ty = unqualified_type(ty);
-  if (ty->kind == TY_ENUM)
-    return enum_integer_type(ty);
+  if (ty->kind == TY_ENUM) {
+    Type *int_ty = enum_integer_type(ty);
+    return int_ty ? int_ty : ty;
+  }
   if (is_integer(ty) && type_rank(ty) < type_rank(ty_int))
     return ty_int;
   return ty;
@@ -278,10 +293,14 @@ static bool compare_type_impl(Type *t1, Type *t2, TypeComparison mode) {
     if (t1->kind != t2->kind) {
       if (is_array_like(t1) && is_array_like(t2))
         return compare_arrays(t1, t2, mode);
-      if (t1->kind == TY_ENUM)
-        return compare_type_impl(enum_integer_type(t1), t2, TYPE_UNQUALIFIED);
-      if (t2->kind == TY_ENUM)
-        return compare_type_impl(t1, enum_integer_type(t2), TYPE_UNQUALIFIED);
+      if (t1->kind == TY_ENUM) {
+        Type *int_ty = enum_integer_type(t1);
+        return int_ty && compare_type_impl(int_ty, t2, TYPE_UNQUALIFIED);
+      }
+      if (t2->kind == TY_ENUM) {
+        Type *int_ty = enum_integer_type(t2);
+        return int_ty && compare_type_impl(t1, int_ty, TYPE_UNQUALIFIED);
+      }
       return false;
     }
   } else if (t1->kind != t2->kind) {
@@ -568,10 +587,7 @@ Type *vla_of(Type *base, Expr *len) {
   return ty;
 }
 
-Type *enum_type(void) {
-  // Treat enum as int (simplified; standard allows larger underlying types)
-  return new_type(TY_ENUM);
-}
+Type *enum_type(void) { return new_type(TY_ENUM); }
 
 Type *struct_type(void) { return new_type(TY_STRUCT); }
 
