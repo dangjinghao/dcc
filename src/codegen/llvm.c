@@ -36,94 +36,40 @@ static int obj_align(Obj *o) {
   return o->align > align ? o->align : align;
 }
 
-static void llvm_memset2(LLVMValueRef ptr, LLVMValueRef byte, LLVMValueRef n,
-                         LLVMValueRef is_volatile) {
-
-  static LLVMValueRef declare;
-  static LLVMTypeRef declare_ty;
-  if (!declare) {
-    LLVMTypeRef ptr = LLVMPointerTypeInContext(C, 0),
-                i64 = LLVMInt64TypeInContext(C), i1 = LLVMInt1TypeInContext(C),
-                i8 = LLVMInt8TypeInContext(C),
-                void_ty = LLVMVoidTypeInContext(C);
-    LLVMTypeRef memset_param_tys[] = {ptr, i8, i64, i1};
-
-    declare_ty = LLVMFunctionType(void_ty, memset_param_tys, 4, false);
-
-    declare = LLVMAddFunction(M, "llvm.memset.p0.i64", declare_ty);
-  }
-  LLVMBuildCall2(B, declare_ty, declare,
-                 (LLVMValueRef[4]){ptr, byte, n, is_volatile}, 4, "");
+static void llvm_memset(LLVMValueRef ptr, char byte, size_t n) {
+  LLVMValueRef val =
+      LLVMConstInt(LLVMInt8TypeInContext(C), (unsigned char)byte, false);
+  LLVMValueRef len = LLVMConstInt(LLVMInt64TypeInContext(C), n, false);
+  LLVMBuildMemSet(B, ptr, val, len, 1);
 }
 
-static void llvm_memset(LLVMValueRef ptr, char byte, size_t n,
-                        bool is_volatile) {
-  llvm_memset2(ptr, LLVMConstInt(LLVMInt8TypeInContext(C), byte, false),
-               LLVMConstInt(LLVMInt64TypeInContext(C), n, false),
-               LLVMConstInt(LLVMInt1TypeInContext(C), is_volatile, false));
+static void llvm_memcpy(LLVMValueRef dest, LLVMValueRef src, size_t n) {
+  LLVMValueRef len = LLVMConstInt(LLVMInt64TypeInContext(C), n, false);
+  LLVMBuildMemCpy(B, dest, 1, src, 1, len);
 }
 
-static void llvm_memcpy2(LLVMValueRef dest, LLVMValueRef src, LLVMValueRef n,
-                         LLVMValueRef is_volatile) {
-  static LLVMValueRef declare;
-  static LLVMTypeRef declare_ty;
-  if (!declare) {
-    // declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
-    LLVMTypeRef ptr = LLVMPointerTypeInContext(C, 0),
-                i64 = LLVMInt64TypeInContext(C), i1 = LLVMInt1TypeInContext(C),
-                void_ty = LLVMVoidTypeInContext(C);
-    LLVMTypeRef memcpy_param_tys[] = {ptr, ptr, i64, i1};
-
-    declare_ty = LLVMFunctionType(void_ty, memcpy_param_tys, 4, false);
-    declare = LLVMAddFunction(M, "llvm.memcpy.p0.p0.i64", declare_ty);
-  }
-  LLVMBuildCall2(B, declare_ty, declare,
-                 (LLVMValueRef[4]){dest, src, n, is_volatile}, 4, "");
-}
-
-static void llvm_memcpy(LLVMValueRef dest, LLVMValueRef src, size_t n,
-                        bool is_volatile) {
-  llvm_memcpy2(dest, src, LLVMConstInt(LLVMInt64TypeInContext(C), n, false),
-               LLVMConstInt(LLVMInt1TypeInContext(C), is_volatile, false));
+// These va_list and stack intrinsics share one pointer overload type.
+static LLVMValueRef llvm_intrinsic(const char *name, LLVMValueRef *args,
+                                   unsigned arg_count, const char *call_name) {
+  unsigned id = LLVMLookupIntrinsicID(name, strlen(name));
+  assert(id);
+  LLVMTypeRef ptr_ty = LLVMPointerTypeInContext(C, 0);
+  LLVMValueRef decl = LLVMGetIntrinsicDeclaration(M, id, &ptr_ty, 1);
+  return LLVMBuildCall2(B, LLVMGlobalGetValueType(decl), decl, args, arg_count,
+                        call_name);
 }
 
 static void llvm_va_start(LLVMValueRef ptr) {
-  static LLVMValueRef declare;
-  static LLVMTypeRef declare_ty;
-  if (!declare) {
-    // declare void @llvm.va_start.p0(ptr)
-    LLVMTypeRef ptr = LLVMPointerTypeInContext(C, 0),
-                void_ty = LLVMVoidTypeInContext(C);
-    declare_ty = LLVMFunctionType(void_ty, &ptr, 1, false);
-    declare = LLVMAddFunction(M, "llvm.va_start.p0", declare_ty);
-  }
-  LLVMBuildCall2(B, declare_ty, declare, &ptr, 1, "");
+  llvm_intrinsic("llvm.va_start", &ptr, 1, "");
 }
 
 static void llvm_va_end(LLVMValueRef ptr) {
-  static LLVMValueRef declare;
-  static LLVMTypeRef declare_ty;
-  if (!declare) {
-    // declare void @llvm.va_end.p0(ptr)
-    LLVMTypeRef ptr = LLVMPointerTypeInContext(C, 0),
-                void_ty = LLVMVoidTypeInContext(C);
-    declare_ty = LLVMFunctionType(void_ty, &ptr, 1, false);
-    declare = LLVMAddFunction(M, "llvm.va_end.p0", declare_ty);
-  }
-  LLVMBuildCall2(B, declare_ty, declare, &ptr, 1, "");
+  llvm_intrinsic("llvm.va_end", &ptr, 1, "");
 }
 
 static void llvm_va_copy(LLVMValueRef dest, LLVMValueRef src) {
-  static LLVMValueRef declare;
-  static LLVMTypeRef declare_ty;
-  if (!declare) {
-    // declare void @llvm.va_copy.p0(ptr)
-    LLVMTypeRef ptr = LLVMPointerTypeInContext(C, 0),
-                void_ty = LLVMVoidTypeInContext(C);
-    declare_ty = LLVMFunctionType(void_ty, (LLVMTypeRef[]){ptr, ptr}, 2, false);
-    declare = LLVMAddFunction(M, "llvm.va_copy.p0", declare_ty);
-  }
-  LLVMBuildCall2(B, declare_ty, declare, (LLVMValueRef[]){dest, src}, 2, "");
+  LLVMValueRef args[] = {dest, src};
+  llvm_intrinsic("llvm.va_copy", args, 2, "");
 }
 
 static LLVMValueRef gen_expr(Expr *node);
@@ -276,7 +222,7 @@ static LLVMValueRef gen_expr_va_arg(VaArgExpr *node) {
     LLVMTypeRef scratch_ty = LLVMArrayType2(LLVMInt8TypeInContext(C), 16);
     LLVMValueRef scratch = llvm_build_alloca_at_entry(scratch_ty, "vaarg_tmp");
     LLVMSetAlignment(scratch, align > 16 ? align : 16);
-    llvm_memset(scratch, 0, 16, false);
+    llvm_memset(scratch, 0, 16);
 
     ABIClass classes[2] = {cls.lo, cls.hi};
     int gp_slot = 0;
@@ -303,7 +249,7 @@ static LLVMValueRef gen_expr_va_arg(VaArgExpr *node) {
       }
       LLVMValueRef dst = va_gep_i8(
           scratch, LLVMConstInt(i64, slot_offset, false), "vaarg_slot");
-      llvm_memcpy(dst, src, copy_size, false);
+      llvm_memcpy(dst, src, copy_size);
     }
     reg_v = load(ty, scratch);
   }
@@ -1153,21 +1099,11 @@ static void new_block(char *name) {
 }
 
 static LLVMValueRef llvm_stack_save(void) {
-  unsigned id =
-      LLVMLookupIntrinsicID("llvm.stacksave", strlen("llvm.stacksave"));
-  LLVMTypeRef ptr_ty = LLVMPointerTypeInContext(C, 0);
-  LLVMValueRef decl = LLVMGetIntrinsicDeclaration(M, id, &ptr_ty, 1);
-  return LLVMBuildCall2(B, LLVMGlobalGetValueType(decl), decl, NULL, 0,
-                        "vla_save");
+  return llvm_intrinsic("llvm.stacksave", NULL, 0, "vla_save");
 }
 
 static void llvm_stack_restore(LLVMValueRef save) {
-  unsigned id =
-      LLVMLookupIntrinsicID("llvm.stackrestore", strlen("llvm.stackrestore"));
-  LLVMTypeRef ptr_ty = LLVMPointerTypeInContext(C, 0);
-  LLVMValueRef decl = LLVMGetIntrinsicDeclaration(M, id, &ptr_ty, 1);
-  LLVMValueRef args[] = {save};
-  LLVMBuildCall2(B, LLVMGlobalGetValueType(decl), decl, args, 1, "");
+  llvm_intrinsic("llvm.stackrestore", &save, 1, "");
 }
 
 static void llvm_vla_restore(VlaScope *vla) {
@@ -1779,7 +1715,7 @@ static void store_aligned(Type *ty, LLVMValueRef ptr, LLVMValueRef v,
   case TY_UNION: {
     if (is_large_agg_type(ty)) {
       // v is the agg ptr if it is large agg
-      llvm_memcpy(ptr, v, type_size(ty), false);
+      llvm_memcpy(ptr, v, type_size(ty));
       return;
     }
     // small agg type is already loaded in v by gen_expr
@@ -2695,7 +2631,7 @@ static LLVMValueRef gen_expr(Expr *node) {
     MemzeroExpr *memzero = as_memzero_expr(node);
     assert(memzero->var->codegen_data);
     llvm_memset((LLVMValueRef)memzero->var->codegen_data, 0,
-                type_size(memzero->var->ty), false);
+                type_size(memzero->var->ty));
     return NULL;
   }
   case ND_COND: {
