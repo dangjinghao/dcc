@@ -29,6 +29,12 @@ static LLVMValueRef llvm_build_alloca_at_entry(LLVMTypeRef ty, char *name);
 static void gen_switch_cmp_algo_rev_direct(SwitchStmt *node,
                                            LLVMBasicBlockRef bb_after);
 
+// Explicit object alignment is never weaker than the type's alignment.
+static int obj_align(Obj *o) {
+  int align = type_align(o->ty);
+  return o->align > align ? o->align : align;
+}
+
 static void llvm_memset2(LLVMValueRef ptr, LLVMValueRef byte, LLVMValueRef n,
                          LLVMValueRef is_volatile) {
 
@@ -322,6 +328,73 @@ static bool is_struct_bitfield(Type *ty) {
   return false;
 }
 
+// Alignment carried by the LLVM storage type itself. Type-level alignment
+// overrides on scalars/typedefs are applied to objects, not embedded in the
+// scalar LLVM type.
+static int llvm_repr_align(Type *ty);
+
+// A record needs raw byte storage when LLVM's natural typed layout differs
+// from the C layout: packed records, bitfields, explicit alignment on the
+// record or a member, or a member whose LLVM representation has a different
+// alignment than the C member layout.
+static bool record_uses_custom_storage(Type *ty) {
+  ty = unwrap_atomic(ty);
+  if (!ty || (ty->kind != TY_STRUCT && ty->kind != TY_UNION))
+    return false;
+  if (ty->kind == TY_UNION)
+    return true;
+  Record *record = ty->record;
+  if (record->is_packed || is_struct_bitfield(ty))
+    return true;
+  int natural_align = 1;
+  for (Member *m = record->members; m; m = m->next) {
+    if (m->align != llvm_repr_align(m->ty))
+      return true;
+    if (m->align > natural_align)
+      natural_align = m->align;
+  }
+  return record->align != natural_align;
+}
+
+static int llvm_repr_align(Type *ty) {
+  if (!ty)
+    return 1;
+  switch (ty->kind) {
+  case TY_ATOMIC:
+    return llvm_repr_align(ty->atomic.value);
+  case TY_ARRAY:
+    return llvm_repr_align(ty->array.elem);
+  case TY_VLA:
+    // VLA objects are represented by a pointer slot.
+    return 8;
+  case TY_STRUCT:
+  case TY_UNION:
+    return ty->record->align > 0 ? ty->record->align : 1;
+  default: {
+    Type natural = *ty;
+    natural.align_override = 0;
+    return type_align(&natural);
+  }
+  }
+}
+
+static bool contains_custom_storage(Type *ty) {
+  ty = unwrap_atomic(ty);
+  if (!ty)
+    return false;
+  if (ty->kind == TY_ARRAY)
+    return contains_custom_storage(ty->array.elem);
+  if (ty->kind == TY_STRUCT || ty->kind == TY_UNION) {
+    if (record_uses_custom_storage(ty))
+      return true;
+    for (Member *m = ty->record->members; m; m = m->next) {
+      if (contains_custom_storage(m->ty))
+        return true;
+    }
+  }
+  return false;
+}
+
 static int eightbyte_data_bits(Type *ty, int start_offset) {
   ty = unwrap_atomic(ty);
   int end_offset = start_offset;
@@ -508,15 +581,16 @@ static LLVMTypeRef byte_array_type(Type *ty) {
   return LLVMArrayType2(LLVMInt8TypeInContext(C), type_size(ty));
 }
 
-// Union values use exact-size integer chunks so copies preserve padding and
-// alignment without splitting x86_fp80 into bytes. A zero-length vector field
-// keeps larger alignments without assuming i128/i256 alignment.
+// Exact-size record storage with a zero-length vector alignment anchor.
+// Union values use integer chunks so copies preserve padding and alignment
+// without splitting x86_fp80 into bytes; nonstandard struct layouts reuse
+// the same storage and alignment anchor.
 // Ref: AMD64 psABI 3.2.3 (classification follows C object layout).
-static LLVMTypeRef union_llvm_type(Type *ty) {
-  int size = type_size(ty);
-  int align = type_align(ty);
+static LLVMTypeRef exact_record_type(int size, int align) {
   if (size <= 0)
     return LLVMInt8TypeInContext(C);
+  if (align < 1)
+    align = 1;
   int chunk = align < 8 ? align : 8;
   LLVMTypeRef chunks =
       LLVMArrayType2(LLVMIntTypeInContext(C, chunk * 8), size / chunk);
@@ -652,30 +726,17 @@ static LLVMTypeRef type_convert(Type *ty) {
     return LLVMArrayType2(type_convert(ty->array.elem), repr_array_len);
   }
   case TY_STRUCT: {
-    bool packed = ty->record->is_packed;
-    if (is_struct_bitfield(ty)) {
-      // Bitfield structs may have overlapping storage units that LLVM
-      // typed structs cannot express. Decay to a byte array.
-      LLVMTypeRef i8_arr =
-          LLVMArrayType2(LLVMInt8TypeInContext(C), type_size(ty));
-      return LLVMStructTypeInContext(C, &i8_arr, 1, packed);
-    }
-
+    if (record_uses_custom_storage(ty))
+      return exact_record_type(type_size(ty), ty->record->align);
     Member *members = ty->record->members;
     size_t member_count = next_iter_count(members);
     LLVMTypeRef *members_type = calloc(member_count, sizeof(LLVMTypeRef));
-    {
-      size_t members_type_idx = 0;
-      for (Member *m = members; m; m = m->next) {
-        if (m->align != type_align(m->ty)) {
-          todo_impl("aligned member in struct");
-        }
-        members_type[members_type_idx++] = type_convert(m->ty);
-      }
-      assert(member_count == members_type_idx);
-    }
+    size_t members_type_idx = 0;
+    for (Member *m = members; m; m = m->next)
+      members_type[members_type_idx++] = type_convert(m->ty);
+    assert(member_count == members_type_idx);
     LLVMTypeRef r =
-        LLVMStructTypeInContext(C, members_type, member_count, packed);
+        LLVMStructTypeInContext(C, members_type, member_count, false);
     free(members_type);
     return r;
   }
@@ -706,7 +767,7 @@ static LLVMTypeRef type_convert(Type *ty) {
     return r;
   }
   case TY_UNION:
-    return union_llvm_type(ty);
+    return exact_record_type(type_size(ty), ty->record->align);
   case TY_VLA:
     return type_convert(pointer_to(ty->vla.elem));
   default:
@@ -719,13 +780,6 @@ static LLVMTypeRef type_convert(Type *ty) {
 static void write_buf(char *buf, uint64_t val, int sz) {
   assert(sz == 1 || sz == 2 || sz == 4 || sz == 8);
   memcpy(buf, &val, sz);
-}
-
-static uint64_t read_buf(char *buf, int sz) {
-  assert(sz == 1 || sz == 2 || sz == 4 || sz == 8);
-  uint64_t v = 0;
-  memcpy(&v, buf, sz);
-  return v;
 }
 
 static uint64_t bitfield_mask(int width) {
@@ -751,16 +805,29 @@ static void write_float_buf(char *buf, long double val, Type *ty) {
   }
 }
 
+// Access only the bytes spanned by a bitfield so packed structs near the end
+// of an object cannot read or write past their storage.
+static int bitfield_unit_bytes(Member *mem) {
+  int bytes = (mem->bit_offset + mem->bit_width + 7) / 8;
+  int max = type_size(mem->ty);
+  if (bytes < 1)
+    bytes = 1;
+  return bytes > max ? max : bytes;
+}
+
 static void fill_bitfield_member(Member *m, Initializer *child, uint8_t *buf) {
   if (!child->value)
     return;
   ConstValue *v = child->value;
   uint64_t raw = v->kind == CONST_INT ? v->integer : (uint64_t)v->floating;
-  int sz = type_size(m->ty);
+  int bytes = bitfield_unit_bytes(m);
+  uint64_t prev = 0;
+  for (int i = 0; i < bytes; i++)
+    prev |= (uint64_t)buf[m->offset + i] << (i * 8);
   uint64_t mask = bitfield_mask(m->bit_width);
-  uint64_t bits = (raw & mask) << m->bit_offset;
-  uint64_t prev = read_buf((char *)(buf + m->offset), sz);
-  write_buf((char *)(buf + m->offset), prev | bits, sz);
+  uint64_t merged = prev | ((raw & mask) << m->bit_offset);
+  for (int i = 0; i < bytes; i++)
+    buf[m->offset + i] = merged >> (i * 8);
 }
 
 // Fill a byte buffer with the initial values for a bitfield-containing
@@ -984,7 +1051,7 @@ static LLVMValueRef init_global_data(Type *ty, Initializer *init) {
                                uty->array.len);
     free(cv_array);
   } else if (uty->kind == TY_STRUCT) {
-    if (is_struct_bitfield(uty)) {
+    if (record_uses_custom_storage(uty)) {
       init_val = init_storage_global(uty, init);
     } else {
       Member *members = uty->record->members;
@@ -998,6 +1065,8 @@ static LLVMValueRef init_global_data(Type *ty, Initializer *init) {
       init_val = LLVMConstNamedStruct(type_convert(ty), cv_array, member_count);
       free(cv_array);
     }
+  } else if (uty->kind == TY_UNION) {
+    init_val = init_storage_global(uty, init);
   } else if (!init->value) {
     init_val = LLVMConstNull(llvm_ty);
   } else {
@@ -1049,7 +1118,7 @@ static void llvm_set_value_attr(Obj *o, LLVMValueRef v) {
       LLVMAddAttributeAtIndex(v, LLVMAttributeFunctionIndex, inline_attr);
     }
   } else {
-    LLVMSetAlignment(v, type_align(o->ty));
+    LLVMSetAlignment(v, obj_align(o));
     if (opt_fcommon && o->is_tentative) {
       LLVMSetLinkage(v, LLVMCommonLinkage);
     }
@@ -1358,12 +1427,17 @@ static LLVMTypeRef ptr_gep_elem_type(Type *base) {
 }
 
 static LLVMValueRef bf_load_unit(Member *mem, LLVMValueRef ptr,
-                                 bool is_volatile) {
+                                 bool is_volatile, int align) {
   int sz = type_size(mem->ty);
+  int bytes = bitfield_unit_bytes(mem);
   LLVMTypeRef ity = LLVMIntTypeInContext(C, sz * 8);
-  LLVMValueRef unit = LLVMBuildLoad2(B, ity, ptr, "bf_unit");
+  LLVMValueRef unit =
+      LLVMBuildLoad2(B, LLVMIntTypeInContext(C, bytes * 8), ptr, "bf_unit");
+  LLVMSetAlignment(unit, align < 1 ? 1 : align);
   if (is_volatile)
     LLVMSetVolatile(unit, true);
+  if (bytes < sz)
+    unit = LLVMBuildZExt(B, unit, ity, "bf_unit_ext");
   return unit;
 }
 
@@ -1389,15 +1463,16 @@ static LLVMValueRef bf_extract(Member *mem, LLVMValueRef unit) {
 
 // Read a bitfield value from its storage unit. `ptr` points to the
 // start of the storage unit byte (from GEP into the [N x i8] array).
-static LLVMValueRef bf_load(Member *mem, LLVMValueRef ptr) {
-  return bf_extract(mem, bf_load_unit(mem, ptr, false));
+static LLVMValueRef bf_load(Member *mem, LLVMValueRef ptr, int align) {
+  return bf_extract(mem, bf_load_unit(mem, ptr, false, align));
 }
 
 // Merge a value into a bitfield unit and store; return the merged unit.
 static LLVMValueRef bf_store_unit(Member *mem, LLVMValueRef ptr,
                                   LLVMValueRef unit, LLVMValueRef val,
-                                  bool is_volatile) {
+                                  bool is_volatile, int align) {
   int sz = type_size(mem->ty);
+  int bytes = bitfield_unit_bytes(mem);
   LLVMTypeRef ity = LLVMIntTypeInContext(C, sz * 8);
   uint64_t bf_mask = bitfield_mask(mem->bit_width);
 
@@ -1413,7 +1488,12 @@ static LLVMValueRef bf_store_unit(Member *mem, LLVMValueRef ptr,
       B, masked, LLVMConstInt(ity, mem->bit_offset, false), "bf_shl");
 
   LLVMValueRef merged = LLVMBuildOr(B, cleared, shifted, "bf_merge");
-  LLVMValueRef store_v = LLVMBuildStore(B, merged, ptr);
+  LLVMValueRef store_val = merged;
+  if (bytes < sz)
+    store_val = LLVMBuildTrunc(B, merged, LLVMIntTypeInContext(C, bytes * 8),
+                               "bf_trunc");
+  LLVMValueRef store_v = LLVMBuildStore(B, store_val, ptr);
+  LLVMSetAlignment(store_v, align < 1 ? 1 : align);
   if (is_volatile)
     LLVMSetVolatile(store_v, true);
   return merged;
@@ -1421,9 +1501,10 @@ static LLVMValueRef bf_store_unit(Member *mem, LLVMValueRef ptr,
 
 // Store a value into a bitfield. `ptr` points to the start of the
 // storage unit byte. Performs read-modify-write.
-static void bf_store(Member *mem, LLVMValueRef ptr, LLVMValueRef val) {
-  LLVMValueRef unit = bf_load_unit(mem, ptr, false);
-  bf_store_unit(mem, ptr, unit, val, false);
+static void bf_store(Member *mem, LLVMValueRef ptr, LLVMValueRef val,
+                     int align) {
+  LLVMValueRef unit = bf_load_unit(mem, ptr, false, align);
+  bf_store_unit(mem, ptr, unit, val, false, align);
 }
 
 static LLVMValueRef gen_addr(Expr *node) {
@@ -1452,8 +1533,8 @@ static LLVMValueRef gen_addr(Expr *node) {
       // union type doesn't need gep
       return ptr;
     }
-    if (is_struct_bitfield(lhs_ty)) {
-      // return the bitfield starts byte address
+    if (record_uses_custom_storage(lhs_ty)) {
+      // Custom storage uses explicit C byte offsets (including bitfields).
       LLVMValueRef idx = LLVMConstInt(LLVMInt32TypeInContext(C),
                                       member->member->offset, false);
       return LLVMBuildGEP2(B, LLVMInt8TypeInContext(C), ptr, &idx, 1, "");
@@ -1523,9 +1604,112 @@ static LLVMValueRef gen_addr(Expr *node) {
   error_tok(node->tok, "not an lvalue");
 }
 
+static int align_gcd(int a, int b) {
+  if (a < 1)
+    a = 1;
+  if (b < 0)
+    b = -b;
+  while (b) {
+    int t = a % b;
+    a = b;
+    b = t;
+  }
+  return a;
+}
+
+static int lvalue_align(Expr *node);
+
+// Alignment guaranteed for a pointer expression, traced through arithmetic,
+// array decay and address-of to the originating lvalue. Unknown provenance
+// keeps the dereferenced type's natural alignment.
+static int pointer_align(Expr *node, int natural) {
+  if (!node)
+    return natural;
+  switch (node->kind) {
+  case ND_UNARY: {
+    UnaryExpr *unary = as_unary_expr(node);
+    if (unary->base.unary_op == UO_ADDR)
+      return MIN(lvalue_align(unary->lhs), natural);
+    break;
+  }
+  case ND_CAST: {
+    CastExpr *cast = as_cast_expr(node);
+    if (cast->base.cast_kind == CAST_ARRAY_TO_POINTER)
+      return MIN(lvalue_align(cast->lhs), natural);
+    if (cast->base.cast_kind == CAST_LVALUE_TO_RVALUE)
+      return pointer_align(cast->lhs, natural);
+    break;
+  }
+  case ND_BINARY: {
+    BinaryExpr *binary = as_binary_expr(node);
+    if ((binary->base.binary_op == BO_ADD ||
+         binary->base.binary_op == BO_SUB) &&
+        is_pointer_type(binary->base.ty)) {
+      int base = pointer_align(binary->lhs, natural);
+      Type *ptr_ty = unwrap_atomic(binary->base.ty);
+      if (ptr_ty->kind == TY_PTR) {
+        int elem_size = type_size(ptr_ty->ptr.base);
+        if (elem_size > 0)
+          base = align_gcd(base, elem_size);
+      }
+      return base;
+    }
+    break;
+  }
+  default:
+    break;
+  }
+  return natural;
+}
+
+// Guaranteed address alignment of an lvalue. Offset arithmetic through packed
+// or custom records can lower it even when the member type is naturally
+// aligned.
+static int lvalue_align(Expr *node) {
+  if (!node)
+    return 1;
+  switch (node->kind) {
+  case ND_VAR:
+    return obj_align(as_var_expr(node)->var);
+  case ND_MEMBER: {
+    MemberExpr *member = as_member_expr(node);
+    Type *lhs_ty = unwrap_atomic(member->lhs->ty);
+    int offset = lhs_ty->kind == TY_UNION ? 0 : member->member->offset;
+    int align = align_gcd(lvalue_align(member->lhs), offset);
+    int type_al = type_align(member->member->ty);
+    return type_al > 0 ? MIN(align, type_al) : align;
+  }
+  case ND_UNARY: {
+    UnaryExpr *unary = as_unary_expr(node);
+    if (unary->base.unary_op == UO_DEREF)
+      return pointer_align(unary->lhs, llvm_repr_align(node->ty));
+    break;
+  }
+  case ND_CAST: {
+    CastExpr *cast = as_cast_expr(node);
+    if (cast->base.cast_kind == CAST_LVALUE_TO_RVALUE)
+      return lvalue_align(cast->lhs);
+    break;
+  }
+  case ND_BINARY: {
+    BinaryExpr *binary = as_binary_expr(node);
+    if (binary->base.binary_op == BO_COMMA)
+      return lvalue_align(binary->rhs);
+    if (binary->base.binary_op == BO_ASSIGN && is_agg_type(node->ty))
+      return lvalue_align(binary->lhs);
+    break;
+  }
+  default:
+    break;
+  }
+  int align = type_align(node->ty);
+  return align > 0 ? align : 1;
+}
+
 // Return the ptr if pointee_ty is large agg or vla.
 // Or load basic type/small agg type value from ptr
-static LLVMValueRef load(Type *pointee_ty, LLVMValueRef ptr) {
+static LLVMValueRef load_aligned(Type *pointee_ty, LLVMValueRef ptr,
+                                 int align) {
   switch (pointee_ty->kind) {
   case TY_ARRAY:
   case TY_FUNC:
@@ -1541,10 +1725,15 @@ static LLVMValueRef load(Type *pointee_ty, LLVMValueRef ptr) {
     return ptr;
   }
 
+  int natural = llvm_repr_align(pointee_ty);
+  if (align > natural)
+    align = natural;
+  if (align < 1)
+    align = 1;
   LLVMValueRef load_v =
       LLVMBuildLoad2(B, type_convert(pointee_ty), ptr, "load");
   // LLVM atomic memory operation needs restrict alignment
-  LLVMSetAlignment(load_v, type_align(pointee_ty));
+  LLVMSetAlignment(load_v, align);
   if (is_atomic_type(pointee_ty))
     LLVMSetOrdering(load_v, LLVMAtomicOrderingSequentiallyConsistent);
   if (unwrap_atomic(pointee_ty)->quals & QUAL_VOLATILE)
@@ -1552,7 +1741,12 @@ static LLVMValueRef load(Type *pointee_ty, LLVMValueRef ptr) {
   return load_v;
 }
 
-static void store(Type *ty, LLVMValueRef ptr, LLVMValueRef v) {
+static LLVMValueRef load(Type *ty, LLVMValueRef ptr) {
+  return load_aligned(ty, ptr, type_align(ty));
+}
+
+static void store_aligned(Type *ty, LLVMValueRef ptr, LLVMValueRef v,
+                          int align) {
   switch (ty->kind) {
   case TY_STRUCT:
   case TY_UNION: {
@@ -1566,13 +1760,22 @@ static void store(Type *ty, LLVMValueRef ptr, LLVMValueRef v) {
   default:
     break;
   }
+  int natural = llvm_repr_align(ty);
+  if (align > natural)
+    align = natural;
+  if (align < 1)
+    align = 1;
   LLVMValueRef store_v = LLVMBuildStore(B, v, ptr);
   // LLVM atomic memory operation needs restrict alignment
-  LLVMSetAlignment(store_v, type_align(ty));
+  LLVMSetAlignment(store_v, align);
   if (is_atomic_type(ty))
     LLVMSetOrdering(store_v, LLVMAtomicOrderingSequentiallyConsistent);
   if (unwrap_atomic(ty)->quals & QUAL_VOLATILE)
     LLVMSetVolatile(store_v, true);
+}
+
+static void store(Type *ty, LLVMValueRef ptr, LLVMValueRef v) {
+  store_aligned(ty, ptr, v, type_align(ty));
 }
 
 // Return i1, so do not use it as _Bool(i8) type directly
@@ -1759,6 +1962,7 @@ static LLVMValueRef llvm_build_alloca_at_entry(LLVMTypeRef ty, char *name) {
 
 static LLVMValueRef gen_expr_post_inc_dec(UnaryExpr *node, bool is_inc) {
   LLVMValueRef ptr = gen_addr(node->lhs);
+  int align = lvalue_align(node->lhs);
   Type *lhs_ty = node->lhs->ty;
   Type *base_ty = unwrap_atomic(lhs_ty);
 
@@ -1775,7 +1979,7 @@ static LLVMValueRef gen_expr_post_inc_dec(UnaryExpr *node, bool is_inc) {
                                "postinc_ptr");
     }
     LLVMValueRef result = NULL;
-    LLVMValueRef ptr2 = load(lhs_ty, ptr);
+    LLVMValueRef ptr2 = load_aligned(lhs_ty, ptr, align);
     LLVMTypeRef gep_elem_ty = ptr_gep_elem_type(pointee);
     if (is_inc) {
       LLVMValueRef one = LLVMConstInt(LLVMInt64TypeInContext(C), 1, false);
@@ -1784,7 +1988,7 @@ static LLVMValueRef gen_expr_post_inc_dec(UnaryExpr *node, bool is_inc) {
       LLVMValueRef neg_one = LLVMConstInt(LLVMInt64TypeInContext(C), -1, true);
       result = LLVMBuildGEP2(B, gep_elem_ty, ptr2, &neg_one, 1, "");
     }
-    store(lhs_ty, ptr, result);
+    store_aligned(lhs_ty, ptr, result, align);
     return ptr2;
   }
 
@@ -1796,7 +2000,7 @@ static LLVMValueRef gen_expr_post_inc_dec(UnaryExpr *node, bool is_inc) {
       bitfield = member->member;
   }
   if (bitfield) {
-    LLVMValueRef old = bf_load(bitfield, ptr);
+    LLVMValueRef old = bf_load(bitfield, ptr, align);
 
     LLVMValueRef result = NULL;
 
@@ -1810,7 +2014,7 @@ static LLVMValueRef gen_expr_post_inc_dec(UnaryExpr *node, bool is_inc) {
       result = LLVMBuildSub(B, old, one, "");
     }
 
-    bf_store(bitfield, ptr, result);
+    bf_store(bitfield, ptr, result, align);
     return old;
   }
 
@@ -1829,7 +2033,7 @@ static LLVMValueRef gen_expr_post_inc_dec(UnaryExpr *node, bool is_inc) {
   }
 
   LLVMValueRef result = NULL;
-  LLVMValueRef old = load(lhs_ty, ptr);
+  LLVMValueRef old = load_aligned(lhs_ty, ptr, align);
   if (is_flonum(lhs_ty) && is_inc) {
     result = LLVMBuildFAdd(B, old, one, "");
   } else if (is_flonum(lhs_ty) && !is_inc) {
@@ -1839,7 +2043,7 @@ static LLVMValueRef gen_expr_post_inc_dec(UnaryExpr *node, bool is_inc) {
   } else {
     result = LLVMBuildSub(B, old, one, "");
   }
-  store(lhs_ty, ptr, result);
+  store_aligned(lhs_ty, ptr, result, align);
   return old;
 }
 
@@ -1927,8 +2131,7 @@ static LLVMValueRef gen_expr_funcall(FuncallExpr *node) {
     if (d.kind == ABI_ARG_COERCED) {
       v = coerce_value(v, arg->ty, d.llvm_ty);
     } else if (d.kind == ABI_ARG_BYVAL_SMALL ||
-               (d.kind == ABI_ARG_BYVAL_LARGE &&
-                type_align(arg->ty) < d.align)) {
+               (d.kind == ABI_ARG_BYVAL_LARGE && lvalue_align(arg) < d.align)) {
       // C object size includes tail padding; byval requires ABI alignment.
       // Copy into an aligned tmp to preserve padding and ensure alignment.
       LLVMValueRef tmp = llvm_build_alloca_at_entry(d.byval_ty, "byval_tmp");
@@ -2092,7 +2295,8 @@ static LLVMValueRef gen_expr_sa_ptr(CompoundAssignExpr *node,
                              "sa_atomic_ptr");
   }
 
-  LLVMValueRef old = load(lhs_ty, ptr);
+  int align = lvalue_align(bin->lhs);
+  LLVMValueRef old = load_aligned(lhs_ty, ptr, align);
   LLVMValueRef new_ptr;
   if (unwrap_atomic(pointee)->kind == TY_VLA) {
     LLVMValueRef step = gen_ptr_elem_size(pointee);
@@ -2107,7 +2311,7 @@ static LLVMValueRef gen_expr_sa_ptr(CompoundAssignExpr *node,
     new_ptr =
         LLVMBuildGEP2(B, ptr_gep_elem_type(pointee), old, &idx, 1, "sa_ptr");
   }
-  store(lhs_ty, ptr, new_ptr);
+  store_aligned(lhs_ty, ptr, new_ptr, align);
   return new_ptr;
 }
 
@@ -2118,6 +2322,7 @@ static LLVMValueRef gen_expr_sa(CompoundAssignExpr *node) {
   Type *store_ty = bin->base.ty;
   Type *compute_ty = node->compute_ty;
   LLVMValueRef ptr = gen_addr(bin->lhs);
+  int align = lvalue_align(bin->lhs);
 
   if ((op == BO_ADD_ASSIGN || op == BO_SUB_ASSIGN) &&
       is_pointer_type(compute_ty))
@@ -2133,12 +2338,13 @@ static LLVMValueRef gen_expr_sa(CompoundAssignExpr *node) {
     if (member->member->is_bitfield) {
       Member *mem = member->member;
       bool is_vol = unwrap_atomic(lhs_ty)->quals & QUAL_VOLATILE;
-      LLVMValueRef unit = bf_load_unit(mem, ptr, is_vol);
+      LLVMValueRef unit = bf_load_unit(mem, ptr, is_vol, align);
       LLVMValueRef old =
           cast(bf_extract(mem, unit), lhs_ty, compute_ty, bin->base.tok);
       LLVMValueRef new_v = LLVMBuildBinOp(B, sa_op_code(node), old, rhs, "sa");
       LLVMValueRef result = cast(new_v, compute_ty, store_ty, bin->base.tok);
-      LLVMValueRef stored = bf_store_unit(mem, ptr, unit, result, is_vol);
+      LLVMValueRef stored =
+          bf_store_unit(mem, ptr, unit, result, is_vol, align);
       return bf_extract(mem, stored);
     }
   }
@@ -2178,11 +2384,11 @@ static LLVMValueRef gen_expr_sa(CompoundAssignExpr *node) {
     return build_sa_atomic_rmw(node, ptr, rhs);
   }
 
-  LLVMValueRef old = load(lhs_ty, ptr);
+  LLVMValueRef old = load_aligned(lhs_ty, ptr, align);
   LLVMValueRef old_v = cast(old, lhs_ty, compute_ty, bin->base.tok);
   LLVMValueRef new_v = LLVMBuildBinOp(B, sa_op_code(node), old_v, rhs, "sa");
   LLVMValueRef result = cast(new_v, compute_ty, store_ty, bin->base.tok);
-  store(lhs_ty, ptr, result);
+  store_aligned(lhs_ty, ptr, result, align);
   return result;
 }
 
@@ -2213,25 +2419,26 @@ static LLVMValueRef gen_expr_var(VarExpr *node) {
   Type *ty = unwrap_atomic(self->ty);
   if (ty->kind == TY_FUNC || ty->kind == TY_ARRAY || ty->kind == TY_VLA)
     return gen_addr(self);
-  return load(self->ty, gen_addr(self));
+  return load_aligned(self->ty, gen_addr(self), lvalue_align(self));
 }
 
 static LLVMValueRef gen_expr_deref(UnaryExpr *node) {
   Type *ty = unwrap_atomic(node->base.ty);
   if (ty->kind == TY_FUNC || ty->kind == TY_ARRAY || ty->kind == TY_VLA)
     return gen_expr(node->lhs);
-  return load(node->base.ty, gen_expr(node->lhs));
+  return load_aligned(node->base.ty, gen_expr(node->lhs),
+                      lvalue_align(&node->base));
 }
 
 static LLVMValueRef gen_expr_member(MemberExpr *node) {
   Type *ty = unwrap_atomic(node->base.ty);
   if (ty->kind == TY_FUNC || ty->kind == TY_ARRAY || ty->kind == TY_VLA)
     return gen_addr(&node->base);
-  if (node->member->is_bitfield) {
-    LLVMValueRef ptr = gen_addr(&node->base);
-    return bf_load(node->member, ptr);
-  }
-  return load(node->base.ty, gen_addr(&node->base));
+  LLVMValueRef ptr = gen_addr(&node->base);
+  int align = lvalue_align(&node->base);
+  if (node->member->is_bitfield)
+    return bf_load(node->member, ptr, align);
+  return load_aligned(node->base.ty, ptr, align);
 }
 
 static LLVMValueRef gen_expr_stmt_expr(StmtExpr *node) {
@@ -2244,12 +2451,13 @@ static LLVMValueRef gen_expr_stmt_expr(StmtExpr *node) {
 
 static LLVMValueRef gen_expr_assign(BinaryExpr *node) {
   LLVMValueRef ptr = gen_addr(node->lhs);
+  int align = lvalue_align(node->lhs);
   LLVMValueRef v = gen_expr(node->rhs);
   if (node->lhs->kind == ND_MEMBER) {
     MemberExpr *member = as_member_expr(node->lhs);
     if (member->member->is_bitfield) {
-      bf_store(member->member, ptr, v);
-      return bf_load(member->member, ptr);
+      bf_store(member->member, ptr, v, align);
+      return bf_load(member->member, ptr, align);
     }
   }
   if (node->lhs->kind == ND_VLA_PTR) {
@@ -2257,12 +2465,12 @@ static LLVMValueRef gen_expr_assign(BinaryExpr *node) {
     store(pointer_to(node->lhs->ty->vla.elem), ptr, v);
     return v;
   }
-  store(node->lhs->ty, ptr, v);
+  store_aligned(node->lhs->ty, ptr, v, align);
   // Scalar assignment already yields the converted value; avoid a redundant
   // read.
   if (!is_agg_type(node->lhs->ty))
     return v;
-  return load(node->lhs->ty, ptr);
+  return load_aligned(node->lhs->ty, ptr, align);
 }
 
 static LLVMValueRef gen_expr_not(UnaryExpr *node) {
@@ -2855,7 +3063,7 @@ static void codegen_alloca_function_local_argument(Function *fn,
       arg = uncoerce_value(arg, p->ty);
     LLVMValueRef arg_vr =
         llvm_build_alloca_at_entry(type_convert(alloc_ty), p->name);
-    LLVMSetAlignment(arg_vr, type_align(alloc_ty));
+    LLVMSetAlignment(arg_vr, MAX(obj_align(p), type_align(alloc_ty)));
     store(alloc_ty, arg_vr, arg);
     p->codegen_data = (intptr_t)arg_vr;
   }
@@ -2869,7 +3077,7 @@ static void alloca_function_local_variable(Function *fn) {
                          : local_var->ty;
     LLVMValueRef lv =
         llvm_build_alloca_at_entry(type_convert(alloc_ty), local_var->name);
-    LLVMSetAlignment(lv, type_align(alloc_ty));
+    LLVMSetAlignment(lv, MAX(obj_align(local_var), type_align(alloc_ty)));
     local_var->codegen_data = (intptr_t)lv;
   }
 }
@@ -2959,20 +3167,6 @@ static void codegen_global_declare(Obj *var) {
   var->codegen_data = (intptr_t)vr;
 }
 
-static bool contains_union(Type *ty) {
-  ty = unwrap_atomic(ty);
-  if (ty->kind == TY_UNION)
-    return true;
-  if (ty->kind == TY_ARRAY)
-    return contains_union(ty->array.elem);
-  if (ty->kind == TY_STRUCT) {
-    for (Member *m = ty->record->members; m; m = m->next)
-      if (contains_union(m->ty))
-        return true;
-  }
-  return false;
-}
-
 // stage 2. initialize global variable
 static void codegen_global_init(Obj *prog) {
   for (Obj *var = prog; var; var = var->next) {
@@ -2987,7 +3181,7 @@ static void codegen_global_init(Obj *prog) {
         // while var->ty keeps the declared object type.
         Type *init_ty_src = var->init->ty;
         LLVMValueRef init_val =
-            contains_union(init_ty_src)
+            contains_custom_storage(init_ty_src)
                 ? init_storage_global(init_ty_src, var->init)
                 : init_global_data(init_ty_src, var->init);
         LLVMTypeRef init_ty = LLVMTypeOf(init_val);

@@ -272,6 +272,20 @@ static int align_down(int n, int align) {
   return align_to(n - align + 1, align);
 }
 
+static int64_t align_to64(int64_t n, int64_t align) {
+  return (n + align - 1) / align * align;
+}
+
+// Maximum alignment supported by the implementation.
+#define MAX_OBJ_ALIGN (1 << 28)
+
+static int check_alignment(int64_t val, Token *tok, bool allow_zero) {
+  if (val < 0 || val > MAX_OBJ_ALIGN ||
+      (val == 0 ? !allow_zero : (val & (val - 1)) != 0))
+    error_tok(tok, "invalid alignment");
+  return (int)val;
+}
+
 static void enter_scope(Parser *p) {
   Scope *sc = calloc(1, sizeof(Scope));
   sc->next = p->scope;
@@ -782,16 +796,19 @@ static Type *declspec(Parser *p, VarAttr *attr) {
       advance(p);
       expect(p, TK_LPAREN);
 
+      int align;
       if (is_typename(p, peek(p))) {
         Token *ty_tok = peek(p);
         Type *ty = typename(p);
         if (is_incomplete_enum_type(ty))
           error_tok(ty_tok, "incomplete enum type");
-        attr->align = type_align(ty);
+        align = type_align(ty);
       } else {
-        attr->align = const_expr(p);
+        align = check_alignment(const_expr(p), tok, true);
       }
       expect(p, TK_RPAREN);
+      if (attr->align < align)
+        attr->align = align;
       continue;
     }
 
@@ -1444,6 +1461,8 @@ static Stmt *declaration(Parser *p, Type *basety, VarAttr *attr,
       // parse_gvar_decl so we should not put this logic into parse_gvar_decl
       char *name = get_ident(decl.name);
       Obj *var = new_anon_gvar(p, ty);
+      if (attr && attr->align > var->align)
+        var->align = attr->align;
       after_declaration(p, var);
       bind_var(p, decl.name, name, var);
       if (consume(p, TK_ASSIGN))
@@ -1475,7 +1494,7 @@ static Stmt *declaration(Parser *p, Type *basety, VarAttr *attr,
 
     Obj *var = new_lvar(p, decl.name, ty);
     after_declaration(p, var);
-    if (attr && attr->align)
+    if (attr && attr->align > var->align)
       var->align = attr->align;
 
     if (consume(p, TK_ASSIGN)) {
@@ -2810,6 +2829,12 @@ static void check_complete_member(Token *tok, Type *ty) {
     error_tok(tok, "field has incomplete type");
 }
 
+static void set_member_align(Member *mem, VarAttr *attr) {
+  int natural = type_align(mem->ty);
+  mem->align = MAX(natural, attr->align);
+  mem->has_explicit_align = attr->align >= natural;
+}
+
 // struct-members = (declspec declarator (","  declarator)* ";")*
 static void struct_members(Parser *p, Type *ty) {
   Member head = {};
@@ -2828,7 +2853,7 @@ static void struct_members(Parser *p, Type *ty) {
       Member *mem = calloc(1, sizeof(Member));
       mem->ty = basety;
       mem->idx = idx++;
-      mem->align = attr.align ? attr.align : type_align(mem->ty);
+      set_member_align(mem, &attr);
       cur = cur->next = mem;
       continue;
     }
@@ -2848,7 +2873,7 @@ static void struct_members(Parser *p, Type *ty) {
       }
       mem->name = decl.name;
       mem->idx = idx++;
-      mem->align = attr.align ? attr.align : type_align(mem->ty);
+      set_member_align(mem, &attr);
 
       if (consume(p, TK_COLON)) {
         mem->is_bitfield = true;
@@ -2892,7 +2917,8 @@ static void attribute_list(Parser *p, Type *ty, bool record_definition) {
 
       if (consume_text(p, "aligned") || consume_text(p, "__aligned__")) {
         if (consume(p, TK_LPAREN)) {
-          int align = const_expr(p);
+          Token *align_tok = peek(p);
+          int align = check_alignment(const_expr(p), align_tok, false);
           expect(p, TK_RPAREN);
           if (record_definition)
             type_set_align(ty, align);
@@ -3114,35 +3140,38 @@ static Type *struct_decl(Parser *p) {
   Record *record = ty->record;
   int align = type_align(ty);
   // Assign offsets within the struct to members.
-  int bits = 0;
+  int64_t bits = 0;
 
   for (Member *mem = record->members; mem; mem = mem->next) {
     int mem_size = type_size(mem->ty);
+    // Packed suppresses natural member alignment, but not an explicit
+    // alignment such as _Alignas.
+    bool honor_align = !record->is_packed || mem->has_explicit_align;
     if (mem->is_bitfield && mem->bit_width == 0) {
       // Zero-width anonymous bitfield has a special meaning.
       // It affects only alignment.
-      bits = align_to(bits, mem_size * 8);
+      bits = align_to64(bits, (int64_t)mem_size * 8);
     } else if (mem->is_bitfield) {
       int sz = mem_size;
       if (bits / (sz * 8) != (bits + mem->bit_width - 1) / (sz * 8))
-        bits = align_to(bits, sz * 8);
+        bits = align_to64(bits, (int64_t)sz * 8);
 
-      mem->offset = align_down(bits / 8, sz);
-      mem->bit_offset = bits % (sz * 8);
+      mem->offset = align_down((int)(bits / 8), sz);
+      mem->bit_offset = (int)(bits % (sz * 8));
       bits += mem->bit_width;
     } else {
-      if (!record->is_packed)
-        bits = align_to(bits, mem->align * 8);
-      mem->offset = bits / 8;
-      bits += mem_size * 8;
+      if (honor_align)
+        bits = align_to64(bits, (int64_t)mem->align * 8);
+      mem->offset = (int)(bits / 8);
+      bits += (int64_t)mem_size * 8;
     }
 
-    if (!record->is_packed && align < mem->align)
+    if (honor_align && align < mem->align)
       align = mem->align;
   }
 
   record->align = align;
-  record->size = align_to(bits, align * 8) / 8;
+  record->size = (int)(align_to64(bits, (int64_t)align * 8) / 8);
   record->state = TAG_COMPLETE;
   return ty;
 }
@@ -3161,14 +3190,15 @@ static Type *union_decl(Parser *p) {
   int align = type_align(ty);
   int size = type_size(ty);
   for (Member *mem = record->members; mem; mem = mem->next) {
-    if (!record->is_packed && align < mem->align)
+    bool honor_align = !record->is_packed || mem->has_explicit_align;
+    if (honor_align && align < mem->align)
       align = mem->align;
     int mem_size = type_size(mem->ty);
     if (size < mem_size)
       size = mem_size;
   }
   record->align = align;
-  record->size = align_to(size, align);
+  record->size = (int)align_to64(size, align);
   record->state = TAG_COMPLETE;
   return ty;
 }
@@ -3668,13 +3698,15 @@ static void parse_gvar_decl(Parser *p, VarAttr *attr, Declarator *decl,
                      "non-thread-local "
                      "declaration");
     var->ty = composite;
+    if (attr->align && attr->align > var->align)
+      var->align = attr->align;
   } else {
     var = new_gvar(p, name_str, ty);
     var->is_definition = false;
     var->linkage = linkage;
     var->is_tls = attr->is_tls;
     var->tok = tok;
-    if (attr->align)
+    if (attr->align > var->align)
       var->align = attr->align;
     put_symbol(p, var);
   }

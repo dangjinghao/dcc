@@ -192,6 +192,7 @@ struct Member {
 
   // Bitfield
   bool is_bitfield;
+  bool has_explicit_align;
   int bit_offset;
   int bit_width;
 };
