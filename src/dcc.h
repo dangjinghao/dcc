@@ -245,6 +245,13 @@ bool is_flonum(Type *ty);
 bool is_numeric(Type *ty);
 bool is_agg_type(Type *ty);
 bool is_large_agg_type(Type *ty);
+enum { CLASS_INT = 0, CLASS_SSE = 1 };
+typedef struct {
+  int gp;
+  int sse;
+} AbiClass;
+int eightbyte_class(Type *ty, int start_offset);
+AbiClass classify_sysv(Type *ty);
 int type_size(Type *ty);
 int type_align(Type *ty);
 void type_set_align(Type *ty, int align);

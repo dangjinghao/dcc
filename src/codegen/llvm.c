@@ -131,40 +131,6 @@ static bool is_struct_bitfield(Type *ty) {
   return false;
 }
 
-enum { CLASS_INT = 0, CLASS_SSE = 1 };
-
-static int eightbyte_class(Type *ty, int start_offset) {
-  ty = unwrap_atomic(ty);
-  bool has_int = false, has_sse = false;
-  for (Member *m = ty->record->members; m; m = m->next) {
-    int begin = m->offset < start_offset ? start_offset : m->offset;
-    int mem_size = type_size(m->ty);
-    int end = m->offset + mem_size < start_offset + 8 ? m->offset + mem_size
-                                                      : start_offset + 8;
-    if (begin >= end)
-      continue;
-    Type *mt = m->ty;
-    while (mt->kind == TY_ARRAY)
-      mt = mt->array.elem;
-    mt = unwrap_atomic(mt);
-    if (is_flonum(mt))
-      has_sse = true;
-    else if (is_agg_type(mt)) {
-      int sub = eightbyte_class(mt, start_offset - m->offset);
-      if (sub == CLASS_SSE)
-        has_sse = true;
-      else
-        has_int = true; // CLASS_INT or mixed: INTEGER dominates per ABI
-    } else
-      has_int = true;
-  }
-  if (has_int)
-    return CLASS_INT; // INTEGER dominates SSE per ABI rule (e)
-  if (has_sse)
-    return CLASS_SSE;
-  return CLASS_INT;
-}
-
 static int eightbyte_data_size(Type *ty, int start_offset) {
   ty = unwrap_atomic(ty);
   int bytes = 0;
@@ -253,6 +219,19 @@ static LLVMValueRef uncoerce_value(LLVMValueRef v, Type *ty,
 
 static bool needs_abi_coercion(Type *ty) {
   return is_agg_type(ty) && !is_large_agg_type(ty);
+}
+
+// Reserve all slots or none, so later arguments can still use the registers.
+// Ref: AMD64 psABI 3.2.3 and Clang's X86_64ABIInfo::computeInfo.
+// https://github.com/llvm/llvm-project/blob/llvmorg-19.1.7/clang/lib/CodeGen/Targets/X86.cpp#L2721-L2734
+static bool reserve_arg_regs(AbiClass *available, Type *ty) {
+  AbiClass needed = classify_sysv(ty);
+  if ((!needed.gp && !needed.sse) || needed.gp > available->gp ||
+      needed.sse > available->sse)
+    return false;
+  available->gp -= needed.gp;
+  available->sse -= needed.sse;
+  return true;
 }
 
 static char *get_var_real_name(Obj *var) { return var->asm_label ?: var->name; }
@@ -1614,10 +1593,22 @@ static LLVMValueRef gen_expr_funcall(FuncallExpr *node) {
     args[arg_idx++] = large_agg_ptr;
   }
 
+  bool variadic = F_ty->func.kind != FUNC_FIXED;
+  AbiClass available = {large_agg_ptr ? 5 : 6, 8};
+
   array_for_index(&node->args, i) {
     Expr *arg = node->args.data[i];
     LLVMValueRef v = gen_expr(arg);
-    if (needs_abi_coercion(arg->ty))
+    bool in_regs = variadic && reserve_arg_regs(&available, arg->ty);
+    if (variadic && i >= (size_t)F_ty->func.count && !in_regs &&
+        arg->ty->kind == TY_STRUCT && !is_large_agg_type(arg->ty)) {
+      // Large aggregates are already represented by an address.
+      LLVMValueRef tmp =
+          llvm_build_alloca_at_entry(type_convert(arg->ty), "va_struct_stack");
+      LLVMSetAlignment(tmp, type_align(arg->ty));
+      store(arg->ty, tmp, v);
+      v = tmp;
+    } else if (needs_abi_coercion(arg->ty))
       v = coerce_value(v, arg->ty, abi_coerce_arg_type(arg->ty));
     args[arg_idx++] = v;
   }
@@ -1627,22 +1618,24 @@ static LLVMValueRef gen_expr_funcall(FuncallExpr *node) {
 
   LLVMValueRef r = LLVMBuildCall2(B, type_convert(F_ty), F, args, arg_count,
                                   ret_void ? "" : "funcall");
-  free(args);
   {
     unsigned byval_kind =
         LLVMGetEnumAttributeKindForName("byval", strlen("byval"));
-    size_t attr_param_idx = 1;
-    if (is_large_agg_type(F_ty->func.ret))
-      attr_param_idx++;
-    for (int i = 0; i < F_ty->func.count; i++) {
-      Type *p = F_ty->func.params[i];
-      if (is_large_agg_type(p)) {
-        LLVMTypeRef actual_type = type_convert(p);
-        LLVMAttributeRef byval_attr =
-            LLVMCreateTypeAttribute(C, byval_kind, actual_type);
-        LLVMAddCallSiteAttribute(r, attr_param_idx, byval_attr);
+    array_for_index(&node->args, i) {
+      size_t idx = i + (large_agg_ptr != NULL);
+      Type *ty = node->args.data[i]->ty;
+      if (!is_agg_type(ty) ||
+          LLVMGetTypeKind(LLVMTypeOf(args[idx])) != LLVMPointerTypeKind)
+        continue;
+      LLVMAttributeRef byval =
+          LLVMCreateTypeAttribute(C, byval_kind, type_convert(ty));
+      LLVMAddCallSiteAttribute(r, idx + 1, byval);
+      // The LLVM struct type alone can lose the source's explicit alignment.
+      if (i >= (size_t)F_ty->func.count && type_align(ty) > 8) {
+        unsigned kind = LLVMGetEnumAttributeKindForName("align", 5);
+        LLVMAddCallSiteAttribute(
+            r, idx + 1, LLVMCreateEnumAttribute(C, kind, type_align(ty)));
       }
-      attr_param_idx++;
     }
     if (is_large_agg_type(F_ty->func.ret)) {
       unsigned sret_kind =
@@ -1653,6 +1646,7 @@ static LLVMValueRef gen_expr_funcall(FuncallExpr *node) {
       LLVMAddCallSiteAttribute(r, 1, sret_attr);
     }
   }
+  free(args);
 
   if (is_agg_type(node->base.ty)) {
     if (!is_large_agg_type(node->base.ty)) {

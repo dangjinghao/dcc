@@ -151,6 +151,78 @@ bool is_large_agg_type(Type *ty) {
   return type_size(ty) > 16;
 }
 
+int eightbyte_class(Type *ty, int start_offset) {
+  ty = unwrap_atomic(ty);
+  bool has_int = false, has_sse = false;
+  for (Member *m = ty->record->members; m; m = m->next) {
+    int begin = m->offset < start_offset ? start_offset : m->offset;
+    int mem_size = type_size(m->ty);
+    int end = m->offset + mem_size < start_offset + 8 ? m->offset + mem_size
+                                                      : start_offset + 8;
+    if (begin >= end)
+      continue;
+    Type *mt = m->ty;
+    while (mt->kind == TY_ARRAY)
+      mt = mt->array.elem;
+    mt = unwrap_atomic(mt);
+    if (is_flonum(mt))
+      has_sse = true;
+    else if (is_agg_type(mt)) {
+      int sub = eightbyte_class(mt, start_offset - m->offset);
+      if (sub == CLASS_SSE)
+        has_sse = true;
+      else
+        has_int = true; // CLASS_INT or mixed: INTEGER dominates per ABI
+    } else
+      has_int = true;
+  }
+  if (has_int)
+    return CLASS_INT; // INTEGER dominates SSE per ABI rule (e)
+  if (has_sse)
+    return CLASS_SSE;
+  return CLASS_INT;
+}
+
+// Unaligned fields and x87 arguments require memory on this target.
+// Ref: Clang 19.1.7, X86_64ABIInfo::classify (X86.cpp:1925-1950).
+static bool requires_arg_memory(Type *ty) {
+  ty = unwrap_atomic(ty);
+  if (ty->kind == TY_ARRAY)
+    return requires_arg_memory(ty->array.elem);
+  if (!is_agg_type(ty))
+    return ty->kind == TY_LDOUBLE;
+  for (Member *m = ty->record->members; m; m = m->next) {
+    if (m->offset % type_align(m->ty) || requires_arg_memory(m->ty))
+      return true;
+  }
+  return false;
+}
+
+// x86-64 SysV argument register usage. Both zero means MEMORY for a nonempty
+// struct.
+AbiClass classify_sysv(Type *ty) {
+  ty = unwrap_atomic(ty);
+  if (!ty)
+    return (AbiClass){0, 0};
+  if (is_integer(ty) || ty->kind == TY_PTR)
+    return (AbiClass){1, 0};
+  if (is_flonum(ty))
+    return ty->kind == TY_LDOUBLE ? (AbiClass){0, 0} : (AbiClass){0, 1};
+  if (ty->kind != TY_STRUCT)
+    return (AbiClass){0, 0};
+  int size = type_size(ty);
+  if (size <= 0 || size > 16 || requires_arg_memory(ty))
+    return (AbiClass){0, 0};
+  AbiClass cls = {0, 0};
+  for (int offset = 0; offset < size; offset += 8) {
+    if (eightbyte_class(ty, offset) == CLASS_SSE)
+      cls.sse++;
+    else
+      cls.gp++;
+  }
+  return cls;
+}
+
 int type_size(Type *ty) {
   switch (ty->kind) {
   case TY_ENUM: {

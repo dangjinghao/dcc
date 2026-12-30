@@ -35,7 +35,7 @@ cmake --build build
 
     The `single-exec` runner passes 219 of 220 tests on x86-64.
 
-    - `00204.c` produces incorrect output for variadic struct arguments.
+    - `00204.c` still produces incorrect output for variadic structs passed in floating-point registers.
 
 - [rui314/chibicc](https://github.com/rui314/chibicc/tree/90d1f7f199cc55b13c7fdb5839d1409806633fdb)
 - [rui314/libpng](https://github.com/rui314/libpng/tree/dbe3e0c43e549a1602286144d94b0666549b18e6)
