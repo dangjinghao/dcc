@@ -240,7 +240,6 @@ static Stmt *declaration(Parser *p, Type *basety, VarAttr *attr,
 static void array_initializer2(Parser *p, Initializer *init, int i);
 static void struct_initializer2(Parser *p, Initializer *init, Member *mem);
 static void initializer2(Parser *p, Initializer *init);
-static Initializer *initializer(Parser *p, Type *ty, Type **new_ty);
 static Expr *lvar_initializer(Parser *p, Obj *var);
 static void gvar_initializer(Parser *p, Obj *var);
 static Stmt *compound_stmt(Parser *p);
@@ -1894,7 +1893,8 @@ static bool is_char_type(Type *ty) {
   return ty->kind == TY_CHAR || ty->kind == TY_SCHAR || ty->kind == TY_UCHAR;
 }
 
-static Type *copy_struct_type(Type *ty) {
+// Only the initializer needs a layout with a concrete trailing array.
+static Type *flexible_storage_type(Type *ty, Type *tail_ty) {
   Record *original = ty->record->origin ? ty->record->origin : ty->record;
   ty = copy_type(ty);
 
@@ -1909,12 +1909,16 @@ static Type *copy_struct_type(Type *ty) {
     cur = cur->next = m;
   }
 
+  cur->ty = tail_ty;
+  record->size = MAX(record->size, cur->offset + type_size(tail_ty));
   record->members = head.next;
   ty->record = record;
   return ty;
 }
 
-static Initializer *initializer(Parser *p, Type *ty, Type **new_ty) {
+static Initializer *initializer(Parser *p, Obj *var) {
+  Type *ty = var->ty;
+  Token *start = peek(p);
   Initializer *init = new_initializer(ty, true);
 
   if (ty->kind == TY_ARRAY && is_char_type(ty->array.elem) &&
@@ -1923,29 +1927,28 @@ static Initializer *initializer(Parser *p, Type *ty, Type **new_ty) {
     advance(p);
     string_initializer(p, init);
     consume_end(p);
-    *new_ty = init->ty;
-    return init;
-  }
-
-  if (is_agg_type(ty) && !check(p, TK_LBRACE))
+  } else if (is_agg_type(ty) && !check(p, TK_LBRACE))
     init->expr = sema_assign_convert(ty, assign(p));
   else
     initializer2(p, init);
 
-  if (is_agg_type(ty) && ty->record->is_flexible) {
-    ty = copy_struct_type(ty);
-
-    Member *mem = ty->record->members;
-    while (mem->next)
-      mem = mem->next;
-    mem->ty = init->children[mem->idx]->ty;
-    ty->record->size += type_size(mem->ty);
-
-    *new_ty = ty;
+  // Complete ordinary arrays, but keep a flexible object's declared type.
+  var->ty = init->ty;
+  if (!is_agg_type(ty) || !ty->record->is_flexible)
     return init;
-  }
 
-  *new_ty = init->ty;
+  Member *mem = ty->record->members;
+  while (mem->next)
+    mem = mem->next;
+  Type *tail_ty = init->children[mem->idx]->ty;
+  if (type_size(tail_ty) == 0)
+    return init;
+  if (var->is_compound_literal)
+    error_tok(start,
+              "initialization of flexible array member in a compound literal");
+  if (var->kind == OBJ_LOCAL)
+    error_tok(start, "non-static initialization of a flexible array member");
+  init->ty = flexible_storage_type(ty, tail_ty);
   return init;
 }
 
@@ -2010,7 +2013,7 @@ static void create_lvar_init(Expr *seq, Initializer *init, Type *ty,
 //   x[1][1] = 9;
 static Expr *lvar_initializer(Parser *p, Obj *var) {
   Token *tok = peek(p);
-  Initializer *init = initializer(p, var->ty, &var->ty);
+  Initializer *init = initializer(p, var);
   InitDesg desg = {NULL, 0, NULL, var};
   Expr *lhs = NULL;
   if (var->ty->kind == TY_ARRAY || var->ty->kind == TY_VLA ||
@@ -2035,7 +2038,7 @@ static Expr *lvar_initializer(Parser *p, Obj *var) {
 
 // Keep the original expressions and cache static values before code generation.
 static void gvar_initializer(Parser *p, Obj *var) {
-  Initializer *init = initializer(p, var->ty, &var->ty);
+  Initializer *init = initializer(p, var);
   sema_static_initializer(init);
   var->init = init;
 }
@@ -2657,6 +2660,7 @@ static Expr *parse_compound_literal(Parser *p, Type *ty, Token *start) {
   }
 
   Obj *var = new_lvar(p, NULL, ty);
+  var->is_compound_literal = true;
   Expr *lhs = lvar_initializer(p, var);
   Expr *rhs = new_var_node(var, init_tok);
   // Keep the original type so outer contexts such as sizeof/_Alignof
@@ -2666,10 +2670,26 @@ static Expr *parse_compound_literal(Parser *p, Type *ty, Token *start) {
   return node;
 }
 
+// Flexible array members share the internal zero-length array representation,
+// so distinguish them from explicit [0] when sizeof is applied directly.
+static bool is_flexible_member_ref(Expr *node) {
+  if (!node || node->kind != ND_MEMBER)
+    return false;
+  MemberExpr *member = as_member_expr(node);
+  if (!member->member || member->member->next)
+    return false;
+  Type *base = member->lhs ? unwrap_atomic(member->lhs->ty) : NULL;
+  return base && base->kind == TY_STRUCT && base->record->is_flexible &&
+         unwrap_atomic(member->member->ty)->kind == TY_ARRAY;
+}
+
 static Expr *size_or_align_of_node(Expr *node, bool is_sizeof, Token *tok) {
   if (is_incomplete_enum_type(node->ty))
     error_tok(tok, "incomplete enum type");
   if (is_sizeof) {
+    if (is_flexible_member_ref(node))
+      error_tok(tok, "invalid application of 'sizeof' to flexible array "
+                     "member of incomplete type");
     if (node->ty->kind == TY_VLA)
       return new_var_node(node->ty->vla.size, tok);
     return new_ulong(type_size(node->ty), tok);

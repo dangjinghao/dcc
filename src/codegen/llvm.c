@@ -2687,7 +2687,9 @@ static void codegen_global_init(Obj *prog) {
       LLVMValueRef old_v = (LLVMValueRef)var->codegen_data;
       assert(old_v);
       if (var->init) {
-        LLVMValueRef init_val = init_global_data(var->ty, var->init);
+        // Flexible array initializers may carry trailing storage in init->ty
+        // while var->ty keeps the declared object type.
+        LLVMValueRef init_val = init_global_data(var->init->ty, var->init);
         LLVMTypeRef init_ty = LLVMTypeOf(init_val);
         LLVMTypeRef declared_ty = type_convert(var->ty);
         if (init_ty != declared_ty) {

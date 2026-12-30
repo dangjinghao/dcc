@@ -1077,11 +1077,9 @@ static Initializer *compound_literal_initializer(Expr *expr, Type *dst) {
   if (inner->kind != ND_VAR)
     return NULL;
   Obj *var = as_var_expr(inner)->var;
-  if (!var->is_compound_literal || !is_compatible_unqualified(dst, var->ty))
+  if (var->kind != OBJ_GLOBAL || !var->is_compound_literal ||
+      !is_compatible_unqualified(dst, var->ty))
     return NULL;
-  // A literal with trailing flexible-array data would be truncated here.
-  if (type_size(var->ty) > type_size(dst))
-    error_tok(expr->tok, "cannot copy flexible array initializer");
   return var->init;
 }
 

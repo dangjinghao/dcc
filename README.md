@@ -33,10 +33,9 @@ cmake --build build
 - [antirez/kilo](https://github.com/antirez/kilo/tree/323d93b29bd89a2cb446de90c4ed4fea1764176e)
 - [c-testsuite/c-testsuite](https://github.com/c-testsuite/c-testsuite/tree/5c7275656d751de0e68b2d340a95b5681858ed07)
 
-    The `single-exec` runner passes 218 of 220 tests on x86-64.
+    The `single-exec` runner passes 219 of 220 tests on x86-64.
 
     - `00204.c` produces incorrect output for variadic struct arguments.
-    - `00216.c` prints extra bytes because `sizeof(gw)` includes storage for the initialized flexible array member.
 
 - [rui314/chibicc](https://github.com/rui314/chibicc/tree/90d1f7f199cc55b13c7fdb5839d1409806633fdb)
 - [rui314/libpng](https://github.com/rui314/libpng/tree/dbe3e0c43e549a1602286144d94b0666549b18e6)
