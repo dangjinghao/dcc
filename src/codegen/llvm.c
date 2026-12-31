@@ -108,28 +108,28 @@ static void store_atomic_ldouble(LLVMValueRef ptr, LLVMValueRef v, int order) {
   call_libatomic("__atomic_store", ptr, tmp, order);
 }
 
-// These va_list and stack intrinsics share one pointer overload type.
-static LLVMValueRef llvm_intrinsic(const char *name, LLVMValueRef *args,
-                                   unsigned arg_count, const char *call_name) {
+// Shared intrinsic helper with an explicit overload type.
+static LLVMValueRef llvm_intrinsic(const char *name, LLVMTypeRef overload_ty,
+                                   LLVMValueRef *args, unsigned arg_count,
+                                   const char *call_name) {
   unsigned id = LLVMLookupIntrinsicID(name, strlen(name));
   assert(id);
-  LLVMTypeRef ptr_ty = LLVMPointerTypeInContext(C, 0);
-  LLVMValueRef decl = LLVMGetIntrinsicDeclaration(M, id, &ptr_ty, 1);
+  LLVMValueRef decl = LLVMGetIntrinsicDeclaration(M, id, &overload_ty, 1);
   return LLVMBuildCall2(B, LLVMGlobalGetValueType(decl), decl, args, arg_count,
                         call_name);
 }
 
 static void llvm_va_start(LLVMValueRef ptr) {
-  llvm_intrinsic("llvm.va_start", &ptr, 1, "");
+  llvm_intrinsic("llvm.va_start", LLVMPointerTypeInContext(C, 0), &ptr, 1, "");
 }
 
 static void llvm_va_end(LLVMValueRef ptr) {
-  llvm_intrinsic("llvm.va_end", &ptr, 1, "");
+  llvm_intrinsic("llvm.va_end", LLVMPointerTypeInContext(C, 0), &ptr, 1, "");
 }
 
 static void llvm_va_copy(LLVMValueRef dest, LLVMValueRef src) {
   LLVMValueRef args[] = {dest, src};
-  llvm_intrinsic("llvm.va_copy", args, 2, "");
+  llvm_intrinsic("llvm.va_copy", LLVMPointerTypeInContext(C, 0), args, 2, "");
 }
 
 static LLVMValueRef gen_expr(Expr *node);
@@ -1178,11 +1178,13 @@ static void new_block(char *name) {
 }
 
 static LLVMValueRef llvm_stack_save(void) {
-  return llvm_intrinsic("llvm.stacksave", NULL, 0, "vla_save");
+  return llvm_intrinsic("llvm.stacksave", LLVMPointerTypeInContext(C, 0), NULL,
+                        0, "vla_save");
 }
 
 static void llvm_stack_restore(LLVMValueRef save) {
-  llvm_intrinsic("llvm.stackrestore", &save, 1, "");
+  llvm_intrinsic("llvm.stackrestore", LLVMPointerTypeInContext(C, 0), &save, 1,
+                 "");
 }
 
 static void llvm_vla_restore(VlaScope *vla) {
@@ -2913,8 +2915,11 @@ static LLVMValueRef gen_expr(Expr *node) {
                           !is_unsigned(node->ty));
     // Nonconstant expect still evaluates both operands in order at -O0.
     LLVMValueRef value = gen_expr(expect->value);
-    gen_expr(expect->expected);
-    return value;
+    LLVMValueRef expected = gen_expr(expect->expected);
+    if (!LLVMIsAConstantInt(expected))
+      return value;
+    LLVMValueRef args[] = {value, expected};
+    return llvm_intrinsic("llvm.expect", LLVMTypeOf(value), args, 2, "expect");
   }
   case ND_FUNCALL: {
     FuncallExpr *call = as_funcall_expr(node);
