@@ -37,7 +37,7 @@ KEYWORD(TK__ALIGNOF, "_Alignof")
 KEYWORD(TK_ALIGNAS, "_Alignas")
 KEYWORD(TK_GENERIC, "_Generic")
 KEYWORD(TK__NORETURN, "_Noreturn")
-// KEYWORD(TK_STATIC_ASSERT, "_Static_assert")
+KEYWORD(TK_STATIC_ASSERT, "_Static_assert")
 KEYWORD(TK_THREAD_LOCAL, "_Thread_local")
 
 KEYWORD(TK_IF, "if")

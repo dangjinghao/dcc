@@ -252,6 +252,7 @@ static Stmt *stmt(Parser *p);
 static Stmt *expr_stmt(Parser *p);
 static Expr *expr(Parser *p);
 static int64_t const_expr(Parser *p);
+static void static_assert_decl(Parser *p);
 static Expr *assign(Parser *p);
 static Expr *parse_expr(Parser *p, int min_bp);
 static Expr *parse_tail(Parser *p, Expr *lhs, int min_bp);
@@ -2535,6 +2536,11 @@ static Stmt *compound_stmt_body(Parser *p) {
   Stmt *cur = &head;
 
   while (!check(p, TK_RBRACE)) {
+    if (check(p, TK_STATIC_ASSERT)) {
+      static_assert_decl(p);
+      continue;
+    }
+
     if (is_typename(p, peek(p)) && lookahead(p, 1)->kind != TK_COLON) {
       VarAttr attr = {};
       Type *basety = declspec(p, &attr);
@@ -2573,6 +2579,8 @@ static Stmt *expr_stmt(Parser *p) {
   }
 
   Token *tok = peek(p);
+  if (tok->kind == TK_STATIC_ASSERT)
+    error_tok(tok, "_Static_assert is not allowed as a statement");
   ExprStmt *node = new_expr_stmt(tok);
   node->expr = expr(p);
   sema_stmt(&node->base);
@@ -2590,6 +2598,70 @@ static int64_t const_expr(Parser *p) {
   if (eval_ice(node, &val, &failure) != EVAL_OK)
     eval_error_reason(failure.node ? failure.node : node, failure.reason);
   return val;
+}
+
+static void static_assert_fail(Token *start, Token *msg) {
+  // Only the decoded literal contains all adjacent strings.
+  Type *ty = msg->literal->ty;
+  int len = ty->array.len - 1;
+  int size = type_size(ty->array.elem);
+  char *buf = calloc(ty->array.len, 4);
+  char *out = buf;
+  unsigned char *str = (unsigned char *)msg->literal->str;
+
+  for (int i = 0; i < len; i++) {
+    uint32_t cp;
+    if (size == 1) {
+      cp = str[i];
+    } else if (size == 2) {
+      uint16_t u;
+      memcpy(&u, str + i * 2, 2);
+      cp = u;
+      if (u >= 0xd800 && u <= 0xdbff && i + 1 < len) {
+        uint16_t lo;
+        memcpy(&lo, str + (i + 1) * 2, 2);
+        if (lo >= 0xdc00 && lo <= 0xdfff) {
+          cp = 0x10000 + ((u - 0xd800) << 10) + (lo - 0xdc00);
+          i++;
+        }
+      }
+    } else {
+      uint32_t u;
+      memcpy(&u, str + i * 4, 4);
+      cp = u;
+    }
+    if (cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff))
+      cp = 0xfffd;
+    if (!cp) {
+      *out++ = '\\';
+      *out++ = '0';
+    } else if (size == 1) {
+      *out++ = (char)cp;
+    } else {
+      out += utf8_encode(out, cp);
+    }
+  }
+  *out = '\0';
+  error_tok(start, "static assertion failed: %s", buf);
+}
+
+// static-assert-declaration = "_Static_assert" "(" const-expr "," str ")" ";"
+static void static_assert_decl(Parser *p) {
+  Token *start = expect(p, TK_STATIC_ASSERT);
+  expect(p, TK_LPAREN);
+  int64_t val = const_expr(p);
+  expect(p, TK_COMMA);
+  Token *msg = peek(p);
+  if (msg->kind != TK_STR)
+    error_tok(msg, "expected string literal");
+  advance(p);
+  expect(p, TK_RPAREN);
+  expect(p, TK_SEMICOLON);
+
+  if (val != 0)
+    return;
+
+  static_assert_fail(start, msg);
 }
 
 // assign = parse_expr(BP_ASSIGN)
@@ -2934,6 +3006,11 @@ static void struct_members(Parser *p, Type *ty) {
   int idx = 0;
 
   while (!check(p, TK_RBRACE)) {
+    if (check(p, TK_STATIC_ASSERT)) {
+      static_assert_decl(p);
+      continue;
+    }
+
     Token *start = peek(p);
     VarAttr attr = {};
     Type *basety = declspec(p, &attr);
@@ -4093,6 +4170,11 @@ void parse(TranslationUnit *tu) {
   declare_builtin_symbols();
 
   while (!check(p, TK_EOF)) {
+    if (check(p, TK_STATIC_ASSERT)) {
+      static_assert_decl(p);
+      continue;
+    }
+
     VarAttr attr = {};
     Type *basety = declspec(p, &attr);
 
