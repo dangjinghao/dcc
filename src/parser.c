@@ -38,14 +38,17 @@ typedef struct {
 } VarAttr;
 
 // Parameter declaration names belong to the declarator being parsed, not to
-// the shared Type graph. Definition bodies use this array to bind local names
-// by parameter index.
+// the shared Type graph. Definition bodies reuse these objects as locals.
 typedef struct ParamDecl ParamDecl;
 struct ParamDecl {
   Token *name;
   Token *name_pos;
   // C11 6.7.6.2 [*] is only valid in a prototype, not a definition.
   Token *star;
+  // Placeholder bound while parsing the parameter list; promoted to a real
+  // local only if this declarator turns out to be a function definition.
+  Obj *var;
+  Type *vla; // First VLA before parameter adjustment, if any.
 };
 
 ARRAY_DEFINE(ParamDeclArray, ParamDecl, param_decl_array_push, 8)
@@ -66,6 +69,11 @@ typedef struct {
   Token *name;
   Token *name_pos;
   ParamDeclArray params;
+  // Function prototype scope of the final parameter list, reused as the
+  // function body's outer scope for definitions.
+  Scope *param_scope;
+  // Locals created while parsing parameters; attached only for definitions.
+  ObjArray param_locals;
 } Declarator;
 
 // For local variable initializer.
@@ -116,6 +124,8 @@ struct Parser {
   // Dummy trial parses inside parenthesized declarators must not record
   // parameter-array restrictions twice.
   int trial_depth;
+  // Temporary local collection for the parameter list being parsed.
+  ObjArray *param_locals;
 };
 
 typedef enum {
@@ -650,12 +660,27 @@ static Obj *new_var(char *name, Type *ty, ObjKind kind) {
 static Obj *new_lvar(Parser *p, Token *name_tok, Type *ty) {
   char *name = name_tok ? get_ident(name_tok) : "";
   Obj *var = new_var(name, ty, OBJ_LOCAL);
-  // Temporaries parsed outside functions are not owned by any function.
-  if (p->fn)
+  if (p->param_locals)
+    obj_array_push(p->param_locals, var);
+  else if (p->fn)
     obj_array_push(&p->fn->obj->fn->locals, var);
   if (name_tok)
     bind_var(p, name_tok, name, var);
   return var;
+}
+
+// Reserve sizes for later bounds such as int a[][n], int b[sizeof *a].
+static Type *reserve_param_vla(Parser *p, Type *ty) {
+  Type *first = NULL;
+  for (; ty; ty = type_base(ty)) {
+    if (ty->kind != TY_VLA)
+      continue;
+    if (!first)
+      first = ty;
+    if (!ty->vla.size)
+      ty->vla.size = new_lvar(p, NULL, ty_ulong);
+  }
+  return first;
 }
 
 // create a static gloabl definition variable
@@ -1013,6 +1038,12 @@ static Declarator func_params(Parser *p, Type *ty) {
   bool is_variadic = false;
   ParamContext *saved_param = p->param;
   p->param = NULL;
+  ObjArray param_locals = {};
+  ObjArray *saved_locals = p->param_locals;
+  p->param_locals = &param_locals;
+
+  enter_scope(p);
+  Scope *param_scope = p->scope;
 
   while (!check(p, TK_RPAREN)) {
     if (param_types.len > 0) {
@@ -1043,9 +1074,17 @@ static Declarator func_params(Parser *p, Type *ty) {
       attribute_list(p, param.ty, false);
     }
 
-    type_array_push(&param_types, type_decay(param.ty));
+    Type *adjusted = type_decay(param.ty);
+    type_array_push(&param_types, adjusted);
     pd.name = param.name;
     pd.name_pos = param.name_pos;
+    if (param.name) {
+      // Bind after the declarator so earlier parameters are visible to later
+      // ones, but a parameter is not visible to itself.
+      pd.var = new_var(get_ident(param.name), adjusted, OBJ_LOCAL);
+      bind_var(p, param.name, pd.var->name, pd.var);
+    }
+    pd.vla = reserve_param_vla(p, param.ty);
     param_decl_array_push(&param_decls, pd);
   }
 
@@ -1055,7 +1094,12 @@ static Declarator func_params(Parser *p, Type *ty) {
   ty = func_type(ty, param_types.data, param_types.len, func_kind);
   expect(p, TK_RPAREN);
   p->param = saved_param;
-  return (Declarator){.ty = ty, .params = param_decls};
+  p->param_locals = saved_locals;
+  leave_scope(p);
+  return (Declarator){.ty = ty,
+                      .params = param_decls,
+                      .param_scope = param_scope,
+                      .param_locals = param_locals};
 }
 
 // Keep the first array that carried qualifiers or 'static'; after the full
@@ -1203,8 +1247,11 @@ static bool is_grouped_declarator(Parser *p, bool allow_abstract) {
 static Declarator declarator_inner(Parser *p, Declarator decl) {
   Type *base_ty = decl.ty;
   Type *ty = pointers(p, base_ty);
-  if (ty != base_ty)
+  if (ty != base_ty) {
     decl.params = (ParamDeclArray){};
+    decl.param_scope = NULL;
+    decl.param_locals = (ObjArray){};
+  }
   decl.ty = ty;
 
   if (is_grouped_declarator(p, p->param != NULL)) {
@@ -1380,17 +1427,25 @@ static Type *typeof_specifier(Parser *p) {
   return ty;
 }
 
+static bool obj_in_array(ObjArray *arr, Obj *obj) {
+  for (size_t i = 0; i < arr->len; i++)
+    if (arr->data[i] == obj)
+      return true;
+  return false;
+}
+
 // Generate code for computing a VLA size.
-static void compute_vla_size(Parser *p, Expr *seq, Type *ty, Token *tok) {
+static void compute_vla_size_impl(Parser *p, Expr *seq, Type *ty, Token *tok,
+                                  ObjArray *computed) {
   switch (ty->kind) {
   case TY_PTR:
-    compute_vla_size(p, seq, ty->ptr.base, tok);
+    compute_vla_size_impl(p, seq, ty->ptr.base, tok, computed);
     return;
   case TY_ARRAY:
-    compute_vla_size(p, seq, ty->array.elem, tok);
+    compute_vla_size_impl(p, seq, ty->array.elem, tok, computed);
     return;
   case TY_ATOMIC:
-    compute_vla_size(p, seq, ty->atomic.value, tok);
+    compute_vla_size_impl(p, seq, ty->atomic.value, tok, computed);
     return;
   case TY_VLA:
     break;
@@ -1401,8 +1456,11 @@ static void compute_vla_size(Parser *p, Expr *seq, Type *ty, Token *tok) {
   if (!ty->vla.len)
     error_tok(tok, "array size '*' requires a runtime size");
 
+  if (computed && ty->vla.size && obj_in_array(computed, ty->vla.size))
+    return;
+
   Type *elem = ty->vla.elem;
-  compute_vla_size(p, seq, elem, tok);
+  compute_vla_size_impl(p, seq, elem, tok, computed);
 
   Expr *base_sz;
   if (elem->kind == TY_VLA)
@@ -1410,15 +1468,36 @@ static void compute_vla_size(Parser *p, Expr *seq, Type *ty, Token *tok) {
   else
     base_sz = new_num(type_size(elem), tok);
 
-  ty->vla.size = new_lvar(p, NULL, ty_ulong);
-  Expr *expr = new_binary(BO_ASSIGN, new_var_node(ty->vla.size, tok),
+  Obj *size;
+  if (computed && ty->vla.size)
+    size = ty->vla.size;
+  else {
+    size = new_lvar(p, NULL, ty_ulong);
+    ty->vla.size = size;
+  }
+  Expr *expr = new_binary(BO_ASSIGN, new_var_node(size, tok),
                           new_binary(BO_MUL, ty->vla.len, base_sz, tok), tok);
   seq_add_node(seq, expr);
+  if (computed)
+    obj_array_push(computed, size);
+}
+
+static void compute_vla_size(Parser *p, Expr *seq, Type *ty, Token *tok) {
+  compute_vla_size_impl(p, seq, ty, tok, NULL);
+}
+
+// Shared checks for sizeof/_Alignof applied to a type name or expression.
+static void check_size_align_type(Token *tok, Type *ty, bool is_sizeof) {
+  if (is_incomplete_enum_type(ty))
+    error_tok(tok, "incomplete enum type");
+  if (!is_incomplete_type(ty))
+    return;
+  error_tok(tok, is_sizeof
+                     ? "invalid application of 'sizeof' to incomplete type"
+                     : "invalid application of '_Alignof' to incomplete type");
 }
 
 static Expr *sizeof_type(Parser *p, Type *ty, Token *tok) {
-  if (is_incomplete_enum_type(ty))
-    error_tok(tok, "incomplete enum type");
   if (ty->kind != TY_VLA)
     return new_ulong(type_size(ty), tok);
 
@@ -2871,12 +2950,11 @@ static bool is_flexible_member_ref(Expr *node) {
 }
 
 static Expr *size_or_align_of_node(Expr *node, bool is_sizeof, Token *tok) {
-  if (is_incomplete_enum_type(node->ty))
-    error_tok(tok, "incomplete enum type");
+  if (is_sizeof && is_flexible_member_ref(node))
+    error_tok(tok, "invalid application of 'sizeof' to flexible array "
+                   "member of incomplete type");
+  check_size_align_type(tok, node->ty, is_sizeof);
   if (is_sizeof) {
-    if (is_flexible_member_ref(node))
-      error_tok(tok, "invalid application of 'sizeof' to flexible array "
-                     "member of incomplete type");
     if (node->ty->kind == TY_VLA)
       return new_var_node(node->ty->vla.size, tok);
     return new_ulong(type_size(node->ty), tok);
@@ -3702,18 +3780,18 @@ static Expr *primary(Parser *p) {
       Token *lparen = advance(p);
       Type *ty = typename(p);
       Token *rparen = expect(p, TK_RPAREN);
-      if (is_incomplete_enum_type(ty))
-        error_tok(tok, "incomplete enum type");
 
       if (check(p, TK_LBRACE)) {
+        if (is_incomplete_enum_type(ty))
+          error_tok(tok, "incomplete enum type");
         Expr *node = parse_compound_literal(p, ty, lparen);
         node = parse_tail(p, node, BP_PREFIX);
         return size_or_align_of_node(node, is_sizeof, tok);
       }
 
+      check_size_align_type(tok, ty, is_sizeof);
       if (!is_sizeof)
-        return new_ulong(type_align(ty), rparen);
-
+        return new_ulong(type_align(ty), tok);
       return sizeof_type(p, ty, ty->kind == TY_VLA ? rparen : start);
     }
 
@@ -3931,7 +4009,7 @@ static void create_param_lvars(Parser *p, Type *fty, ParamDeclArray *params) {
                 "array size '*' is not allowed in a function definition");
     if (!param->name)
       error_tok(param->name_pos, "parameter name omitted");
-    new_lvar(p, param->name, fty->func.params[i]);
+    obj_array_push(&p->fn->obj->fn->locals, param->var);
   }
 }
 
@@ -4110,20 +4188,43 @@ static bool parse_func_decl(Parser *p, VarAttr *attr, Declarator *decl) {
   FunctionContext fn_ctx = {.obj = fn};
   FunctionContext *prev_fn = p->fn;
   p->fn = &fn_ctx;
-  enter_scope(p);
-  // Use decl->ty rather than fty so parameter locals keep the definition's
-  // declared types instead of the composite type.
+  if (decl->param_scope) {
+    decl->param_scope->next = p->scope;
+    p->scope = decl->param_scope;
+  } else {
+    enter_scope(p);
+  }
   create_param_lvars(p, decl->ty, &decl->params);
   func->param_count = func->locals.len;
+  for (size_t i = 0; i < decl->param_locals.len; i++)
+    obj_array_push(&func->locals, decl->param_locals.data[i]);
   expect(p, TK_LBRACE);
 
   Token *body_tok = peek(p);
+  Expr *vla_seq = NULL;
+  ObjArray computed_vla = {};
+  for (int i = 0; i < decl->params.len; i++) {
+    ParamDecl *param = &decl->params.data[i];
+    if (!param->vla)
+      continue;
+    if (!vla_seq)
+      vla_seq = new_seq(body_tok);
+    compute_vla_size_impl(p, vla_seq, param->vla, param->name_pos,
+                          &computed_vla);
+  }
+  free(computed_vla.data);
   Obj *func_name_str = new_string_literal(
       p, fn->name, array_of(ty_char, strlen(fn->name) + 1), body_tok);
   push_scope(p, "__func__")->var = func_name_str;
   push_scope(p, "__FUNCTION__")->var = func_name_str;
-  // The function body's outermost scope is shared with the parameters.
-  func->body = compound_stmt_body(p);
+  Stmt *body = compound_stmt_body(p);
+  if (vla_seq) {
+    sema_expr(vla_seq);
+    Stmt *vla_stmt = make_expr_stmt(vla_seq, body_tok);
+    vla_stmt->next = as_block_stmt(body)->body;
+    as_block_stmt(body)->body = vla_stmt;
+  }
+  func->body = body;
   leave_scope(p);
   resolve_goto_labels(&fn_ctx);
   p->fn = prev_fn;
