@@ -75,6 +75,31 @@ int f_bits(unsigned small, unsigned full) {
   return r;
 }
 
+int switch_side_effect;
+
+int side_effect_control(int n) {
+  switch_side_effect++;
+  return n;
+}
+
+int f_mixed(int n) {
+  int r = 0;
+  switch (side_effect_control(n)) {
+  case 1:
+  case 2 ... 4:
+    r += 10;
+  case 5:
+    r += 1;
+    break;
+  case 6 ... 8:
+    r += 100;
+    break;
+  default:
+    r += 1000;
+  }
+  return r;
+}
+
 int main(void) {
   ASSERT(7, f_unsigned(~0u));
   ASSERT(0, f_unsigned(0));
@@ -93,6 +118,13 @@ int main(void) {
   ASSERT(0, f_long_range(4294967298L));
   ASSERT(3, f_bits(7, ~0u));
   ASSERT(0, f_bits(0, 0));
+  switch_side_effect = 0;
+  ASSERT(11, f_mixed(1));
+  ASSERT(11, f_mixed(4));
+  ASSERT(1, f_mixed(5));
+  ASSERT(100, f_mixed(7));
+  ASSERT(1000, f_mixed(9));
+  ASSERT(5, switch_side_effect);
   printf("OK\n");
   return 0;
 }

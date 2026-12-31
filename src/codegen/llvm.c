@@ -27,8 +27,7 @@ static LLVMTypeRef type_convert(Type *ty);
 static LLVMValueRef load(Type *ty, LLVMValueRef ptr);
 static void store(Type *ty, LLVMValueRef ptr, LLVMValueRef v);
 static LLVMValueRef llvm_build_alloca_at_entry(LLVMTypeRef ty, char *name);
-static void gen_switch_cmp_algo_rev_direct(SwitchStmt *node,
-                                           LLVMBasicBlockRef bb_after);
+static void gen_switch_dispatch(SwitchStmt *node, LLVMBasicBlockRef bb_after);
 
 // Explicit object alignment is never weaker than the type's alignment.
 static int obj_align(Obj *o) {
@@ -3150,7 +3149,7 @@ static LLVMValueRef gen_stmt(Stmt *node) {
     gen_stmt(stmt->then);
     llvm_build_terminator_br(bb_after);
     LLVMPositionBuilderAtEnd(B, bb_cond);
-    gen_switch_cmp_algo_rev_direct(stmt, bb_after);
+    gen_switch_dispatch(stmt, bb_after);
     LLVMPositionBuilderAtEnd(B, bb_after);
     return NULL;
   }
@@ -3208,39 +3207,53 @@ static LLVMValueRef gen_stmt(Stmt *node) {
   }
 }
 
-// directly reversed traverse all case
-static void gen_switch_cmp_algo_rev_direct(SwitchStmt *node,
-                                           LLVMBasicBlockRef switch_after) {
+static void gen_switch_dispatch(SwitchStmt *node,
+                                LLVMBasicBlockRef switch_after) {
   LLVMValueRef v = gen_expr(node->cond);
   LLVMTypeRef cond_ty = LLVMTypeOf(v);
+  LLVMBasicBlockRef bb_dispatch = LLVMGetInsertBlock(B);
+
+  // Singletons use an LLVM switch; GNU ranges are prepended as fallback checks.
+  LLVMBasicBlockRef bb_fallback =
+      node->default_case ? hashmap_get(&block_labels, node->default_case->label)
+                         : switch_after;
+  assert(bb_fallback);
+  LLVMBasicBlockRef bb_ranges = bb_fallback;
+  unsigned singleton_count = 0;
 
   for (CaseStmt *n = node->case_next; n; n = n->case_next) {
+    if (n->begin == n->end) {
+      singleton_count++;
+      continue;
+    }
     LLVMBasicBlockRef bb_case = hashmap_get(&block_labels, n->label);
     assert(bb_case);
-    LLVMValueRef case_cmp = NULL;
-    if (n->begin == n->end) {
-      case_cmp =
-          LLVMBuildICmp(B, LLVMIntEQ, v, LLVMConstInt(cond_ty, n->begin, false),
-                        "switch_cmp");
-    } else {
-      // gnu ext: case range; unsigned subtraction wraps in the control type.
-      LLVMValueRef sub = LLVMBuildSub(
-          B, v, LLVMConstInt(cond_ty, n->begin, false), "switch_range_sub");
-      case_cmp = LLVMBuildICmp(B, LLVMIntULE, sub,
-                               LLVMConstInt(cond_ty, n->end - n->begin, false),
-                               "switch_rang_cmp");
-    }
-    LLVMBasicBlockRef case_after =
-        LLVMAppendBasicBlockInContext(C, F, "case_after");
-    LLVMBuildCondBr(B, case_cmp, bb_case, case_after);
-    LLVMPositionBuilderAtEnd(B, case_after);
+    LLVMBasicBlockRef bb_check =
+        LLVMAppendBasicBlockInContext(C, F, "switch_range");
+    LLVMPositionBuilderAtEnd(B, bb_check);
+    // gnu ext: case range; unsigned subtraction wraps in the control type.
+    LLVMValueRef sub = LLVMBuildSub(
+        B, v, LLVMConstInt(cond_ty, n->begin, false), "switch_range_sub");
+    LLVMValueRef cmp = LLVMBuildICmp(
+        B, LLVMIntULE, sub, LLVMConstInt(cond_ty, n->end - n->begin, false),
+        "switch_range_cmp");
+    LLVMBuildCondBr(B, cmp, bb_case, bb_ranges);
+    bb_ranges = bb_check;
   }
-  if (node->default_case) {
-    LLVMBasicBlockRef bb_default =
-        hashmap_get(&block_labels, node->default_case->label);
-    llvm_build_terminator_br(bb_default);
-  } else {
-    llvm_build_terminator_br(switch_after);
+
+  LLVMPositionBuilderAtEnd(B, bb_dispatch);
+  if (singleton_count == 0) {
+    llvm_build_terminator_br(bb_ranges);
+    return;
+  }
+
+  LLVMValueRef sw = LLVMBuildSwitch(B, v, bb_ranges, singleton_count);
+  for (CaseStmt *n = node->case_next; n; n = n->case_next) {
+    if (n->begin != n->end)
+      continue;
+    LLVMBasicBlockRef bb_case = hashmap_get(&block_labels, n->label);
+    assert(bb_case);
+    LLVMAddCase(sw, LLVMConstInt(cond_ty, n->begin, false), bb_case);
   }
 }
 
