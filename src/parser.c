@@ -35,6 +35,8 @@ typedef struct {
   bool is_tls;
   Token *noreturn_tok;
   int align;
+  Visibility visibility;
+  Token *visibility_tok;
 } VarAttr;
 
 // Parameter declaration names belong to the declarator being parsed, not to
@@ -165,10 +167,11 @@ static Token *lookahead(Parser *p, int n) {
   return tok;
 }
 
-// Skip balanced GNU attribute lists in lookahead without parsing them or
-// producing diagnostics. Stop at EOF so malformed input never advances past it.
-static Token *skip_attribute_lists(Token *tok) {
-  while (tok->kind == TK___ATTRIBUTE__) {
+// Skip balanced GNU attribute lists (and asm labels when requested) in
+// lookahead without parsing them or producing diagnostics. Stop at EOF so
+// malformed input never advances past it.
+static Token *skip_attribute_lists(Token *tok, bool allow_asm) {
+  while (tok->kind == TK___ATTRIBUTE__ || (allow_asm && tok->kind == TK_ASM)) {
     tok++;
     if (tok->kind != TK_LPAREN)
       break;
@@ -289,7 +292,8 @@ static void parse_gvar_decl(Parser *p, VarAttr *attr, Declarator *decl,
                             bool is_global);
 static bool parse_func_decl(Parser *p, VarAttr *attr, Declarator *decl,
                             bool is_global);
-static void attribute_list(Parser *p, Type *ty, bool record_definition);
+static void attribute_list(Parser *p, Type *ty, bool record_definition,
+                           VarAttr *attr);
 static void parse_asm_label(Parser *p, Obj *fn);
 static char *get_ident(Token *tok);
 
@@ -809,7 +813,7 @@ static Type *declspec(Parser *p, VarAttr *attr) {
     Token *tok = peek(p);
 
     if (tok->kind == TK___ATTRIBUTE__) {
-      attribute_list(p, copy_type(ty), false);
+      attribute_list(p, copy_type(ty), false, attr);
       continue;
     }
 
@@ -1099,7 +1103,7 @@ static Declarator func_params(Parser *p, Type *ty) {
     pd.star = ctx.star;
     if (check(p, TK___ATTRIBUTE__)) {
       param.ty = copy_type(param.ty);
-      attribute_list(p, param.ty, false);
+      attribute_list(p, param.ty, false, NULL);
     }
 
     Type *adjusted = type_decay(param.ty);
@@ -1237,8 +1241,8 @@ static Declarator type_suffix(Parser *p, Declarator decl) {
 static Type *pointers(Parser *p, Type *ty) {
   for (;;) {
     if (check(p, TK___ATTRIBUTE__) &&
-        skip_attribute_lists(peek(p))->kind == TK_STAR)
-      attribute_list(p, copy_type(ty), false);
+        skip_attribute_lists(peek(p), false)->kind == TK_STAR)
+      attribute_list(p, copy_type(ty), false, NULL);
     if (!consume(p, TK_STAR))
       break;
     ty = pointer_to(ty);
@@ -1265,7 +1269,7 @@ static bool is_grouped_declarator(Parser *p, bool allow_abstract) {
     return false;
   if (!allow_abstract)
     return true;
-  Token *tok = skip_attribute_lists(lookahead(p, 1));
+  Token *tok = skip_attribute_lists(lookahead(p, 1), false);
   return tok->kind != TK_RPAREN && tok->kind != TK_ELLIPSIS &&
          !is_typename(p, tok);
 }
@@ -1549,18 +1553,30 @@ static Expr *new_alloca(Expr *sz, VlaScope *vla) {
 }
 
 // (asm-labels | attribute)*
-static void after_declaration(Parser *p, Obj *var) {
+static void after_declaration(Parser *p, Obj *var, VarAttr *prefix) {
+  // Postfix attributes belong only to this declarator; copy the prefix first.
+  VarAttr attr = {};
+  if (prefix)
+    attr = *prefix;
   while (true) {
     if (consume(p, TK_ASM)) {
       parse_asm_label(p, var);
       continue;
     } else if (check(p, TK___ATTRIBUTE__)) {
       var->ty = copy_type(var->ty);
-      attribute_list(p, var->ty, false);
+      attribute_list(p, var->ty, false, &attr);
       continue;
     }
     break;
   }
+  if (attr.visibility == VISIBILITY_UNSPECIFIED)
+    return;
+  if (var->visibility == VISIBILITY_UNSPECIFIED) {
+    var->visibility = attr.visibility;
+    return;
+  }
+  if (var->visibility != attr.visibility)
+    error_tok(attr.visibility_tok, "conflicting visibility for %s", var->name);
 }
 
 // C11 6.7.1: _Thread_local declares objects with thread storage duration.
@@ -1644,7 +1660,7 @@ static Stmt *declaration(Parser *p, Type *basety, VarAttr *attr,
       var->is_tls = attr->is_tls;
       if (attr && attr->align > var->align)
         var->align = attr->align;
-      after_declaration(p, var);
+      after_declaration(p, var, attr);
       bind_var(p, decl.name, name, var);
       if (consume(p, TK_ASSIGN))
         gvar_initializer(p, var);
@@ -1664,7 +1680,7 @@ static Stmt *declaration(Parser *p, Type *basety, VarAttr *attr,
         error_tok(peek(p), "variable-sized object may not be initialized");
 
       Obj *var = new_lvar(p, decl.name, ty);
-      after_declaration(p, var);
+      after_declaration(p, var, attr);
       VlaScope *vla = NULL;
       if (p->fn) {
         vla = calloc(1, sizeof(VlaScope));
@@ -1680,7 +1696,7 @@ static Stmt *declaration(Parser *p, Type *basety, VarAttr *attr,
     }
 
     Obj *var = new_lvar(p, decl.name, ty);
-    after_declaration(p, var);
+    after_declaration(p, var, attr);
     if (attr && attr->align > var->align)
       var->align = attr->align;
 
@@ -3169,7 +3185,7 @@ static void struct_members(Parser *p, Type *ty) {
       mem->ty = decl.ty;
       check_complete_member(decl.name ? decl.name : start, mem->ty);
       if (check(p, TK___ATTRIBUTE__)) {
-        attribute_list(p, ty, true);
+        attribute_list(p, ty, true, NULL);
       }
       mem->name = decl.name;
       mem->idx = idx++;
@@ -3196,8 +3212,20 @@ static void struct_members(Parser *p, Type *ty) {
   ty->record->members = head.next;
 }
 
+static void set_visibility(VarAttr *attr, Visibility visibility, Token *tok) {
+  if (!attr)
+    return;
+  if (attr->visibility == VISIBILITY_UNSPECIFIED) {
+    attr->visibility = visibility;
+    attr->visibility_tok = tok;
+  } else if (attr->visibility != visibility) {
+    error_tok(tok, "conflicting visibility attributes");
+  }
+}
+
 // attribute = ("__attribute__" "(" "(" "packed" ")" ")")*
-static void attribute_list(Parser *p, Type *ty, bool record_definition) {
+static void attribute_list(Parser *p, Type *ty, bool record_definition,
+                           VarAttr *attr) {
   while (consume(p, TK___ATTRIBUTE__)) {
     expect(p, TK_LPAREN);
     expect(p, TK_LPAREN);
@@ -3292,10 +3320,22 @@ static void attribute_list(Parser *p, Type *ty, bool record_definition) {
         continue;
       }
 
-      if (consume_text(p, "visibility")) {
+      if (consume_text(p, "visibility") || consume_text(p, "__visibility__")) {
         expect(p, TK_LPAREN);
+        Token *arg = peek(p);
+        if (arg->kind != TK_STR || !is_char_type(arg->literal->ty->array.elem))
+          error_tok(arg, "visibility attribute requires a string literal");
         advance(p);
+        Visibility visibility;
+        if (!strcmp(arg->literal->str, "default"))
+          visibility = VISIBILITY_DEFAULT;
+        else if (!strcmp(arg->literal->str, "hidden"))
+          visibility = VISIBILITY_HIDDEN;
+        else
+          error_tok(arg, "unsupported visibility value '%s'",
+                    arg->literal->str);
         expect(p, TK_RPAREN);
+        set_visibility(attr, visibility, arg);
         continue;
       }
 
@@ -3366,7 +3406,7 @@ static Type *struct_union_decl(Parser *p, TypeKind kind, bool *defined) {
   if (check(p, TK___ATTRIBUTE__)) {
     ty = new_agg_type(kind);
     default_align = type_align(ty);
-    attribute_list(p, ty, true);
+    attribute_list(p, ty, true, NULL);
   }
 
   // Read a tag.
@@ -3423,7 +3463,7 @@ static Type *struct_union_decl(Parser *p, TypeKind kind, bool *defined) {
   // Construct a struct object.
   struct_members(p, ty);
   if (check(p, TK___ATTRIBUTE__)) {
-    attribute_list(p, ty, true);
+    attribute_list(p, ty, true, NULL);
   }
 
   *defined = true;
@@ -4073,7 +4113,7 @@ static void parse_typedef(Parser *p, Type *basety) {
       error_tok(decl.name_pos, "typedef name omitted");
     if (check(p, TK___ATTRIBUTE__)) {
       decl.ty = copy_type(decl.ty);
-      attribute_list(p, decl.ty, false);
+      attribute_list(p, decl.ty, false, NULL);
     }
     char *name = get_ident(decl.name);
     reject_block_var_conflict(p, decl.name, name);
@@ -4162,7 +4202,7 @@ static void parse_gvar_decl(Parser *p, VarAttr *attr, Declarator *decl,
   }
 
   bind_var(p, tok, name_str, var);
-  after_declaration(p, var);
+  after_declaration(p, var, attr);
 
   bool has_init = check(p, TK_ASSIGN);
   if (has_init && !is_global)
@@ -4211,7 +4251,7 @@ static bool parse_func_decl(Parser *p, VarAttr *attr, Declarator *decl,
   Type *ty = decl->ty;
   Token *tok = peek(p);
   Token *name_tok = decl->name;
-  bool is_def = tok->kind == TK_LBRACE;
+  bool is_def = skip_attribute_lists(tok, true)->kind == TK_LBRACE;
   char *name_str = get_ident(name_tok);
   Obj *fn = lookup_symbol(p, name_tok);
   if (fn && fn->kind != OBJ_FUNCTION)
@@ -4247,7 +4287,7 @@ static bool parse_func_decl(Parser *p, VarAttr *attr, Declarator *decl,
   if (attr->noreturn_tok)
     fn->is_noreturn = true;
   bind_var(p, name_tok, name_str, fn);
-  after_declaration(p, fn);
+  after_declaration(p, fn, attr);
 
   if (!check(p, TK_LBRACE)) {
     return true;

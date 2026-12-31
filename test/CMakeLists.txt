@@ -113,6 +113,20 @@ set_tests_properties(stage1/astrepr PROPERTIES
 )
 add_dependencies(test_stage1 astrepr)
 
+add_test(
+    NAME stage1/visibility-ir
+    COMMAND "$<TARGET_FILE:dcc>" -S -emit-llvm -o -
+        "${CMAKE_CURRENT_SOURCE_DIR}/dcc/visibility.c"
+)
+set_tests_properties(stage1/visibility-ir PROPERTIES
+    LABELS stage1
+    PASS_REGULAR_EXPRESSION
+        "@merge_var = hidden global .*define hidden i32 @hidden_func"
+    FAIL_REGULAR_EXPRESSION
+        "@isolated_b = hidden|hidden i32 @default_func"
+)
+add_dependencies(test_stage1 dcc)
+
 function(_dcc_add_parser_error_test name pattern)
     add_test(
         NAME stage1/astrepr-${name}

@@ -824,6 +824,12 @@ typedef enum {
   LINK_EXTERNAL,
 } Linkage;
 
+typedef enum {
+  VISIBILITY_UNSPECIFIED = 0,
+  VISIBILITY_DEFAULT,
+  VISIBILITY_HIDDEN,
+} Visibility;
+
 struct Function {
   Stmt *body;
   ObjArray locals;
@@ -858,8 +864,10 @@ struct Obj {
   uint32_t is_noreturn : 1;
   // Backing object for a compound literal.
   uint32_t is_compound_literal : 1;
+  // Explicit GNU visibility attribute; distinct from the default setting.
+  Visibility visibility : 2;
 
-  uint32_t __unused__ : 24;
+  uint32_t __unused__ : 22;
 
   int align; // alignment
 

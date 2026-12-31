@@ -1161,6 +1161,11 @@ static void llvm_set_value_attr(Obj *o, LLVMValueRef v) {
   if (!o->is_definition) {
     LLVMSetLinkage(v, LLVMExternalLinkage);
   }
+  if (o->linkage == LINK_EXTERNAL && o->visibility != VISIBILITY_UNSPECIFIED) {
+    LLVMSetVisibility(v, o->visibility == VISIBILITY_HIDDEN
+                             ? LLVMHiddenVisibility
+                             : LLVMDefaultVisibility);
+  }
 }
 
 // create br instruction if current block is not terminataed. It seems that if
