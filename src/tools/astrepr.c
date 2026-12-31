@@ -436,6 +436,8 @@ static void write_cas(ReprCtx *ctx, ChildList *cl, CasExpr *n) {
   write_expr_child(ctx, &casl, n->cas_addr);
   write_expr_child(ctx, &casl, n->cas_old);
   write_expr_child(ctx, &casl, n->cas_new);
+  write_expr_child(ctx, &casl, n->order.expr);
+  write_expr_child(ctx, &casl, n->fail_order.expr);
   childlist_close(&casl);
   fprintf(ctx->out, "}");
 }
@@ -492,13 +494,27 @@ static void write_expr(ReprCtx *ctx, Expr *n) {
     ExchExpr *exch = as_exch_expr(n);
     write_expr_child(ctx, &cl, exch->lhs);
     write_expr_child(ctx, &cl, exch->rhs);
+    write_expr_child(ctx, &cl, exch->order.expr);
     break;
   }
   case ND_ATOMIC_FETCH: {
     AtomicFetchExpr *fetch = as_atomic_fetch_expr(n);
     write_expr_child(ctx, &cl, fetch->lhs);
     write_expr_child(ctx, &cl, fetch->rhs);
-    write_expr_child(ctx, &cl, fetch->order);
+    write_expr_child(ctx, &cl, fetch->order.expr);
+    break;
+  }
+  case ND_ATOMIC_LOAD: {
+    AtomicLoadExpr *load = as_atomic_load_expr(n);
+    write_expr_child(ctx, &cl, load->lhs);
+    write_expr_child(ctx, &cl, load->order.expr);
+    break;
+  }
+  case ND_ATOMIC_STORE: {
+    AtomicStoreExpr *store = as_atomic_store_expr(n);
+    write_expr_child(ctx, &cl, store->lhs);
+    write_expr_child(ctx, &cl, store->rhs);
+    write_expr_child(ctx, &cl, store->order.expr);
     break;
   }
   case ND_VA_ARG: {

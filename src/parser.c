@@ -3462,7 +3462,69 @@ static Expr *parse_atomic_fetch(Parser *p, Token *tok, BinaryOp op) {
   expect(p, TK_COMMA);
   node->rhs = assign(p);
   expect(p, TK_COMMA);
-  node->order = assign(p);
+  node->order.expr = assign(p);
+  expect(p, TK_RPAREN);
+  sema_expr(&node->base);
+  return &node->base;
+}
+
+static Expr *parse_atomic_load(Parser *p, Token *tok) {
+  AtomicLoadExpr *node = new_atomic_load_expr(tok);
+  advance(p);
+  expect(p, TK_LPAREN);
+  node->lhs = assign(p);
+  expect(p, TK_COMMA);
+  node->order.expr = assign(p);
+  expect(p, TK_RPAREN);
+  sema_expr(&node->base);
+  return &node->base;
+}
+
+static Expr *parse_atomic_store(Parser *p, Token *tok) {
+  AtomicStoreExpr *node = new_atomic_store_expr(tok);
+  advance(p);
+  expect(p, TK_LPAREN);
+  node->lhs = assign(p);
+  expect(p, TK_COMMA);
+  node->rhs = assign(p);
+  expect(p, TK_COMMA);
+  node->order.expr = assign(p);
+  expect(p, TK_RPAREN);
+  sema_expr(&node->base);
+  return &node->base;
+}
+
+static Expr *parse_atomic_exchange(Parser *p, Token *tok) {
+  ExchExpr *node = new_exch_expr(tok);
+  advance(p);
+  expect(p, TK_LPAREN);
+  node->lhs = assign(p);
+  expect(p, TK_COMMA);
+  node->rhs = assign(p);
+  if (consume(p, TK_COMMA))
+    node->order.expr = assign(p);
+  expect(p, TK_RPAREN);
+  sema_expr(&node->base);
+  return &node->base;
+}
+
+static Expr *parse_atomic_compare_exchange(Parser *p, Token *tok, bool weak,
+                                           bool with_orders) {
+  CasExpr *node = new_cas_expr(tok);
+  node->is_weak = weak;
+  advance(p);
+  expect(p, TK_LPAREN);
+  node->cas_addr = assign(p);
+  expect(p, TK_COMMA);
+  node->cas_old = assign(p);
+  expect(p, TK_COMMA);
+  node->cas_new = assign(p);
+  if (with_orders) {
+    expect(p, TK_COMMA);
+    node->order.expr = assign(p);
+    expect(p, TK_COMMA);
+    node->fail_order.expr = assign(p);
+  }
   expect(p, TK_RPAREN);
   sema_expr(&node->base);
   return &node->base;
@@ -3617,31 +3679,20 @@ static Expr *primary(Parser *p) {
     return &node->base;
   }
 
-  if (token_equal(tok, "__builtin_compare_and_swap")) {
-    CasExpr *node = new_cas_expr(tok);
-    advance(p);
-    expect(p, TK_LPAREN);
-    node->cas_addr = assign(p);
-    expect(p, TK_COMMA);
-    node->cas_old = assign(p);
-    expect(p, TK_COMMA);
-    node->cas_new = assign(p);
-    expect(p, TK_RPAREN);
-    sema_expr(&node->base);
-    return &node->base;
-  }
+  if (token_equal(tok, "__builtin_compare_and_swap"))
+    return parse_atomic_compare_exchange(p, tok, false, false);
+  if (token_equal(tok, "__builtin_atomic_compare_exchange_weak"))
+    return parse_atomic_compare_exchange(p, tok, true, true);
+  if (token_equal(tok, "__builtin_atomic_compare_exchange_strong"))
+    return parse_atomic_compare_exchange(p, tok, false, true);
 
-  if (token_equal(tok, "__builtin_atomic_exchange")) {
-    ExchExpr *node = new_exch_expr(tok);
-    advance(p);
-    expect(p, TK_LPAREN);
-    node->lhs = assign(p);
-    expect(p, TK_COMMA);
-    node->rhs = assign(p);
-    expect(p, TK_RPAREN);
-    sema_expr(&node->base);
-    return &node->base;
-  }
+  if (token_equal(tok, "__builtin_atomic_exchange"))
+    return parse_atomic_exchange(p, tok);
+
+  if (token_equal(tok, "__builtin_atomic_load"))
+    return parse_atomic_load(p, tok);
+  if (token_equal(tok, "__builtin_atomic_store"))
+    return parse_atomic_store(p, tok);
 
   if (token_equal(tok, "__builtin_atomic_fetch_add"))
     return parse_atomic_fetch(p, tok, BO_ADD);

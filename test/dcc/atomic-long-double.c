@@ -39,6 +39,12 @@ int main(void) {
   check_payload(atomic_load(&local), one_lo, one_hi);
   ASSERT(1, atomic_load(&local) != 1.0L);
   ASSERT(1, atomic_load(&local) - 1.0L == 0x1p-60L);
+  atomic_store_explicit(&local, -value, memory_order_release);
+  check_payload(atomic_load_explicit(&local, memory_order_acquire), one_lo,
+                neg_one_hi);
+  atomic_store(&local, value);
+  check_payload(atomic_load_explicit(&local, memory_order_seq_cst), one_lo,
+                one_hi);
 
   _Atomic volatile long double local_volatile = value;
   check_payload(atomic_load(&local_volatile), one_lo, one_hi);

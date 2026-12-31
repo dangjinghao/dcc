@@ -321,6 +321,8 @@ Type *type_usual_arithmetic_conversion(Type *t1, Type *t2);
   X(ND_CAS, CasExpr, cas_expr)                                                 \
   X(ND_EXCH, ExchExpr, exch_expr)                                              \
   X(ND_ATOMIC_FETCH, AtomicFetchExpr, atomic_fetch_expr)                       \
+  X(ND_ATOMIC_LOAD, AtomicLoadExpr, atomic_load_expr)                          \
+  X(ND_ATOMIC_STORE, AtomicStoreExpr, atomic_store_expr)                       \
   X(ND_ALLOCA, AllocaExpr, alloca_expr)                                        \
   X(ND_VA_ARG, VaArgExpr, va_arg_expr)                                         \
   X(ND_VA_START, VaStartExpr, va_start_expr)                                   \
@@ -555,25 +557,46 @@ struct MemzeroExpr {
   Obj *var;
 };
 
+typedef struct {
+  Expr *expr; // memory-order expression, NULL for implicit seq_cst
+  int value;  // folded memory_order 0..5, or -1 if evaluated at runtime
+} AtomicOrder;
+
 struct CasExpr {
   Expr base;
   Expr *cas_addr;
   Expr *cas_old;
   Expr *cas_new;
+  AtomicOrder order;      // success memory order
+  AtomicOrder fail_order; // failure memory order
+  bool is_weak;
 };
 
 struct ExchExpr {
   Expr base;
   Expr *lhs;
   Expr *rhs;
+  AtomicOrder order;
 };
 
 struct AtomicFetchExpr {
   Expr base;
-  Expr *lhs;       // pointer to the atomic object
-  Expr *rhs;       // value operand
-  Expr *order;     // memory-order expression
-  int order_value; // folded memory_order 0..5, or -1 if evaluated at runtime
+  Expr *lhs; // pointer to the atomic object
+  Expr *rhs; // value operand
+  AtomicOrder order;
+};
+
+struct AtomicLoadExpr {
+  Expr base;
+  Expr *lhs; // pointer to the atomic object
+  AtomicOrder order;
+};
+
+struct AtomicStoreExpr {
+  Expr base;
+  Expr *lhs; // pointer to the atomic object
+  Expr *rhs; // value operand
+  AtomicOrder order;
 };
 
 struct AllocaExpr {

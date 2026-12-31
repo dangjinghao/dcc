@@ -437,18 +437,83 @@ static void sema_compound_assign(CompoundAssignExpr *node) {
   }
 }
 
+static bool is_scalar_type(Type *ty) {
+  return is_numeric(ty) || is_pointer_type(ty);
+}
+
+enum {
+  ATOMIC_ORDER_RELAXED = 1u << 0,
+  ATOMIC_ORDER_CONSUME = 1u << 1,
+  ATOMIC_ORDER_ACQUIRE = 1u << 2,
+  ATOMIC_ORDER_RELEASE = 1u << 3,
+  ATOMIC_ORDER_ACQ_REL = 1u << 4,
+  ATOMIC_ORDER_SEQ_CST = 1u << 5,
+};
+
+static const unsigned ATOMIC_LOAD_ORDER_MASK =
+    ATOMIC_ORDER_RELAXED | ATOMIC_ORDER_CONSUME | ATOMIC_ORDER_ACQUIRE |
+    ATOMIC_ORDER_SEQ_CST;
+static const unsigned ATOMIC_STORE_ORDER_MASK =
+    ATOMIC_ORDER_RELAXED | ATOMIC_ORDER_RELEASE | ATOMIC_ORDER_SEQ_CST;
+
+static void sema_atomic_order(AtomicOrder *order) {
+  if (!order->expr) {
+    order->value = 5; // implicit seq_cst
+    return;
+  }
+  order->expr = sema_value(order->expr);
+  if (!is_integer(order->expr->ty))
+    error_tok(order->expr->tok, "invalid memory order");
+  int64_t value;
+  EvalFailure failure = {};
+  EvalStatus status = eval_ice(order->expr, &value, &failure);
+  if (status == EVAL_OK) {
+    if (value < 0 || value > 5)
+      error_tok(order->expr->tok, "invalid memory order");
+    order->value = (int)value;
+    return;
+  }
+  if (status == EVAL_INVALID && failure.reason != EVAL_REASON_NONE)
+    eval_error_reason(failure.node ? failure.node : order->expr,
+                      failure.reason);
+  order->value = -1;
+}
+
+static void check_atomic_order(AtomicOrder *order, unsigned allowed) {
+  if (order->value >= 0 && !(allowed & (1u << order->value)))
+    error_tok(order->expr->tok, "invalid memory order");
+}
+
+static void check_cas_orders(AtomicOrder *success, AtomicOrder *fail) {
+  check_atomic_order(fail, ATOMIC_LOAD_ORDER_MASK);
+  if (success->value >= 0 && fail->value >= 0 &&
+      (fail->value > success->value ||
+       (success->value == 3 && fail->value != 0)))
+    error_tok(fail->expr->tok, "invalid memory order");
+}
+
+static Type *sema_atomic_target(Expr *addr, bool allow_const) {
+  if (!is_pointer_type(addr->ty))
+    error_tok(addr->tok, "pointer expected");
+  Type *pointee = type_base(addr->ty);
+  Type *storage = unwrap_atomic(pointee);
+  if (!is_atomic_type(pointee) || !storage ||
+      !is_complete_object_type(storage) ||
+      (!allow_const && type_has_const(pointee)))
+    error_tok(addr->tok, allow_const
+                             ? "pointer to atomic object expected"
+                             : "pointer to modifiable atomic object expected");
+  if (!is_scalar_type(storage))
+    error_tok(addr->tok, "invalid atomic object type");
+  return storage;
+}
+
 static void sema_atomic_fetch(AtomicFetchExpr *node) {
   node->lhs = sema_value(node->lhs);
   node->rhs = sema_value(node->rhs);
-  node->order = sema_value(node->order);
+  sema_atomic_order(&node->order);
 
-  if (!is_pointer_type(node->lhs->ty))
-    error_tok(node->lhs->tok, "pointer expected");
-  Type *pointee = type_base(node->lhs->ty);
-  Type *storage = unwrap_atomic(pointee);
-  if (!is_atomic_type(pointee) || !storage ||
-      !is_complete_object_type(storage) || type_has_const(pointee))
-    error_tok(node->lhs->tok, "pointer to modifiable atomic object expected");
+  Type *storage = sema_atomic_target(node->lhs, false);
 
   bool is_pointer = storage->kind == TY_PTR;
   bool is_integer_storage = is_integer(storage) && storage->kind != TY_BOOL;
@@ -456,7 +521,7 @@ static void sema_atomic_fetch(AtomicFetchExpr *node) {
   if (!is_integer_storage && !(is_pointer && (op == BO_ADD || op == BO_SUB)))
     error_tok(node->base.tok, "invalid atomic fetch operand type");
 
-  node->base.ty = unqualified_type(pointee);
+  node->base.ty = unqualified_type(storage);
   if (is_pointer) {
     if (!is_numeric(node->rhs->ty))
       error_tok(node->rhs->tok, "invalid atomic fetch pointer operand");
@@ -469,22 +534,57 @@ static void sema_atomic_fetch(AtomicFetchExpr *node) {
       error_tok(node->rhs->tok, "invalid atomic fetch operand");
     node->rhs = sema_assign_convert(node->base.ty, node->rhs);
   }
+}
 
-  if (!is_integer(node->order->ty))
-    error_tok(node->order->tok, "invalid memory order");
-  int64_t order;
-  EvalFailure failure = {};
-  EvalStatus status = eval_ice(node->order, &order, &failure);
-  if (status == EVAL_OK) {
-    if (order < 0 || order > 5)
-      error_tok(node->order->tok, "invalid memory order");
-    node->order_value = (int)order;
-    return;
-  }
-  if (status == EVAL_INVALID && failure.reason != EVAL_REASON_NONE)
-    eval_error_reason(failure.node ? failure.node : node->order,
-                      failure.reason);
-  node->order_value = -1;
+static void sema_atomic_load(AtomicLoadExpr *node) {
+  node->lhs = sema_value(node->lhs);
+  sema_atomic_order(&node->order);
+  Type *storage = sema_atomic_target(node->lhs, true);
+  check_atomic_order(&node->order, ATOMIC_LOAD_ORDER_MASK);
+  node->base.ty = unqualified_type(storage);
+}
+
+static void sema_atomic_store(AtomicStoreExpr *node) {
+  node->lhs = sema_value(node->lhs);
+  node->rhs = sema_value(node->rhs);
+  sema_atomic_order(&node->order);
+  Type *storage = sema_atomic_target(node->lhs, false);
+  check_atomic_order(&node->order, ATOMIC_STORE_ORDER_MASK);
+  node->rhs = sema_assign_convert(unqualified_type(storage), node->rhs);
+  node->base.ty = ty_void;
+}
+
+static void sema_atomic_exchange(ExchExpr *node) {
+  node->lhs = sema_value(node->lhs);
+  node->rhs = sema_value(node->rhs);
+  sema_atomic_order(&node->order);
+  Type *storage = sema_atomic_target(node->lhs, false);
+  Type *value_ty = unqualified_type(storage);
+  node->rhs = sema_assign_convert(value_ty, node->rhs);
+  node->base.ty = value_ty;
+}
+
+static void sema_atomic_cas(CasExpr *node) {
+  node->cas_addr = sema_value(node->cas_addr);
+  node->cas_old = sema_value(node->cas_old);
+  node->cas_new = sema_value(node->cas_new);
+  sema_atomic_order(&node->order);
+  sema_atomic_order(&node->fail_order);
+  Type *storage = sema_atomic_target(node->cas_addr, false);
+  check_cas_orders(&node->order, &node->fail_order);
+
+  if (!is_pointer_type(node->cas_old->ty))
+    error_tok(node->cas_old->tok, "pointer expected");
+  Type *old_pointee = type_base(node->cas_old->ty);
+  Type *old_storage = unwrap_atomic(old_pointee);
+  Type *value_ty = unqualified_type(storage);
+  if (!old_pointee || !old_storage || is_atomic_type(old_pointee) ||
+      !is_scalar_type(old_storage) || type_has_const(old_pointee) ||
+      !is_compatible_unqualified(unqualified_type(old_storage), value_ty))
+    error_tok(node->cas_old->tok,
+              "invalid atomic compare-exchange expected type");
+  node->cas_new = sema_assign_convert(value_ty, node->cas_new);
+  node->base.ty = ty_bool;
 }
 
 static void sema_comparison(BinaryExpr *node) {
@@ -529,10 +629,6 @@ static void sema_comparison(BinaryExpr *node) {
                     unwrap_atomic(rb)->kind == TY_FUNC))
     error_tok(node->base.tok,
               "invalid pointer comparison: function pointer types");
-}
-
-static bool is_scalar_type(Type *ty) {
-  return is_numeric(ty) || is_pointer_type(ty);
 }
 
 static Expr *sema_cond_convert(Expr *expr, Type *ty) {
@@ -951,29 +1047,20 @@ void sema_expr(Expr *node) {
     stmt_expr->base.ty = ty_void;
     break;
   }
-  case ND_CAS: {
-    CasExpr *cas = as_cas_expr(node);
-    cas->cas_addr = sema_value(cas->cas_addr);
-    cas->cas_old = sema_value(cas->cas_old);
-    cas->cas_new = sema_value(cas->cas_new);
-    cas->base.ty = ty_bool;
-    if (!is_pointer_type(cas->cas_addr->ty))
-      error_tok(cas->cas_addr->tok, "pointer expected");
-    if (!is_pointer_type(cas->cas_old->ty))
-      error_tok(cas->cas_old->tok, "pointer expected");
+  case ND_CAS:
+    sema_atomic_cas(as_cas_expr(node));
     break;
-  }
-  case ND_EXCH: {
-    ExchExpr *exch = as_exch_expr(node);
-    exch->lhs = sema_value(exch->lhs);
-    exch->rhs = sema_value(exch->rhs);
-    if (!is_pointer_type(exch->lhs->ty))
-      error_tok(exch->lhs->tok, "pointer expected");
-    exch->base.ty = unwrap_atomic(exch->lhs->ty)->ptr.base;
+  case ND_EXCH:
+    sema_atomic_exchange(as_exch_expr(node));
     break;
-  }
   case ND_ATOMIC_FETCH:
     sema_atomic_fetch(as_atomic_fetch_expr(node));
+    break;
+  case ND_ATOMIC_LOAD:
+    sema_atomic_load(as_atomic_load_expr(node));
+    break;
+  case ND_ATOMIC_STORE:
+    sema_atomic_store(as_atomic_store_expr(node));
     break;
   case ND_ALLOCA: {
     AllocaExpr *alloca = as_alloca_expr(node);

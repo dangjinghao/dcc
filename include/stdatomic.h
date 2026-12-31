@@ -28,11 +28,13 @@ typedef enum {
 #define atomic_signal_fence(order)
 #define atomic_is_lock_free(x) 1
 
-#define atomic_load(addr) (*(addr))
-#define atomic_store(addr, val) (*(addr) = (val))
+#define atomic_load(addr) __builtin_atomic_load((addr), memory_order_seq_cst)
+#define atomic_store(addr, val)                                                \
+  __builtin_atomic_store((addr), (val), memory_order_seq_cst)
 
-#define atomic_load_explicit(addr, order) (*(addr))
-#define atomic_store_explicit(addr, val, order) (*(addr) = (val))
+#define atomic_load_explicit(addr, order) __builtin_atomic_load((addr), (order))
+#define atomic_store_explicit(addr, val, order)                                \
+  __builtin_atomic_store((addr), (val), (order))
 
 #define atomic_fetch_add(obj, val)                                             \
   __builtin_atomic_fetch_add((obj), (val), memory_order_seq_cst)
@@ -57,19 +59,31 @@ typedef enum {
   __builtin_atomic_fetch_and((obj), (val), (order))
 
 #define atomic_compare_exchange_weak(p, old, new)                              \
-  __builtin_compare_and_swap((p), (old), (new))
+  __builtin_atomic_compare_exchange_weak(                                      \
+      (p), (old), (new), memory_order_seq_cst, memory_order_seq_cst)
+#define atomic_compare_exchange_weak_explicit(p, old, new, success, failure)   \
+  __builtin_atomic_compare_exchange_weak((p), (old), (new), (success),         \
+                                         (failure))
 
 #define atomic_compare_exchange_strong(p, old, new)                            \
-  __builtin_compare_and_swap((p), (old), (new))
+  __builtin_atomic_compare_exchange_strong(                                    \
+      (p), (old), (new), memory_order_seq_cst, memory_order_seq_cst)
+#define atomic_compare_exchange_strong_explicit(p, old, new, success, failure) \
+  __builtin_atomic_compare_exchange_strong((p), (old), (new), (success),       \
+                                           (failure))
 
 #define atomic_exchange(obj, val) __builtin_atomic_exchange((obj), (val))
 #define atomic_exchange_explicit(obj, val, order)                              \
-  __builtin_atomic_exchange((obj), (val))
+  __builtin_atomic_exchange((obj), (val), (order))
 
-#define atomic_flag_test_and_set(obj) atomic_exchange((obj), 1)
-#define atomic_flag_test_and_set_explicit(obj, order) atomic_exchange((obj), 1)
-#define atomic_flag_clear(obj) (*(obj) = 0)
-#define atomic_flag_clear_explicit(obj, order) (*(obj) = 0)
+#define atomic_flag_test_and_set(obj)                                          \
+  atomic_flag_test_and_set_explicit((obj), memory_order_seq_cst)
+#define atomic_flag_test_and_set_explicit(obj, order)                          \
+  __builtin_atomic_exchange((obj), 1, (order))
+#define atomic_flag_clear(obj)                                                 \
+  atomic_flag_clear_explicit((obj), memory_order_seq_cst)
+#define atomic_flag_clear_explicit(obj, order)                                 \
+  __builtin_atomic_store((obj), 0, (order))
 
 typedef _Atomic _Bool atomic_flag;
 typedef _Atomic _Bool atomic_bool;

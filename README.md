@@ -15,8 +15,8 @@
 
 ## Plan
 
-- [ ] wasm backend
-- [ ] scheme preprocessor with AST replacement ability and system IO
+- [ ] RISC-V backend (new IR)
+- [ ] Scheme extension with full stage hook ability and system IO
 
 ## Build
 

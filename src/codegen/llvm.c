@@ -77,35 +77,35 @@ static LLVMValueRef atomic_ldouble_tmp(char *name) {
   return tmp;
 }
 
-static void call_libatomic(const char *name, LLVMValueRef obj,
-                           LLVMValueRef tmp) {
+static void call_libatomic(const char *name, LLVMValueRef obj, LLVMValueRef tmp,
+                           int order) {
   LLVMValueRef fn = libatomic_fn(name);
   LLVMValueRef args[] = {
       LLVMConstInt(LLVMInt64TypeInContext(C), 16, false),
       obj,
       tmp,
-      LLVMConstInt(LLVMInt32TypeInContext(C), 5, false), // seq_cst
+      LLVMConstInt(LLVMInt32TypeInContext(C), order, false),
   };
   LLVMBuildCall2(B, LLVMGlobalGetValueType(fn), fn, args, 4, "");
 }
 
-static LLVMValueRef load_atomic_ldouble(Type *ty, LLVMValueRef ptr) {
+static LLVMValueRef load_atomic_ldouble(Type *ty, LLVMValueRef ptr, int order) {
   LLVMValueRef tmp = atomic_ldouble_tmp("atomic_ld_tmp");
-  call_libatomic("__atomic_load", ptr, tmp);
+  call_libatomic("__atomic_load", ptr, tmp, order);
   // Ordinary x86_fp80 load from the aligned temp keeps full 80-bit precision.
   LLVMValueRef v = LLVMBuildLoad2(B, type_convert(ty), tmp, "atomic_ld");
   LLVMSetAlignment(v, 16);
   return v;
 }
 
-static void store_atomic_ldouble(LLVMValueRef ptr, LLVMValueRef v) {
+static void store_atomic_ldouble(LLVMValueRef ptr, LLVMValueRef v, int order) {
   LLVMValueRef tmp = atomic_ldouble_tmp("atomic_st_tmp");
   // x86_fp80 stores only its 10 payload bytes; clear the 16-byte slot first
   // so libatomic copies zero padding into the destination object.
   llvm_memset(tmp, 0, 16);
   LLVMValueRef st = LLVMBuildStore(B, v, tmp);
   LLVMSetAlignment(st, 16);
-  call_libatomic("__atomic_store", ptr, tmp);
+  call_libatomic("__atomic_store", ptr, tmp, order);
 }
 
 // These va_list and stack intrinsics share one pointer overload type.
@@ -1753,7 +1753,7 @@ static int lvalue_align(Expr *node) {
 static LLVMValueRef load_aligned(Type *pointee_ty, LLVMValueRef ptr,
                                  int align) {
   if (is_atomic_ldouble(pointee_ty))
-    return load_atomic_ldouble(pointee_ty, ptr);
+    return load_atomic_ldouble(pointee_ty, ptr, 5);
   switch (pointee_ty->kind) {
   case TY_ARRAY:
   case TY_FUNC:
@@ -1792,7 +1792,7 @@ static LLVMValueRef load(Type *ty, LLVMValueRef ptr) {
 static void store_aligned(Type *ty, LLVMValueRef ptr, LLVMValueRef v,
                           int align) {
   if (is_atomic_ldouble(ty)) {
-    store_atomic_ldouble(ptr, v);
+    store_atomic_ldouble(ptr, v, 5);
     return;
   }
   switch (ty->kind) {
@@ -1893,6 +1893,13 @@ static LLVMValueRef build_bitcast_to_integer_type(Type *ty, LLVMValueRef v) {
                               "bitcast_double_long");
     }
   }
+  return v;
+}
+
+static LLVMValueRef build_bitcast_from_integer_type(Type *ty, LLVMValueRef v) {
+  ty = unwrap_atomic(ty);
+  if (is_flonum(ty))
+    return LLVMBuildBitCast(B, v, type_convert(ty), "bitcast_int_float");
   return v;
 }
 
@@ -2544,28 +2551,14 @@ static LLVMValueRef gen_expr_label_val(LabelValExpr *node) {
   return LLVMBlockAddress(F, bb);
 }
 
-static LLVMValueRef gen_expr_cas(CasExpr *node) {
-  Type *target = type_base(node->cas_addr->ty);
-  if (target && unwrap_atomic(target)->kind == TY_LDOUBLE)
-    error_tok(node->base.tok,
-              "unsupported atomic long double compare-and-swap");
-  LLVMValueRef ptr = gen_expr(node->cas_addr);
-  LLVMValueRef old_ptr = gen_expr(node->cas_old);
-  LLVMValueRef new_val = gen_expr(node->cas_new);
-  Type *old_ty = type_base(node->cas_old->ty);
-  LLVMValueRef old_val = load(old_ty, old_ptr);
-  LLVMValueRef result = LLVMBuildAtomicCmpXchg(
-      B, ptr, old_val, new_val, LLVMAtomicOrderingSequentiallyConsistent,
-      LLVMAtomicOrderingSequentiallyConsistent, false);
-  LLVMValueRef actual_old_val =
-      LLVMBuildExtractValue(B, result, 0, "cas_actual_old");
-  store(old_ty, old_ptr, actual_old_val);
-  LLVMValueRef success = LLVMBuildExtractValue(B, result, 1, "cas_success");
-  return LLVMBuildZExt(B, success, LLVMInt8TypeInContext(C), "cas_success_ext");
+static int eval_atomic_order(AtomicOrder *order) {
+  if (order->value < 0 && order->expr)
+    gen_expr(order->expr); // Dynamic order evaluates once; use seq_cst.
+  return order->value < 0 ? 5 : order->value;
 }
 
-static LLVMAtomicOrdering atomic_fetch_ordering(AtomicFetchExpr *node) {
-  switch (node->order_value) {
+static LLVMAtomicOrdering atomic_llvm_ordering(int order) {
+  switch (order) {
   case 0:
     return LLVMAtomicOrderingMonotonic;
   case 1:
@@ -2578,6 +2571,104 @@ static LLVMAtomicOrdering atomic_fetch_ordering(AtomicFetchExpr *node) {
   default:
     return LLVMAtomicOrderingSequentiallyConsistent;
   }
+}
+
+static bool atomic_is_volatile(Type *pointee) {
+  return ((pointee->quals | unwrap_atomic(pointee)->quals) & QUAL_VOLATILE) !=
+         0;
+}
+
+static LLVMValueRef gen_expr_cas(CasExpr *node) {
+  Type *target = type_base(node->cas_addr->ty);
+  Type *storage = unwrap_atomic(target);
+  if (storage->kind == TY_LDOUBLE)
+    error_tok(node->base.tok,
+              "unsupported atomic long double compare-and-swap");
+  LLVMValueRef ptr = gen_expr(node->cas_addr);
+  LLVMValueRef old_ptr = gen_expr(node->cas_old);
+  LLVMValueRef new_val = gen_expr(node->cas_new);
+  int success_order = eval_atomic_order(&node->order);
+  int fail_order = eval_atomic_order(&node->fail_order);
+  Type *old_storage = type_base(node->cas_old->ty);
+  LLVMValueRef old_val = load(old_storage, old_ptr);
+  bool dynamic = node->order.value < 0 || node->fail_order.value < 0;
+  LLVMAtomicOrdering success_ordering =
+      dynamic ? LLVMAtomicOrderingSequentiallyConsistent
+              : atomic_llvm_ordering(success_order);
+  LLVMAtomicOrdering fail_ordering =
+      dynamic ? LLVMAtomicOrderingSequentiallyConsistent
+              : atomic_llvm_ordering(fail_order);
+  LLVMValueRef old_bits = build_bitcast_to_integer_type(old_storage, old_val);
+  LLVMValueRef new_bits = build_bitcast_to_integer_type(storage, new_val);
+  LLVMValueRef result = LLVMBuildAtomicCmpXchg(
+      B, ptr, old_bits, new_bits, success_ordering, fail_ordering, false);
+  LLVMSetWeak(result, node->is_weak);
+  if (atomic_is_volatile(target))
+    LLVMSetVolatile(result, true);
+  LLVMValueRef actual_old_val =
+      LLVMBuildExtractValue(B, result, 0, "cas_actual_old");
+  LLVMValueRef success = LLVMBuildExtractValue(B, result, 1, "cas_success");
+  LLVMValueRef success_ext =
+      LLVMBuildZExt(B, success, LLVMInt8TypeInContext(C), "cas_success_ext");
+  actual_old_val = build_bitcast_from_integer_type(old_storage, actual_old_val);
+
+  // C11: expected is updated only when the comparison fails.
+  LLVMBasicBlockRef fail_bb = LLVMAppendBasicBlockInContext(C, F, "cas_fail");
+  LLVMBasicBlockRef merge_bb = LLVMAppendBasicBlockInContext(C, F, "cas_merge");
+  LLVMBuildCondBr(B, success, merge_bb, fail_bb);
+  LLVMPositionBuilderAtEnd(B, fail_bb);
+  store(old_storage, old_ptr, actual_old_val);
+  LLVMBuildBr(B, merge_bb);
+  LLVMPositionBuilderAtEnd(B, merge_bb);
+  return success_ext;
+}
+
+static LLVMValueRef gen_expr_atomic_load(AtomicLoadExpr *node) {
+  LLVMValueRef ptr = gen_expr(node->lhs);
+  Type *pointee = type_base(node->lhs->ty);
+  Type *storage = unwrap_atomic(pointee);
+  int order = eval_atomic_order(&node->order);
+  if (storage->kind == TY_LDOUBLE)
+    return load_atomic_ldouble(storage, ptr, order);
+  LLVMValueRef v = LLVMBuildLoad2(B, type_convert(storage), ptr, "atomic_load");
+  LLVMSetAlignment(v, type_align(storage));
+  LLVMSetOrdering(v, atomic_llvm_ordering(order));
+  if (atomic_is_volatile(pointee))
+    LLVMSetVolatile(v, true);
+  return v;
+}
+
+static LLVMValueRef gen_expr_atomic_store(AtomicStoreExpr *node) {
+  LLVMValueRef ptr = gen_expr(node->lhs);
+  LLVMValueRef v = gen_expr(node->rhs);
+  Type *pointee = type_base(node->lhs->ty);
+  Type *storage = unwrap_atomic(pointee);
+  int order = eval_atomic_order(&node->order);
+  if (storage->kind == TY_LDOUBLE) {
+    store_atomic_ldouble(ptr, v, order);
+    return NULL;
+  }
+  LLVMValueRef st = LLVMBuildStore(B, v, ptr);
+  LLVMSetAlignment(st, type_align(storage));
+  LLVMSetOrdering(st, atomic_llvm_ordering(order));
+  if (atomic_is_volatile(pointee))
+    LLVMSetVolatile(st, true);
+  return NULL;
+}
+
+static LLVMValueRef gen_expr_exchange(ExchExpr *node) {
+  Type *storage = unwrap_atomic(node->base.ty);
+  if (storage->kind == TY_LDOUBLE)
+    error_tok(node->base.tok, "unsupported atomic long double exchange");
+  LLVMValueRef ptr = gen_expr(node->lhs);
+  LLVMValueRef new_val = gen_expr(node->rhs);
+  int order = eval_atomic_order(&node->order);
+  LLVMValueRef operand = build_bitcast_to_integer_type(storage, new_val);
+  LLVMValueRef old = LLVMBuildAtomicRMW(B, LLVMAtomicRMWBinOpXchg, ptr, operand,
+                                        atomic_llvm_ordering(order), false);
+  if (atomic_is_volatile(type_base(node->lhs->ty)))
+    LLVMSetVolatile(old, true);
+  return build_bitcast_from_integer_type(storage, old);
 }
 
 static LLVMValueRef gen_expr_atomic_fetch(AtomicFetchExpr *node) {
@@ -2618,11 +2709,10 @@ static LLVMValueRef gen_expr_atomic_fetch(AtomicFetchExpr *node) {
     }
   }
 
-  LLVMAtomicOrdering ordering = atomic_fetch_ordering(node);
-  if (node->order_value < 0 && node->order)
-    gen_expr(node->order); // Dynamic order still evaluates once; use seq_cst.
-  LLVMValueRef old = LLVMBuildAtomicRMW(B, op, ptr, operand, ordering, false);
-  if (storage->quals & QUAL_VOLATILE)
+  int order = eval_atomic_order(&node->order);
+  LLVMValueRef old = LLVMBuildAtomicRMW(B, op, ptr, operand,
+                                        atomic_llvm_ordering(order), false);
+  if (atomic_is_volatile(type_base(node->lhs->ty)))
     LLVMSetVolatile(old, true);
   if (is_pointer)
     return LLVMBuildIntToPtr(B, old, LLVMPointerTypeInContext(C, 0),
@@ -2829,12 +2919,7 @@ static LLVMValueRef gen_expr(Expr *node) {
   }
   case ND_EXCH: {
     ExchExpr *exch = as_exch_expr(node);
-    if (unwrap_atomic(exch->base.ty)->kind == TY_LDOUBLE)
-      error_tok(exch->base.tok, "unsupported atomic long double exchange");
-    LLVMValueRef ptr = gen_expr(exch->lhs);
-    LLVMValueRef new_val = gen_expr(exch->rhs);
-    return LLVMBuildAtomicRMW(B, LLVMAtomicRMWBinOpXchg, ptr, new_val,
-                              LLVMAtomicOrderingSequentiallyConsistent, false);
+    return gen_expr_exchange(exch);
   }
   case ND_CAS: {
     CasExpr *cas = as_cas_expr(node);
@@ -2842,6 +2927,12 @@ static LLVMValueRef gen_expr(Expr *node) {
   }
   case ND_ATOMIC_FETCH: {
     return gen_expr_atomic_fetch(as_atomic_fetch_expr(node));
+  }
+  case ND_ATOMIC_LOAD: {
+    return gen_expr_atomic_load(as_atomic_load_expr(node));
+  }
+  case ND_ATOMIC_STORE: {
+    return gen_expr_atomic_store(as_atomic_store_expr(node));
   }
   case ND_VA_ARG: {
     return gen_expr_va_arg(as_va_arg_expr(node));
