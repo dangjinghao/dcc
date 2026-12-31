@@ -3594,6 +3594,19 @@ static Expr *funcall(Parser *p, Expr *fn) {
   return &node->base;
 }
 
+// C11 6.5.1.1p2: association types must be complete object types other than
+// variably modified types. type_base walks pointers/arrays so that pointers
+// to VLAs (at any depth) and arrays containing VLAs are also rejected.
+static void check_generic_assoc_type(Token *tok, Type *ty) {
+  for (Type *t = ty; t; t = type_base(t)) {
+    if (t->kind == TY_VLA)
+      error_tok(tok, "generic association type may not be variably modified");
+  }
+  TypeKind kind = type_kind(ty);
+  if (kind == TY_VOID || kind == TY_FUNC || is_incomplete_type(ty))
+    error_tok(tok, "generic association type must be a complete object type");
+}
+
 // generic-selection = "(" assign "," generic-assoc ("," generic-assoc)* ")"
 //
 // generic-assoc = type-name ":" assign
@@ -3606,31 +3619,52 @@ static Expr *generic_selection(Parser *p) {
   Expr *ctrl = assign(p);
   ctrl = sema_value(ctrl);
 
-  Type *t1 = unqualified_type(ctrl->ty);
-  Expr *ret = NULL;
+  Type *control_ty = unqualified_type(ctrl->ty);
+  TypeArray assoc_types = {};
+  Expr *matched = NULL;
+  Expr *default_expr = NULL;
 
   while (!check(p, TK_RPAREN)) {
     expect(p, TK_COMMA);
 
+    Token *assoc_tok = peek(p);
     if (consume(p, TK_DEFAULT)) {
+      if (default_expr)
+        error_tok(assoc_tok, "duplicate default in generic selection");
       expect(p, TK_COLON);
-      Expr *node = assign(p);
-      if (!ret)
-        ret = node;
+      default_expr = assign(p);
       continue;
     }
 
-    Type *t2 = typename(p);
+    if (!is_typename(p, assoc_tok))
+      error_tok(assoc_tok, "expected type name in generic association");
+    Type *assoc_ty = typename(p);
+    check_generic_assoc_type(assoc_tok, assoc_ty);
+    for (int i = 0; i < assoc_types.len; i++) {
+      if (is_compatible(assoc_types.data[i], assoc_ty))
+        error_tok(assoc_tok, "duplicate compatible generic association type");
+    }
+    type_array_push(&assoc_types, assoc_ty);
+
     expect(p, TK_COLON);
     Expr *node = assign(p);
-    if (is_compatible(t1, t2))
-      ret = node;
+
+    // Keep parsing and checking every association after a match.
+    if (is_compatible(control_ty, assoc_ty)) {
+      if (matched)
+        error_tok(assoc_tok,
+                  "controlling expression type is compatible with multiple "
+                  "generic association types");
+      matched = node;
+    }
   }
 
   expect(p, TK_RPAREN);
+  Expr *ret = matched ? matched : default_expr;
   if (!ret)
     error_tok(start, "controlling expression type not compatible with"
                      " any generic association type");
+  free(assoc_types.data);
   return ret;
 }
 
