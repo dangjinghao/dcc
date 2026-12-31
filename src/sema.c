@@ -508,6 +508,29 @@ static Type *sema_atomic_target(Expr *addr, bool allow_const) {
   return storage;
 }
 
+Expr *sema_atomic_is_lock_free(Expr *arg, Token *tok) {
+  arg = sema_value(arg);
+  if (!is_pointer_type(arg->ty))
+    error_tok(arg->tok, "pointer expected");
+  Type *pointee = type_base(arg->ty);
+  if (!is_atomic_type(pointee) || !is_complete_object_type(pointee))
+    error_tok(arg->tok, "pointer to complete atomic type expected");
+
+  // Unevaluated type query returning a _Bool constant.
+  Type *storage = unwrap_atomic(pointee);
+  bool lock_free = is_scalar_type(storage) && storage->kind != TY_LDOUBLE;
+  if (lock_free) {
+    int size = type_size(storage);
+    lock_free = (size == 1 || size == 2 || size == 4 || size == 8) &&
+                type_align(storage) >= size;
+  }
+  IntegerExpr *node = new_integer_expr(tok);
+  node->base.ty = ty_bool;
+  node->val = lock_free;
+  sema_expr(&node->base);
+  return &node->base;
+}
+
 static void sema_atomic_fetch(AtomicFetchExpr *node) {
   node->lhs = sema_value(node->lhs);
   node->rhs = sema_value(node->rhs);

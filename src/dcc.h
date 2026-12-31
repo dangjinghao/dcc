@@ -926,6 +926,7 @@ Expr *sema_value(Expr *node);
 Expr *integer_promotion(Expr *node);
 Expr *sema_unary_plus(Expr *node);
 Expr *sema_assign_convert(Type *dst, Expr *expr);
+Expr *sema_atomic_is_lock_free(Expr *arg, Token *tok);
 
 //
 /// parser.c

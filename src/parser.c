@@ -3453,6 +3453,14 @@ static Expr *generic_selection(Parser *p) {
   return ret;
 }
 
+static Expr *parse_atomic_is_lock_free(Parser *p, Token *tok) {
+  advance(p);
+  expect(p, TK_LPAREN);
+  Expr *arg = assign(p);
+  expect(p, TK_RPAREN);
+  return sema_atomic_is_lock_free(arg, tok);
+}
+
 static Expr *parse_atomic_fetch(Parser *p, Token *tok, BinaryOp op) {
   AtomicFetchExpr *node = new_atomic_fetch_expr(tok);
   node->base.binary_op = op;
@@ -3704,6 +3712,9 @@ static Expr *primary(Parser *p) {
 
   if (token_equal(tok, "__builtin_atomic_exchange"))
     return parse_atomic_exchange(p, tok);
+
+  if (token_equal(tok, "__builtin_atomic_is_lock_free"))
+    return parse_atomic_is_lock_free(p, tok);
 
   if (token_equal(tok, "__builtin_atomic_load"))
     return parse_atomic_load(p, tok);
