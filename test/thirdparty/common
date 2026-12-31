@@ -14,16 +14,63 @@ dcc="${dcc:-$PROJECT_ROOT/build/dcc}"
 make="make -j$(nproc)"
 rm="rm -f"
 
-repo_name=$(basename -s .git $repo)
-
-if [ ! -d "$COMMON_DIR/$repo_name" ]; then
-    echo "Cloning $repo..."
-    git clone "$repo" "$COMMON_DIR/$repo_name"
-fi
-
-cd "$COMMON_DIR/$repo_name"
+repo_name=$(basename -s .git "$repo")
 
 function git_checkout() {
-    git restore . && git clean -fd
-    git checkout "$1"
+    local version="${1:-}"
+    local target_dir="$COMMON_DIR/$repo_name"
+    local ref refspec commit head top
+
+    if [[ "$version" =~ ^[0-9a-fA-F]{40}$ ]]; then
+        ref="$version"
+        refspec="$version"
+    elif git check-ref-format "refs/tags/$version"; then
+        ref="refs/tags/$version"
+        refspec="$ref:$ref"
+    else
+        echo "error: $repo_name: invalid version '$version'" >&2
+        exit 1
+    fi
+
+    if [ -L "$target_dir" ]; then
+        echo "error: $repo_name: '$target_dir' is a symlink ($version)" >&2
+        exit 1
+    elif [ -e "$target_dir" ]; then
+        [ -d "$target_dir" ] && [ -e "$target_dir/.git" ] || {
+            echo "error: $repo_name: '$target_dir' is not a git repository ($version)" >&2
+            exit 1
+        }
+    else
+        git init -q "$target_dir"
+        git -C "$target_dir" remote add origin "$repo"
+    fi
+    cd "$target_dir"
+    top=$(git rev-parse --show-toplevel 2>/dev/null) || top=
+    [ "$top" = "$(pwd -P)" ] || {
+        echo "error: $repo_name: '$target_dir' is not the repository top ($version)" >&2
+        exit 1
+    }
+
+    # Resolve the commit before cleaning so a bad ref leaves the existing tree intact.
+    if ! commit=$(git rev-parse --quiet --verify "$ref^{commit}"); then
+        # Fetch the explicit tag ref so the requested tag is available locally.
+        git fetch --no-tags --depth=1 "$repo" "$refspec" || {
+            echo "error: $repo_name: failed to fetch $version from $repo" >&2
+            exit 1
+        }
+        commit=$(git rev-parse --quiet --verify "$ref^{commit}") || {
+            echo "error: $repo_name: failed to resolve $version from $repo" >&2
+            exit 1
+        }
+    fi
+
+    if git rev-parse --quiet --verify "HEAD^{commit}" >/dev/null; then
+        git restore . && git clean -fd
+    fi
+    git checkout --detach "$commit"
+    head=$(git rev-parse --verify "HEAD^{commit}")
+    [ "$head" = "$commit" ] || {
+        echo "error: $repo_name: checkout of $version did not match $commit" >&2
+        exit 1
+    }
 }

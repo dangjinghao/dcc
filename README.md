@@ -55,4 +55,4 @@ On x86-64 Linux, loads and stores of `_Atomic(long double)` use the system `liba
 
 ## Reference
 
-- [chibicc](https://github.com/rui314/chibicc)
+- [rui314/chibicc](https://github.com/rui314/chibicc)
