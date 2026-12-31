@@ -40,17 +40,20 @@ static bool add_class(ABIClassification *result, int offset, ABIClass cls) {
 }
 
 static bool classify(Type *ty, int offset, ABIClassification *result) {
-  ty = unwrap_atomic(ty);
-  if (!ty || ty->kind == TY_VOID)
+  if (!ty)
     return true;
 
-  if (is_integer(ty) || ty->kind == TY_PTR)
+  TypeKind kind = type_kind(ty);
+  if (kind == TY_VOID)
+    return true;
+
+  if (is_integer(ty) || kind == TY_PTR)
     return add_class(result, offset, ABI_INTEGER);
 
-  if (ty->kind == TY_FLOAT || ty->kind == TY_DOUBLE)
+  if (kind == TY_FLOAT || kind == TY_DOUBLE)
     return add_class(result, offset, ABI_SSE);
 
-  if (ty->kind == TY_LDOUBLE) {
+  if (kind == TY_LDOUBLE) {
     // x87 80-bit long double: X87/X87UP, passed in memory (no arg registers).
     // Ref: Clang 19.1.7 X86_64ABIInfo::classify, LongDouble case.
     if (offset != 0)
@@ -60,7 +63,7 @@ static bool classify(Type *ty, int offset, ABIClassification *result) {
     return result->lo != ABI_MEMORY && result->hi != ABI_MEMORY;
   }
 
-  if (ty->kind == TY_ARRAY) {
+  if (kind == TY_ARRAY) {
     int size = type_size(ty);
     if (size < 0 || size > 16)
       return false;
@@ -82,7 +85,7 @@ static bool classify(Type *ty, int offset, ABIClassification *result) {
     return true;
   }
 
-  if (ty->kind == TY_STRUCT || ty->kind == TY_UNION) {
+  if (kind == TY_STRUCT || kind == TY_UNION) {
     if (!ty->record)
       return false;
     int size = type_size(ty);

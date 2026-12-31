@@ -553,15 +553,16 @@ static bool is_completable_array_type(Type *ty) {
   if (ty->kind != TY_ARRAY || ty->array.len >= 0)
     return false;
   for (;;) {
-    Type *elem = unwrap_atomic(ty->array.elem);
-    if (elem->kind == TY_ARRAY) {
+    Type *elem = ty->array.elem;
+    TypeKind elem_kind = type_kind(elem);
+    if (elem_kind == TY_ARRAY) {
       if (elem->array.len < 0)
         return false;
       ty = elem;
       continue;
     }
-    return elem->kind != TY_FUNC && elem->kind != TY_VLA &&
-           elem->kind != TY_VOID && !is_incomplete_type(elem);
+    return elem_kind != TY_FUNC && elem_kind != TY_VLA &&
+           elem_kind != TY_VOID && !is_incomplete_type(elem);
   }
 }
 
@@ -1493,7 +1494,7 @@ static Stmt *declaration(Parser *p, Type *basety, VarAttr *attr,
     // variables
     if (attr)
       reject_noreturn(attr->noreturn_tok);
-    if (unwrap_atomic(ty)->kind == TY_VOID)
+    if (type_kind(ty) == TY_VOID)
       error_tok(peek(p), "variable declared void");
 
     if (attr && attr->is_inline)
@@ -1567,7 +1568,7 @@ static Stmt *declaration(Parser *p, Type *basety, VarAttr *attr,
 
     if (type_size(var->ty) < 0)
       error_tok(decl.name, "variable has incomplete type");
-    if (unwrap_atomic(var->ty)->kind == TY_VOID)
+    if (type_kind(var->ty) == TY_VOID)
       error_tok(decl.name, "variable declared void");
   }
 
@@ -2275,7 +2276,7 @@ static Stmt *stmt(Parser *p) {
       warn_tok(tok, "function declared '_Noreturn' should not return");
     Type *ty = p->fn->obj->ty->func.ret;
     if (consume(p, TK_SEMICOLON)) {
-      if (unwrap_atomic(ty)->kind != TY_VOID)
+      if (type_kind(ty) != TY_VOID)
         error_tok(tok, "return with no value in non-void function");
       return &node->base;
     }
@@ -2283,8 +2284,9 @@ static Stmt *stmt(Parser *p) {
     Expr *exp = expr(p);
     expect(p, TK_SEMICOLON);
     exp = sema_value(exp);
-    if (unwrap_atomic(ty)->kind == TY_VOID) {
-      if (unwrap_atomic(exp->ty)->kind != TY_VOID)
+    if (type_kind(ty) == TY_VOID) {
+      // sema_value already unqualified the value; an atomic type is non-void.
+      if (exp->ty->kind != TY_VOID)
         error_tok(tok, "return with a value in void function");
     } else {
       exp = sema_assign_convert(ty, exp);
@@ -2861,9 +2863,11 @@ static bool is_flexible_member_ref(Expr *node) {
   MemberExpr *member = as_member_expr(node);
   if (!member->member || member->member->next)
     return false;
-  Type *base = member->lhs ? unwrap_atomic(member->lhs->ty) : NULL;
-  return base && base->kind == TY_STRUCT && base->record->is_flexible &&
-         unwrap_atomic(member->member->ty)->kind == TY_ARRAY;
+  if (!member->lhs || !member->lhs->ty ||
+      type_kind(member->lhs->ty) != TY_STRUCT)
+    return false;
+  return member->lhs->ty->record->is_flexible &&
+         type_kind(member->member->ty) == TY_ARRAY;
 }
 
 static Expr *size_or_align_of_node(Expr *node, bool is_sizeof, Token *tok) {
@@ -2985,10 +2989,11 @@ static Expr *parse_prefix(Parser *p, bool allow_cast) {
 }
 
 static void check_complete_member(Token *tok, Type *ty) {
-  while (ty->kind == TY_ARRAY)
-    ty = ty->array.elem;
-  ty = unwrap_atomic(ty);
-  if ((is_agg_type(ty) && ty->record->state != TAG_COMPLETE) ||
+  while (type_kind(ty) == TY_ARRAY)
+    ty = type_base(ty);
+  TypeKind kind = type_kind(ty);
+  if (((kind == TY_STRUCT || kind == TY_UNION) &&
+       ty->record->state != TAG_COMPLETE) ||
       is_incomplete_enum_type(ty))
     error_tok(tok, "field has incomplete type");
 }
@@ -3462,12 +3467,13 @@ static Expr *parse_postfix(Parser *p, Expr *node, Token *tok) {
 static Expr *funcall(Parser *p, Expr *fn) {
   fn = sema_value(fn);
 
-  Type *fn_ty = unwrap_atomic(fn->ty);
-  assert(fn_ty->kind != TY_FUNC);
-  if (fn_ty->kind != TY_PTR || fn_ty->ptr.base->kind != TY_FUNC)
+  assert(type_kind(fn->ty) != TY_FUNC);
+  if (!is_pointer_type(fn->ty))
     error_tok(fn->tok, "not a function");
 
-  Type *ty = fn_ty->ptr.base;
+  Type *ty = type_base(fn->ty);
+  if (type_kind(ty) != TY_FUNC)
+    error_tok(fn->tok, "not a function");
 
   ExprArray args = {};
 

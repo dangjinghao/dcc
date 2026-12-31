@@ -66,7 +66,7 @@ static LLVMValueRef libatomic_fn(const char *name) {
 }
 
 static bool is_atomic_ldouble(Type *ty) {
-  return is_atomic_type(ty) && unwrap_atomic(ty)->kind == TY_LDOUBLE;
+  return is_atomic_type(ty) && type_kind(ty) == TY_LDOUBLE;
 }
 
 static LLVMValueRef atomic_ldouble_tmp(char *name) {
@@ -327,7 +327,6 @@ static LLVMValueRef gen_expr_va_arg(VaArgExpr *node) {
 
 // Returns true if the struct type has any bitfield member.
 static bool is_struct_bitfield(Type *ty) {
-  ty = unwrap_atomic(ty);
   for (Member *m = ty->record->members; m; m = m->next)
     if (m->is_bitfield)
       return true;
@@ -344,10 +343,12 @@ static int llvm_repr_align(Type *ty);
 // record or a member, or a member whose LLVM representation has a different
 // alignment than the C member layout.
 static bool record_uses_custom_storage(Type *ty) {
-  ty = unwrap_atomic(ty);
-  if (!ty || (ty->kind != TY_STRUCT && ty->kind != TY_UNION))
+  if (!ty)
     return false;
-  if (ty->kind == TY_UNION)
+  TypeKind kind = type_kind(ty);
+  if (kind != TY_STRUCT && kind != TY_UNION)
+    return false;
+  if (kind == TY_UNION)
     return true;
   Record *record = ty->record;
   if (record->is_packed || is_struct_bitfield(ty))
@@ -385,12 +386,12 @@ static int llvm_repr_align(Type *ty) {
 }
 
 static bool contains_custom_storage(Type *ty) {
-  ty = unwrap_atomic(ty);
   if (!ty)
     return false;
-  if (ty->kind == TY_ARRAY)
+  TypeKind kind = type_kind(ty);
+  if (kind == TY_ARRAY)
     return contains_custom_storage(ty->array.elem);
-  if (ty->kind == TY_STRUCT || ty->kind == TY_UNION) {
+  if (kind == TY_STRUCT || kind == TY_UNION) {
     if (record_uses_custom_storage(ty))
       return true;
     for (Member *m = ty->record->members; m; m = m->next) {
@@ -402,7 +403,6 @@ static bool contains_custom_storage(Type *ty) {
 }
 
 static int eightbyte_data_bits(Type *ty, int start_offset) {
-  ty = unwrap_atomic(ty);
   int end_offset = start_offset;
   for (Member *m = ty->record->members; m; m = m->next) {
     int begin = m->offset < start_offset ? start_offset : m->offset;
@@ -420,10 +420,10 @@ static int eightbyte_data_bits(Type *ty, int start_offset) {
 
 static void sse_eightbyte_scan(Type *ty, int offset, int start_offset,
                                unsigned *float_lane_mask, bool *has_double) {
-  ty = unwrap_atomic(ty);
   if (!ty)
     return;
-  if (ty->kind == TY_ARRAY) {
+  TypeKind kind = type_kind(ty);
+  if (kind == TY_ARRAY) {
     int elem_size = type_size(ty->array.elem);
     if (elem_size <= 0 || ty->array.len <= 0)
       return;
@@ -432,7 +432,7 @@ static void sse_eightbyte_scan(Type *ty, int offset, int start_offset,
                          float_lane_mask, has_double);
     return;
   }
-  if (ty->kind == TY_STRUCT || ty->kind == TY_UNION) {
+  if (kind == TY_STRUCT || kind == TY_UNION) {
     if (!ty->record)
       return;
     for (Member *m = ty->record->members; m; m = m->next) {
@@ -450,12 +450,12 @@ static void sse_eightbyte_scan(Type *ty, int offset, int start_offset,
   int end = offset + size < start_offset + 8 ? offset + size : start_offset + 8;
   if (begin >= end)
     return;
-  if (ty->kind == TY_FLOAT) {
+  if (kind == TY_FLOAT) {
     if (offset == start_offset)
       *float_lane_mask |= 1u;
     if (offset == start_offset + 4)
       *float_lane_mask |= 2u;
-  } else if (ty->kind == TY_DOUBLE || ty->kind == TY_LDOUBLE) {
+  } else if (kind == TY_DOUBLE || kind == TY_LDOUBLE) {
     *has_double = true;
   }
 }
@@ -463,8 +463,7 @@ static void sse_eightbyte_scan(Type *ty, int offset, int start_offset,
 static LLVMTypeRef sse_eightbyte_type(Type *ty, int start_offset) {
   unsigned float_lane_mask = 0;
   bool has_double = false;
-  sse_eightbyte_scan(unwrap_atomic(ty), 0, start_offset, &float_lane_mask,
-                     &has_double);
+  sse_eightbyte_scan(ty, 0, start_offset, &float_lane_mask, &has_double);
   if (float_lane_mask == 3)
     return LLVMVectorType(LLVMFloatTypeInContext(C), 2);
   if (float_lane_mask == 1 && !has_double)
@@ -790,8 +789,7 @@ static void write_x86_fp80(void *dst, long double val) {
 
 // Build floating constants without rounding x86_fp80 through double.
 static LLVMValueRef llvm_const_float(long double val, Type *ty) {
-  ty = unwrap_atomic(ty);
-  if (ty->kind == TY_LDOUBLE) {
+  if (type_kind(ty) == TY_LDOUBLE) {
     uint64_t words[2];
     write_x86_fp80(words, val);
     LLVMValueRef bits =
@@ -816,14 +814,14 @@ static uint64_t bitfield_mask(int width) {
 }
 
 static void write_float_buf(char *buf, long double val, Type *ty) {
-  ty = unwrap_atomic(ty);
-  if (ty->kind == TY_FLOAT) {
+  TypeKind kind = type_kind(ty);
+  if (kind == TY_FLOAT) {
     float v = (float)val;
     memcpy(buf, &v, sizeof(v));
-  } else if (ty->kind == TY_DOUBLE) {
+  } else if (kind == TY_DOUBLE) {
     double v = (double)val;
     memcpy(buf, &v, sizeof(v));
-  } else if (ty->kind == TY_LDOUBLE) {
+  } else if (kind == TY_LDOUBLE) {
     write_x86_fp80(buf, val);
   } else {
     unreachable();
@@ -863,8 +861,8 @@ static void fill_bitfield_member(Member *m, Initializer *child, uint8_t *buf) {
 static void fill_init_buf(Type *ty, Initializer *init, uint8_t *buf) {
   if (!init)
     return;
-  ty = unwrap_atomic(ty);
-  if (ty->kind == TY_ARRAY) {
+  TypeKind kind = type_kind(ty);
+  if (kind == TY_ARRAY) {
     if (!init->children)
       return;
     int elem_size = type_size(ty->array.elem);
@@ -872,7 +870,7 @@ static void fill_init_buf(Type *ty, Initializer *init, uint8_t *buf) {
       fill_init_buf(ty->array.elem, init->children[i], buf + i * elem_size);
     return;
   }
-  if (ty->kind == TY_STRUCT) {
+  if (kind == TY_STRUCT) {
     if (!init->children)
       return;
     for (Member *m = ty->record->members; m; m = m->next) {
@@ -886,7 +884,7 @@ static void fill_init_buf(Type *ty, Initializer *init, uint8_t *buf) {
     }
     return;
   }
-  if (ty->kind == TY_UNION) {
+  if (kind == TY_UNION) {
     if (!init->mem || !init->children)
       return;
     Member *m = init->mem;
@@ -925,8 +923,7 @@ static LLVMValueRef gen_scalar_reloc_init(Type *ty, Initializer *init) {
   if (!base)
     return NULL;
 
-  Type *uty = unwrap_atomic(ty);
-  if (is_flonum(uty))
+  if (is_flonum(ty))
     return NULL;
   LLVMTypeRef llvm_ty = type_convert(ty);
 
@@ -940,7 +937,7 @@ static LLVMValueRef gen_scalar_reloc_init(Type *ty, Initializer *init) {
       hashmap_put(&block_labels, label->unique_label, bb);
     }
     LLVMValueRef block = LLVMBlockAddress(target_fn, bb);
-    return uty->kind == TY_PTR ? block : LLVMConstPtrToInt(block, llvm_ty);
+    return is_pointer_type(ty) ? block : LLVMConstPtrToInt(block, llvm_ty);
   }
 
   assert(base->kind == ND_VAR);
@@ -948,13 +945,13 @@ static LLVMValueRef gen_scalar_reloc_init(Type *ty, Initializer *init) {
   LLVMValueRef target_val = (LLVMValueRef)var->var->codegen_data;
   assert(target_val);
   LLVMValueRef i8_ptr = target_val;
-  if (uty->kind == TY_PTR || cv->addr.offset != 0) {
+  if (is_pointer_type(ty) || cv->addr.offset != 0) {
     LLVMValueRef byte_offset = LLVMConstInt(LLVMInt64TypeInContext(C),
                                             (uint64_t)cv->addr.offset, true);
     i8_ptr =
         LLVMConstGEP2(LLVMInt8TypeInContext(C), target_val, &byte_offset, 1);
   }
-  if (uty->kind == TY_PTR)
+  if (is_pointer_type(ty))
     return LLVMConstBitCast(i8_ptr, llvm_ty);
   return LLVMConstPtrToInt(i8_ptr, llvm_ty);
 }
@@ -974,8 +971,8 @@ static void collect_relocs_rec(Type *ty, Initializer *init, int base_offset,
                                RelocArray *relocs) {
   if (!init)
     return;
-  ty = unwrap_atomic(ty);
-  if (ty->kind == TY_ARRAY) {
+  TypeKind kind = type_kind(ty);
+  if (kind == TY_ARRAY) {
     if (!init->children)
       return;
     int elem_size = type_size(ty->array.elem);
@@ -984,7 +981,7 @@ static void collect_relocs_rec(Type *ty, Initializer *init, int base_offset,
                          base_offset + i * elem_size, relocs);
     return;
   }
-  if (ty->kind == TY_STRUCT) {
+  if (kind == TY_STRUCT) {
     if (!init->children)
       return;
     for (Member *m = ty->record->members; m; m = m->next) {
@@ -995,7 +992,7 @@ static void collect_relocs_rec(Type *ty, Initializer *init, int base_offset,
     }
     return;
   }
-  if (ty->kind == TY_UNION) {
+  if (kind == TY_UNION) {
     if (!init->mem || !init->children)
       return;
     Member *m = init->mem;
@@ -1066,20 +1063,20 @@ static LLVMValueRef init_storage_global(Type *ty, Initializer *init) {
 static LLVMValueRef init_global_data(Type *ty, Initializer *init) {
   LLVMTypeRef llvm_ty = type_convert(ty);
   LLVMValueRef init_val;
-  Type *uty = unwrap_atomic(ty);
-  if (uty->kind == TY_ARRAY) {
-    LLVMValueRef *cv_array = calloc(uty->array.len, sizeof(LLVMValueRef));
-    for (int i = 0; i < uty->array.len; i++) {
-      cv_array[i] = init_global_data(uty->array.elem, init->children[i]);
+  TypeKind kind = type_kind(ty);
+  if (kind == TY_ARRAY) {
+    LLVMValueRef *cv_array = calloc(ty->array.len, sizeof(LLVMValueRef));
+    for (int i = 0; i < ty->array.len; i++) {
+      cv_array[i] = init_global_data(ty->array.elem, init->children[i]);
     }
-    init_val = LLVMConstArray2(type_convert(uty->array.elem), cv_array,
-                               uty->array.len);
+    init_val =
+        LLVMConstArray2(type_convert(ty->array.elem), cv_array, ty->array.len);
     free(cv_array);
-  } else if (uty->kind == TY_STRUCT) {
-    if (record_uses_custom_storage(uty)) {
-      init_val = init_storage_global(uty, init);
+  } else if (kind == TY_STRUCT) {
+    if (record_uses_custom_storage(ty)) {
+      init_val = init_storage_global(ty, init);
     } else {
-      Member *members = uty->record->members;
+      Member *members = ty->record->members;
       size_t member_count = next_iter_count(members);
       LLVMValueRef *cv_array = calloc(member_count, sizeof(LLVMValueRef));
       size_t cv_array_idx = 0;
@@ -1090,19 +1087,19 @@ static LLVMValueRef init_global_data(Type *ty, Initializer *init) {
       init_val = LLVMConstNamedStruct(type_convert(ty), cv_array, member_count);
       free(cv_array);
     }
-  } else if (uty->kind == TY_UNION) {
-    init_val = init_storage_global(uty, init);
+  } else if (kind == TY_UNION) {
+    init_val = init_storage_global(ty, init);
   } else if (!init->value) {
     init_val = LLVMConstNull(llvm_ty);
   } else {
     ConstValue *v = init->value;
-    if (is_flonum(uty)) {
-      init_val = llvm_const_float(v->floating, uty);
+    if (is_flonum(ty)) {
+      init_val = llvm_const_float(v->floating, ty);
     } else if (v->kind == CONST_ADDR) {
       Expr *base = v->addr.base;
       int64_t offset = v->addr.offset;
       if (!base) {
-        if (uty->kind == TY_PTR) {
+        if (kind == TY_PTR) {
           if (offset == 0) {
             init_val = LLVMConstNull(llvm_ty);
           } else {
@@ -1117,7 +1114,7 @@ static LLVMValueRef init_global_data(Type *ty, Initializer *init) {
         init_val = gen_scalar_reloc_init(ty, init);
       }
     } else if (v->kind == CONST_INT) {
-      if (uty->kind == TY_PTR) {
+      if (kind == TY_PTR) {
         if (v->integer == 0) {
           init_val = LLVMConstNull(llvm_ty);
         } else {
@@ -1129,7 +1126,7 @@ static LLVMValueRef init_global_data(Type *ty, Initializer *init) {
         init_val = LLVMConstInt(llvm_ty, v->integer, !is_unsigned(ty));
       }
     } else {
-      init_val = llvm_const_float(v->floating, uty);
+      init_val = llvm_const_float(v->floating, ty);
     }
   }
   return init_val;
@@ -1202,8 +1199,7 @@ static void llvm_vla_restore(VlaScope *vla) {
 enum { I8, I16, I32, I64, U8, U16, U32, U64, F32, F64, F80, PTR };
 
 static int get_type_id(Type *ty) {
-  ty = unwrap_atomic(ty);
-  switch (ty->kind) {
+  switch (type_kind(ty)) {
   case TY_BOOL:
     return I8;
   case TY_CHAR:
@@ -1425,10 +1421,11 @@ static int cast_table[12][12] = {
 };
 
 static LLVMValueRef cast(LLVMValueRef v, Type *from, Type *to, Token *tok) {
-  if (unwrap_atomic(to)->kind == TY_VOID || is_agg_type(to)) {
+  TypeKind to_kind = type_kind(to);
+  if (to_kind == TY_VOID || is_agg_type(to)) {
     return v;
   }
-  if (unwrap_atomic(to)->kind == TY_BOOL) {
+  if (to_kind == TY_BOOL) {
     // special case: (bool)x -> (char)!!x
     v = cmp_nz(v);
     return LLVMBuildCast(B, LLVMZExt, v, type_convert(to), "cast_bool");
@@ -1460,16 +1457,15 @@ static LLVMValueRef gen_ptr_index(Expr *idx) {
 // Return a pointer's element stride in bytes. VLA sizes are read from the
 // runtime size slot created by the parser.
 static LLVMValueRef gen_ptr_elem_size(Type *base) {
-  base = unwrap_atomic(base);
-  if (base->kind == TY_VLA)
+  if (type_kind(base) == TY_VLA)
     return load(base->vla.size->ty, (LLVMValueRef)base->vla.size->codegen_data);
   return LLVMConstInt(LLVMInt64TypeInContext(C), type_size(base), false);
 }
 
 // GNU void* and function pointer arithmetic steps by bytes via i8 GEPs.
 static LLVMTypeRef ptr_gep_elem_type(Type *base) {
-  base = unwrap_atomic(base);
-  if (base->kind == TY_VOID || base->kind == TY_FUNC)
+  TypeKind kind = type_kind(base);
+  if (kind == TY_VOID || kind == TY_FUNC)
     return LLVMInt8TypeInContext(C);
   return type_convert(base);
 }
@@ -1560,8 +1556,8 @@ static LLVMValueRef gen_addr(Expr *node) {
   case ND_VAR: {
     VarExpr *var = as_var_expr(node);
     // the variable ptr has been stored in codegen_data
-    Type *ty = unwrap_atomic(node->ty);
-    if (ty->kind == TY_VLA)
+    Type *ty = node->ty;
+    if (type_kind(ty) == TY_VLA)
       // VLA objects store their actual base address in a pointer slot.
       return load(pointer_to(ty->vla.elem),
                   (LLVMValueRef)var->var->codegen_data);
@@ -1576,8 +1572,8 @@ static LLVMValueRef gen_addr(Expr *node) {
   case ND_MEMBER: {
     MemberExpr *member = as_member_expr(node);
     LLVMValueRef ptr = gen_addr(member->lhs);
-    Type *lhs_ty = unwrap_atomic(member->lhs->ty);
-    if (lhs_ty->kind == TY_UNION) {
+    Type *lhs_ty = member->lhs->ty;
+    if (type_kind(lhs_ty) == TY_UNION) {
       // union type doesn't need gep
       return ptr;
     }
@@ -1694,12 +1690,9 @@ static int pointer_align(Expr *node, int natural) {
          binary->base.binary_op == BO_SUB) &&
         is_pointer_type(binary->base.ty)) {
       int base = pointer_align(binary->lhs, natural);
-      Type *ptr_ty = unwrap_atomic(binary->base.ty);
-      if (ptr_ty->kind == TY_PTR) {
-        int elem_size = type_size(ptr_ty->ptr.base);
-        if (elem_size > 0)
-          base = align_gcd(base, elem_size);
-      }
+      int elem_size = type_size(type_base(binary->base.ty));
+      if (elem_size > 0)
+        base = align_gcd(base, elem_size);
       return base;
     }
     break;
@@ -1721,8 +1714,8 @@ static int lvalue_align(Expr *node) {
     return obj_align(as_var_expr(node)->var);
   case ND_MEMBER: {
     MemberExpr *member = as_member_expr(node);
-    Type *lhs_ty = unwrap_atomic(member->lhs->ty);
-    int offset = lhs_ty->kind == TY_UNION ? 0 : member->member->offset;
+    Type *lhs_ty = member->lhs->ty;
+    int offset = type_kind(lhs_ty) == TY_UNION ? 0 : member->member->offset;
     int align = align_gcd(lvalue_align(member->lhs), offset);
     int type_al = type_align(member->member->ty);
     return type_al > 0 ? MIN(align, type_al) : align;
@@ -1786,7 +1779,7 @@ static LLVMValueRef load_aligned(Type *pointee_ty, LLVMValueRef ptr,
   LLVMSetAlignment(load_v, align);
   if (is_atomic_type(pointee_ty))
     LLVMSetOrdering(load_v, LLVMAtomicOrderingSequentiallyConsistent);
-  if (unwrap_atomic(pointee_ty)->quals & QUAL_VOLATILE)
+  if (type_quals(pointee_ty) & QUAL_VOLATILE)
     LLVMSetVolatile(load_v, true);
   return load_v;
 }
@@ -1824,7 +1817,7 @@ static void store_aligned(Type *ty, LLVMValueRef ptr, LLVMValueRef v,
   LLVMSetAlignment(store_v, align);
   if (is_atomic_type(ty))
     LLVMSetOrdering(store_v, LLVMAtomicOrderingSequentiallyConsistent);
-  if (unwrap_atomic(ty)->quals & QUAL_VOLATILE)
+  if (type_quals(ty) & QUAL_VOLATILE)
     LLVMSetVolatile(store_v, true);
 }
 
@@ -1889,21 +1882,17 @@ static LLVMValueRef logic_short_circuit(BinaryExpr *node, bool is_and) {
 }
 
 static LLVMValueRef build_bitcast_to_integer_type(Type *ty, LLVMValueRef v) {
-  ty = unwrap_atomic(ty);
-  if (is_flonum(ty)) {
-    if (ty->kind == TY_FLOAT) {
-      return LLVMBuildBitCast(B, v, type_convert(ty_int), "bitcast_float_int");
-    }
-    if (ty->kind == TY_DOUBLE) {
-      return LLVMBuildBitCast(B, v, type_convert(ty_long),
-                              "bitcast_double_long");
-    }
+  TypeKind kind = type_kind(ty);
+  if (kind == TY_FLOAT) {
+    return LLVMBuildBitCast(B, v, type_convert(ty_int), "bitcast_float_int");
+  }
+  if (kind == TY_DOUBLE) {
+    return LLVMBuildBitCast(B, v, type_convert(ty_long), "bitcast_double_long");
   }
   return v;
 }
 
 static LLVMValueRef build_bitcast_from_integer_type(Type *ty, LLVMValueRef v) {
-  ty = unwrap_atomic(ty);
   if (is_flonum(ty))
     return LLVMBuildBitCast(B, v, type_convert(ty), "bitcast_int_float");
   return v;
@@ -1987,7 +1976,7 @@ static LLVMValueRef build_sa_atomic_rmw(CompoundAssignExpr *node,
   LLVMValueRef cas_result = LLVMBuildAtomicCmpXchg(
       B, ptr, old_bits, new_bits, LLVMAtomicOrderingSequentiallyConsistent,
       LLVMAtomicOrderingSequentiallyConsistent, false);
-  if (unwrap_atomic(bin->lhs->ty)->quals & QUAL_VOLATILE)
+  if (type_quals(bin->lhs->ty) & QUAL_VOLATILE)
     LLVMSetVolatile(cas_result, true);
   LLVMValueRef cond =
       LLVMBuildExtractValue(B, cas_result, 1, "armw_cas_result");
@@ -2028,10 +2017,9 @@ static LLVMValueRef gen_expr_post_inc_dec(UnaryExpr *node, bool is_inc) {
   LLVMValueRef ptr = gen_addr(node->lhs);
   int align = lvalue_align(node->lhs);
   Type *lhs_ty = node->lhs->ty;
-  Type *base_ty = unwrap_atomic(lhs_ty);
 
-  if (base_ty->kind == TY_PTR) {
-    Type *pointee = base_ty->ptr.base;
+  if (is_pointer_type(lhs_ty)) {
+    Type *pointee = type_base(lhs_ty);
     if (is_atomic_type(lhs_ty)) {
       int64_t step = is_inc ? type_size(pointee) : -type_size(pointee);
       LLVMValueRef delta =
@@ -2228,7 +2216,7 @@ static LLVMValueRef gen_expr_funcall(FuncallExpr *node) {
 
 static LLVMValueRef gen_expr_ptr_add(BinaryExpr *node) {
   Type *lbase = type_base(node->lhs->ty);
-  if (unwrap_atomic(lbase)->kind == TY_VLA) {
+  if (type_kind(lbase) == TY_VLA) {
     LLVMValueRef ptr = gen_expr(node->lhs);
     LLVMValueRef idx = gen_ptr_index(node->rhs);
     LLVMValueRef step = gen_ptr_elem_size(lbase);
@@ -2258,7 +2246,7 @@ static LLVMValueRef gen_expr_ptr_sub(BinaryExpr *node) {
   if (!is_pointer_type(node->base.ty))
     return gen_expr_ptr_diff(node);
   Type *lbase = type_base(node->lhs->ty);
-  if (unwrap_atomic(lbase)->kind == TY_VLA) {
+  if (type_kind(lbase) == TY_VLA) {
     LLVMValueRef ptr = gen_expr(node->lhs);
     LLVMValueRef idx = gen_ptr_index(node->rhs);
     LLVMValueRef step = gen_ptr_elem_size(lbase);
@@ -2296,7 +2284,7 @@ static LLVMValueRef gen_expr_cmp(BinaryExpr *node) {
   int iop = 0;
   // Pointers compare as unsigned addresses even though is_unsigned(pointer)
   // is false; equality uses the plain direct icmp below.
-  bool lhs_is_pointer = unwrap_atomic(node->lhs->ty)->kind == TY_PTR;
+  bool lhs_is_pointer = is_pointer_type(node->lhs->ty);
   switch (node->base.binary_op) {
   case BO_EQ:
     fop = LLVMRealOEQ;
@@ -2352,7 +2340,7 @@ static LLVMValueRef gen_expr_sa_ptr(CompoundAssignExpr *node,
     LLVMValueRef old =
         LLVMBuildAtomicRMW(B, LLVMAtomicRMWBinOpAdd, ptr, delta,
                            LLVMAtomicOrderingSequentiallyConsistent, false);
-    if (unwrap_atomic(bin->lhs->ty)->quals & QUAL_VOLATILE)
+    if (type_quals(bin->lhs->ty) & QUAL_VOLATILE)
       LLVMSetVolatile(old, true);
     LLVMValueRef new_int = LLVMBuildAdd(B, old, delta, "sa_atomic_ptr_new");
     return LLVMBuildIntToPtr(B, new_int, LLVMPointerTypeInContext(C, 0),
@@ -2362,7 +2350,7 @@ static LLVMValueRef gen_expr_sa_ptr(CompoundAssignExpr *node,
   int align = lvalue_align(bin->lhs);
   LLVMValueRef old = load_aligned(lhs_ty, ptr, align);
   LLVMValueRef new_ptr;
-  if (unwrap_atomic(pointee)->kind == TY_VLA) {
+  if (type_kind(pointee) == TY_VLA) {
     LLVMValueRef step = gen_ptr_elem_size(pointee);
     LLVMValueRef bytes = LLVMBuildMul(B, idx, step, "sa_vla_bytes");
     if (sub)
@@ -2404,7 +2392,7 @@ static LLVMValueRef gen_expr_sa(CompoundAssignExpr *node) {
     MemberExpr *member = as_member_expr(bin->lhs);
     if (member->member->is_bitfield) {
       Member *mem = member->member;
-      bool is_vol = unwrap_atomic(lhs_ty)->quals & QUAL_VOLATILE;
+      bool is_vol = type_quals(lhs_ty) & QUAL_VOLATILE;
       LLVMValueRef unit = bf_load_unit(mem, ptr, is_vol, align);
       LLVMValueRef old =
           cast(bf_extract(mem, unit), lhs_ty, compute_ty, bin->base.tok);
@@ -2442,7 +2430,7 @@ static LLVMValueRef gen_expr_sa(CompoundAssignExpr *node) {
       }
       LLVMValueRef old = LLVMBuildAtomicRMW(
           B, aop, ptr, rhs, LLVMAtomicOrderingSequentiallyConsistent, false);
-      if (unwrap_atomic(bin->lhs->ty)->quals & QUAL_VOLATILE)
+      if (type_quals(bin->lhs->ty) & QUAL_VOLATILE)
         LLVMSetVolatile(old, true);
       LLVMValueRef new_v =
           LLVMBuildBinOp(B, sa_op_code(node), old, rhs, "sa_atomic");
@@ -2483,23 +2471,23 @@ static LLVMValueRef gen_expr_neg(UnaryExpr *node) {
 
 static LLVMValueRef gen_expr_var(VarExpr *node) {
   Expr *self = &node->base;
-  Type *ty = unwrap_atomic(self->ty);
-  if (ty->kind == TY_FUNC || ty->kind == TY_ARRAY || ty->kind == TY_VLA)
+  TypeKind kind = type_kind(self->ty);
+  if (kind == TY_FUNC || kind == TY_ARRAY || kind == TY_VLA)
     return gen_addr(self);
   return load_aligned(self->ty, gen_addr(self), lvalue_align(self));
 }
 
 static LLVMValueRef gen_expr_deref(UnaryExpr *node) {
-  Type *ty = unwrap_atomic(node->base.ty);
-  if (ty->kind == TY_FUNC || ty->kind == TY_ARRAY || ty->kind == TY_VLA)
+  TypeKind kind = type_kind(node->base.ty);
+  if (kind == TY_FUNC || kind == TY_ARRAY || kind == TY_VLA)
     return gen_expr(node->lhs);
   return load_aligned(node->base.ty, gen_expr(node->lhs),
                       lvalue_align(&node->base));
 }
 
 static LLVMValueRef gen_expr_member(MemberExpr *node) {
-  Type *ty = unwrap_atomic(node->base.ty);
-  if (ty->kind == TY_FUNC || ty->kind == TY_ARRAY || ty->kind == TY_VLA)
+  TypeKind kind = type_kind(node->base.ty);
+  if (kind == TY_FUNC || kind == TY_ARRAY || kind == TY_VLA)
     return gen_addr(&node->base);
   LLVMValueRef ptr = gen_addr(&node->base);
   int align = lvalue_align(&node->base);
@@ -2580,14 +2568,12 @@ static LLVMAtomicOrdering atomic_llvm_ordering(int order) {
 }
 
 static bool atomic_is_volatile(Type *pointee) {
-  return ((pointee->quals | unwrap_atomic(pointee)->quals) & QUAL_VOLATILE) !=
-         0;
+  return (type_quals(pointee) & QUAL_VOLATILE) != 0;
 }
 
 static LLVMValueRef gen_expr_cas(CasExpr *node) {
   Type *target = type_base(node->cas_addr->ty);
-  Type *storage = unwrap_atomic(target);
-  if (storage->kind == TY_LDOUBLE)
+  if (type_kind(target) == TY_LDOUBLE)
     error_tok(node->base.tok,
               "unsupported atomic long double compare-and-swap");
   LLVMValueRef ptr = gen_expr(node->cas_addr);
@@ -2605,7 +2591,7 @@ static LLVMValueRef gen_expr_cas(CasExpr *node) {
       dynamic ? LLVMAtomicOrderingSequentiallyConsistent
               : atomic_llvm_ordering(fail_order);
   LLVMValueRef old_bits = build_bitcast_to_integer_type(old_storage, old_val);
-  LLVMValueRef new_bits = build_bitcast_to_integer_type(storage, new_val);
+  LLVMValueRef new_bits = build_bitcast_to_integer_type(target, new_val);
   LLVMValueRef result = LLVMBuildAtomicCmpXchg(
       B, ptr, old_bits, new_bits, success_ordering, fail_ordering, false);
   LLVMSetWeak(result, node->is_weak);
@@ -2632,12 +2618,11 @@ static LLVMValueRef gen_expr_cas(CasExpr *node) {
 static LLVMValueRef gen_expr_atomic_load(AtomicLoadExpr *node) {
   LLVMValueRef ptr = gen_expr(node->lhs);
   Type *pointee = type_base(node->lhs->ty);
-  Type *storage = unwrap_atomic(pointee);
   int order = eval_atomic_order(&node->order);
-  if (storage->kind == TY_LDOUBLE)
-    return load_atomic_ldouble(storage, ptr, order);
-  LLVMValueRef v = LLVMBuildLoad2(B, type_convert(storage), ptr, "atomic_load");
-  LLVMSetAlignment(v, type_align(storage));
+  if (type_kind(pointee) == TY_LDOUBLE)
+    return load_atomic_ldouble(pointee, ptr, order);
+  LLVMValueRef v = LLVMBuildLoad2(B, type_convert(pointee), ptr, "atomic_load");
+  LLVMSetAlignment(v, type_align(pointee));
   LLVMSetOrdering(v, atomic_llvm_ordering(order));
   if (atomic_is_volatile(pointee))
     LLVMSetVolatile(v, true);
@@ -2648,14 +2633,13 @@ static LLVMValueRef gen_expr_atomic_store(AtomicStoreExpr *node) {
   LLVMValueRef ptr = gen_expr(node->lhs);
   LLVMValueRef v = gen_expr(node->rhs);
   Type *pointee = type_base(node->lhs->ty);
-  Type *storage = unwrap_atomic(pointee);
   int order = eval_atomic_order(&node->order);
-  if (storage->kind == TY_LDOUBLE) {
+  if (type_kind(pointee) == TY_LDOUBLE) {
     store_atomic_ldouble(ptr, v, order);
     return NULL;
   }
   LLVMValueRef st = LLVMBuildStore(B, v, ptr);
-  LLVMSetAlignment(st, type_align(storage));
+  LLVMSetAlignment(st, type_align(pointee));
   LLVMSetOrdering(st, atomic_llvm_ordering(order));
   if (atomic_is_volatile(pointee))
     LLVMSetVolatile(st, true);
@@ -2671,8 +2655,9 @@ static LLVMValueRef gen_expr_atomic_fence(AtomicFenceExpr *node) {
 }
 
 static LLVMValueRef gen_expr_exchange(ExchExpr *node) {
-  Type *storage = unwrap_atomic(node->base.ty);
-  if (storage->kind == TY_LDOUBLE)
+  // sema_atomic_exchange already stores the unqualified value type.
+  Type *storage = node->base.ty;
+  if (type_kind(storage) == TY_LDOUBLE)
     error_tok(node->base.tok, "unsupported atomic long double exchange");
   LLVMValueRef ptr = gen_expr(node->lhs);
   LLVMValueRef new_val = gen_expr(node->rhs);
@@ -2687,15 +2672,15 @@ static LLVMValueRef gen_expr_exchange(ExchExpr *node) {
 
 static LLVMValueRef gen_expr_atomic_fetch(AtomicFetchExpr *node) {
   LLVMValueRef ptr = gen_expr(node->lhs);
-  Type *storage = unwrap_atomic(type_base(node->lhs->ty));
-  bool is_pointer = storage->kind == TY_PTR;
+  Type *storage = type_base(node->lhs->ty);
+  bool is_pointer = type_kind(storage) == TY_PTR;
   LLVMAtomicRMWBinOp op;
   LLVMValueRef operand;
 
   if (is_pointer) {
     // Scale a ptrdiff_t offset by the element bytes, including runtime VLAs.
     LLVMValueRef idx = gen_expr(node->rhs);
-    LLVMValueRef step = gen_ptr_elem_size(storage->ptr.base);
+    LLVMValueRef step = gen_ptr_elem_size(type_base(storage));
     operand = LLVMBuildMul(B, idx, step, "atomic_fetch_ptr_bytes");
     if (node->base.binary_op == BO_SUB)
       operand = LLVMBuildNeg(B, operand, "atomic_fetch_ptr_neg");
@@ -2927,7 +2912,7 @@ static LLVMValueRef gen_expr(Expr *node) {
   }
   case ND_FUNCALL: {
     FuncallExpr *call = as_funcall_expr(node);
-    assert(unwrap_atomic(call->lhs->ty)->kind == TY_PTR);
+    assert(is_pointer_type(call->lhs->ty));
     return gen_expr_funcall(call);
   }
   case ND_LABEL_VAL: {

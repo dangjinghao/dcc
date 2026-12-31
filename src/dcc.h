@@ -277,8 +277,11 @@ bool is_compatible(Type *t1, Type *t2);
 bool is_compatible_unqualified(Type *t1, Type *t2);
 Type *composite_type(Type *a, Type *b);
 Type *unqualified_type(Type *ty);
+// Query the non-atomic underlying kind and current-level qualifiers without
+// copying the type.
+TypeKind type_kind(Type *ty);
+int type_quals(Type *ty);
 bool is_atomic_type(Type *ty);
-Type *unwrap_atomic(Type *ty);
 Type *type_base(Type *ty);
 bool is_pointer_type(Type *ty);
 Type *copy_type(Type *ty);

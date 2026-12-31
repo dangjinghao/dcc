@@ -8,8 +8,7 @@
 // Normalize an integer bit pattern to the representation of `ty` without
 // relying on signed overflow or out-of-range host conversions.
 uint64_t convert_int_constant(Type *ty, uint64_t val) {
-  ty = unwrap_atomic(ty);
-  if (ty->kind == TY_BOOL)
+  if (type_kind(ty) == TY_BOOL)
     return val != 0;
   switch (type_size(ty)) {
   case 1:
@@ -28,7 +27,6 @@ static int64_t convert_int_signed(Type *ty, uint64_t val) {
 }
 
 static int int_bit_width(Type *ty) {
-  ty = unwrap_atomic(ty);
   int size = type_size(ty);
   return size > 0 ? size * 8 : 0;
 }
@@ -42,17 +40,16 @@ static int64_t int_max_value(int width) {
 }
 
 static long double round_float(Type *ty, long double val) {
-  ty = unwrap_atomic(ty);
-  if (ty->kind == TY_FLOAT)
+  TypeKind kind = type_kind(ty);
+  if (kind == TY_FLOAT)
     return (long double)(float)val;
-  if (ty->kind == TY_DOUBLE)
+  if (kind == TY_DOUBLE)
     return (long double)(double)val;
   return val;
 }
 
 static bool convert_float_constant(long double val, Type *ty, uint64_t *out) {
-  ty = unwrap_atomic(ty);
-  if (ty->kind == TY_BOOL) {
+  if (type_kind(ty) == TY_BOOL) {
     *out = val != 0;
     return true;
   }
@@ -155,7 +152,6 @@ static bool value_as_float(ConstValue v, Type *ty, long double *out) {
     return true;
   }
   if (v.kind == CONST_INT) {
-    ty = unwrap_atomic(ty);
     *out = is_unsigned(ty) ? (long double)v.integer
                            : (long double)(int64_t)v.integer;
     return true;
@@ -202,7 +198,7 @@ static EvalStatus eval_int_binary(BinaryExpr *node, uint64_t a, uint64_t b,
                                   uint64_t *out, EvalReason *reason) {
   *reason = EVAL_REASON_NONE;
   BinaryOp op = node->base.binary_op;
-  Type *ty = unwrap_atomic(node->base.ty);
+  Type *ty = node->base.ty;
   if (!ty || !is_integer(ty))
     return EVAL_INVALID;
   int width = int_bit_width(ty);
@@ -332,7 +328,7 @@ static EvalStatus eval_int_binary(BinaryExpr *node, uint64_t a, uint64_t b,
 
 static EvalStatus eval_int_compare(BinaryExpr *node, uint64_t a, uint64_t b,
                                    uint64_t *out) {
-  Type *ty = unwrap_atomic(node->lhs->ty);
+  Type *ty = node->lhs->ty;
   if (!ty || !is_integer(ty))
     return EVAL_INVALID;
 
@@ -435,25 +431,22 @@ static EvalStatus convert_const_value(ConstValue v, Type *src_ty, Type *dst_ty,
                                       ConstValue *out) {
   bool is_static = ctx->rules == EVAL_RULES_STATIC;
   bool is_strict = ctx->rules == EVAL_RULES_ICE;
-  Type *dst = unwrap_atomic(dst_ty);
-  Type *src = unwrap_atomic(src_ty);
-
-  if (dst->kind == TY_BOOL) {
+  if (type_kind(dst_ty) == TY_BOOL) {
     *out = make_int(dst_ty, value_truth(v));
     return EVAL_OK;
   }
 
-  if (is_flonum(dst)) {
+  if (is_flonum(dst_ty)) {
     if (!is_static)
       return fail_eval(ctx, self, EVAL_INVALID);
     long double val;
-    if (!value_as_float(v, src, &val))
+    if (!value_as_float(v, src_ty, &val))
       return fail_eval(ctx, self, EVAL_INVALID);
     *out = make_float(dst_ty, val);
     return EVAL_OK;
   }
 
-  if (is_integer(dst)) {
+  if (is_integer(dst_ty)) {
     if (v.kind == CONST_INT) {
       *out = make_int(dst_ty, v.integer);
       return EVAL_OK;
@@ -462,7 +455,7 @@ static EvalStatus convert_const_value(ConstValue v, Type *src_ty, Type *dst_ty,
       if (!is_static)
         return fail_eval(ctx, self, EVAL_INVALID);
       uint64_t outv;
-      if (!convert_float_constant(v.floating, dst, &outv))
+      if (!convert_float_constant(v.floating, dst_ty, &outv))
         return fail_eval(ctx, self, EVAL_INVALID);
       *out = make_int(dst_ty, outv);
       return EVAL_OK;
@@ -474,7 +467,8 @@ static EvalStatus convert_const_value(ConstValue v, Type *src_ty, Type *dst_ty,
     }
     if (!is_static)
       return fail_eval(ctx, self, EVAL_INVALID);
-    int64_t off = (int64_t)convert_int_constant(dst, (uint64_t)v.addr.offset);
+    int64_t off =
+        (int64_t)convert_int_constant(dst_ty, (uint64_t)v.addr.offset);
     *out = make_addr(dst_ty, v.addr.base, off);
     return EVAL_OK;
   }
@@ -871,7 +865,7 @@ static EvalStatus eval_unary(UnaryExpr *node, EvalCtx *ctx, ConstValue *out) {
   if (v.kind != CONST_INT)
     return fail_eval(ctx, self, EVAL_INVALID);
   if (op == UO_NEG) {
-    Type *ty = unwrap_atomic(node->base.ty);
+    Type *ty = node->base.ty;
     if (!ty || !is_integer(ty))
       return fail_eval(ctx, self, EVAL_INVALID);
     int width = int_bit_width(ty);
@@ -1028,8 +1022,8 @@ static EvalStatus eval_node(Expr *node, EvalCtx *ctx, ConstValue *out) {
     VarExpr *var = as_var_expr(node);
     if (ctx->rules != EVAL_RULES_STATIC)
       return fail_eval(ctx, node, EVAL_NOT_CONSTANT);
-    if ((unwrap_atomic(var->var->ty)->kind != TY_ARRAY &&
-         unwrap_atomic(var->var->ty)->kind != TY_FUNC) ||
+    TypeKind var_kind = type_kind(var->var->ty);
+    if ((var_kind != TY_ARRAY && var_kind != TY_FUNC) ||
         var->var->kind == OBJ_LOCAL)
       return fail_eval(ctx, node, EVAL_NOT_CONSTANT);
     if (out) {
@@ -1088,9 +1082,10 @@ static Initializer *compound_literal_initializer(Expr *expr, Type *dst) {
 static void eval_static_init(Initializer *init, bool is_bitfield) {
   if (!init)
     return;
-  Type *ty = unwrap_atomic(init->ty);
+  Type *ty = init->ty;
+  TypeKind kind = type_kind(ty);
 
-  if (ty->kind == TY_ARRAY) {
+  if (kind == TY_ARRAY) {
     if (init->expr)
       eval_error(init->expr);
     if (!init->children)
@@ -1100,7 +1095,7 @@ static void eval_static_init(Initializer *init, bool is_bitfield) {
     return;
   }
 
-  if ((ty->kind == TY_STRUCT || ty->kind == TY_UNION) && init->expr) {
+  if ((kind == TY_STRUCT || kind == TY_UNION) && init->expr) {
     Initializer *lit = compound_literal_initializer(init->expr, init->ty);
     if (!lit)
       eval_error(init->expr);
@@ -1111,7 +1106,7 @@ static void eval_static_init(Initializer *init, bool is_bitfield) {
     return;
   }
 
-  if (ty->kind == TY_STRUCT) {
+  if (kind == TY_STRUCT) {
     if (!init->children)
       return;
     for (Member *m = ty->record->members; m; m = m->next) {
@@ -1122,7 +1117,7 @@ static void eval_static_init(Initializer *init, bool is_bitfield) {
     return;
   }
 
-  if (ty->kind == TY_UNION) {
+  if (kind == TY_UNION) {
     if (!init->mem || !init->children)
       return;
     Member *m = init->mem;
@@ -1219,11 +1214,10 @@ EvalStatus eval_array_len(Expr *node, int64_t *out, EvalFailure *failure) {
 }
 
 static bool is_unqualified_void_pointer(Type *ty) {
-  ty = unwrap_atomic(ty);
-  if (!ty || ty->kind != TY_PTR || ty->quals)
+  if (!ty || type_kind(ty) != TY_PTR || type_quals(ty))
     return false;
-  Type *base = unwrap_atomic(ty->ptr.base);
-  return base && base->kind == TY_VOID && base->quals == 0;
+  Type *base = type_base(ty);
+  return base && type_kind(base) == TY_VOID && type_quals(base) == 0;
 }
 
 bool is_null_pointer_constant(Expr *node) {

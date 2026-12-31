@@ -128,17 +128,18 @@ static void sema_integer_binary_check(Expr *lhs, Expr *rhs) {
 
 // Object types exclude functions and incomplete void.
 static bool is_object_type(Type *ty) {
-  ty = unwrap_atomic(ty);
-  return ty && ty->kind != TY_FUNC && ty->kind != TY_VOID;
+  if (!ty)
+    return false;
+  TypeKind kind = type_kind(ty);
+  return kind != TY_FUNC && kind != TY_VOID;
 }
 
 static bool type_has_const(Type *ty) {
-  ty = unwrap_atomic(ty);
   if (!ty)
     return false;
-  if (ty->quals & QUAL_CONST)
+  if (type_quals(ty) & QUAL_CONST)
     return true;
-  switch (ty->kind) {
+  switch (type_kind(ty)) {
   case TY_ARRAY:
     return type_has_const(ty->array.elem);
   case TY_VLA:
@@ -157,10 +158,9 @@ static bool type_has_const(Type *ty) {
 }
 
 static bool is_complete_object_type(Type *ty) {
-  ty = unwrap_atomic(ty);
   if (!ty)
     return false;
-  switch (ty->kind) {
+  switch (type_kind(ty)) {
   case TY_VOID:
   case TY_FUNC:
     return false;
@@ -179,8 +179,7 @@ static bool is_complete_object_type(Type *ty) {
 }
 
 static bool is_va_list_struct(Type *ty) {
-  ty = unwrap_atomic(ty);
-  if (!ty || ty->kind != TY_STRUCT || (ty->quals & QUAL_CONST) ||
+  if (!ty || type_kind(ty) != TY_STRUCT || (type_quals(ty) & QUAL_CONST) ||
       !is_complete_object_type(ty) || type_size(ty) != 24 ||
       type_align(ty) != 8)
     return false;
@@ -195,8 +194,10 @@ static bool is_va_list_struct(Type *ty) {
 }
 
 static bool is_modifiable_lvalue_type(Type *ty) {
-  ty = unwrap_atomic(ty);
-  if (!ty || ty->kind == TY_ARRAY || ty->kind == TY_VLA)
+  if (!ty)
+    return false;
+  TypeKind kind = type_kind(ty);
+  if (kind == TY_ARRAY || kind == TY_VLA)
     return false;
   return is_complete_object_type(ty) && !type_has_const(ty);
 }
@@ -214,18 +215,15 @@ static int qualifier_mask(Type *ty, bool *atomic) {
   for (;;) {
     if (!ty)
       return quals;
-    quals |= ty->quals;
-    if (is_atomic_type(ty)) {
+    quals |= type_quals(ty);
+    if (is_atomic_type(ty))
       *atomic = true;
-      ty = unwrap_atomic(ty);
+    TypeKind kind = type_kind(ty);
+    if (kind == TY_ARRAY || kind == TY_VLA) {
+      ty = type_base(ty);
       continue;
     }
-    if (ty->kind == TY_ARRAY)
-      ty = ty->array.elem;
-    else if (ty->kind == TY_VLA)
-      ty = ty->vla.elem;
-    else
-      return quals;
+    return quals;
   }
 }
 
@@ -245,12 +243,13 @@ Expr *sema_assign_convert(Type *dst, Expr *expr) {
   if (!src || !target || is_same_type(src, target))
     return expr;
 
-  Type *usrc = unwrap_atomic(src);
-  Type *utarget = unwrap_atomic(target);
-  if (usrc->kind == TY_VOID || utarget->kind == TY_VOID) {
-    if (usrc->kind == TY_VOID && utarget->kind == TY_VOID)
+  // unqualified_type already stripped top-level atomic/qualifiers from target;
+  // an atomic void cannot exist, so src only needs its direct void check.
+  bool src_void = src->kind == TY_VOID;
+  if (src_void || target->kind == TY_VOID) {
+    if (src_void && target->kind == TY_VOID)
       return expr;
-    error_tok(expr->tok, usrc->kind == TY_VOID
+    error_tok(expr->tok, src_void
                              ? "incompatible assignment: void value"
                              : "incompatible assignment: void destination");
   }
@@ -264,7 +263,7 @@ Expr *sema_assign_convert(Type *dst, Expr *expr) {
 
   bool src_ptr = is_pointer_type(src);
   // C11 6.5.16.1: _Bool accepts any pointer.
-  if (utarget->kind == TY_BOOL && src_ptr)
+  if (target->kind == TY_BOOL && src_ptr)
     return new_cast(expr, target);
 
   if (is_pointer_type(target)) {
@@ -279,8 +278,8 @@ Expr *sema_assign_convert(Type *dst, Expr *expr) {
     }
     Type *db = type_base(target);
     Type *sb = type_base(src);
-    bool dv = unwrap_atomic(db)->kind == TY_VOID;
-    bool sv = unwrap_atomic(sb)->kind == TY_VOID;
+    bool dv = db && type_kind(db) == TY_VOID;
+    bool sv = sb && type_kind(sb) == TY_VOID;
     bool compat = is_compatible_unqualified(db, sb) ||
                   (dv && is_object_type(sb)) || (sv && is_object_type(db));
     bool discarded = pointer_discards_qualifiers(db, sb);
@@ -314,10 +313,10 @@ Expr *sema_assign_convert(Type *dst, Expr *expr) {
 
 // Preserve GNU void* and function-pointer byte-wise arithmetic extensions.
 static bool is_pointer_arithmetic_base(Type *ty) {
-  ty = unwrap_atomic(ty);
   if (!ty)
     return false;
-  if (ty->kind == TY_VOID || ty->kind == TY_FUNC)
+  TypeKind kind = type_kind(ty);
+  if (kind == TY_VOID || kind == TY_FUNC)
     return true;
   return is_complete_object_type(ty);
 }
@@ -496,16 +495,15 @@ static Type *sema_atomic_target(Expr *addr, bool allow_const) {
   if (!is_pointer_type(addr->ty))
     error_tok(addr->tok, "pointer expected");
   Type *pointee = type_base(addr->ty);
-  Type *storage = unwrap_atomic(pointee);
-  if (!is_atomic_type(pointee) || !storage ||
-      !is_complete_object_type(storage) ||
+  if (!is_atomic_type(pointee) || !is_complete_object_type(pointee) ||
       (!allow_const && type_has_const(pointee)))
     error_tok(addr->tok, allow_const
                              ? "pointer to atomic object expected"
                              : "pointer to modifiable atomic object expected");
-  if (!is_scalar_type(storage))
+  if (!is_scalar_type(pointee))
     error_tok(addr->tok, "invalid atomic object type");
-  return storage;
+  // Keep the atomic wrapper; callers query its kind/quals or unqualify it.
+  return pointee;
 }
 
 Expr *sema_atomic_is_lock_free(Expr *arg, Token *tok) {
@@ -517,12 +515,11 @@ Expr *sema_atomic_is_lock_free(Expr *arg, Token *tok) {
     error_tok(arg->tok, "pointer to complete atomic type expected");
 
   // Unevaluated type query returning a _Bool constant.
-  Type *storage = unwrap_atomic(pointee);
-  bool lock_free = is_scalar_type(storage) && storage->kind != TY_LDOUBLE;
+  bool lock_free = is_scalar_type(pointee) && type_kind(pointee) != TY_LDOUBLE;
   if (lock_free) {
-    int size = type_size(storage);
+    int size = type_size(pointee);
     lock_free = (size == 1 || size == 2 || size == 4 || size == 8) &&
-                type_align(storage) >= size;
+                type_align(pointee) >= size;
   }
   IntegerExpr *node = new_integer_expr(tok);
   node->base.ty = ty_bool;
@@ -538,8 +535,9 @@ static void sema_atomic_fetch(AtomicFetchExpr *node) {
 
   Type *storage = sema_atomic_target(node->lhs, false);
 
-  bool is_pointer = storage->kind == TY_PTR;
-  bool is_integer_storage = is_integer(storage) && storage->kind != TY_BOOL;
+  bool is_pointer = type_kind(storage) == TY_PTR;
+  bool is_integer_storage =
+      is_integer(storage) && type_kind(storage) != TY_BOOL;
   BinaryOp op = node->base.binary_op;
   if (!is_integer_storage && !(is_pointer && (op == BO_ADD || op == BO_SUB)))
     error_tok(node->base.tok, "invalid atomic fetch operand type");
@@ -548,7 +546,7 @@ static void sema_atomic_fetch(AtomicFetchExpr *node) {
   if (is_pointer) {
     if (!is_numeric(node->rhs->ty))
       error_tok(node->rhs->tok, "invalid atomic fetch pointer operand");
-    if (!is_complete_object_type(storage->ptr.base))
+    if (!is_complete_object_type(type_base(storage)))
       error_tok(node->base.tok,
                 "invalid pointer arithmetic: incomplete pointer type");
     node->rhs = sema_assign_convert(ty_long, node->rhs);
@@ -604,11 +602,10 @@ static void sema_atomic_cas(CasExpr *node) {
   if (!is_pointer_type(node->cas_old->ty))
     error_tok(node->cas_old->tok, "pointer expected");
   Type *old_pointee = type_base(node->cas_old->ty);
-  Type *old_storage = unwrap_atomic(old_pointee);
   Type *value_ty = unqualified_type(storage);
-  if (!old_pointee || !old_storage || is_atomic_type(old_pointee) ||
-      !is_scalar_type(old_storage) || type_has_const(old_pointee) ||
-      !is_compatible_unqualified(unqualified_type(old_storage), value_ty))
+  if (!old_pointee || is_atomic_type(old_pointee) ||
+      !is_scalar_type(old_pointee) || type_has_const(old_pointee) ||
+      !is_compatible_unqualified(unqualified_type(old_pointee), value_ty))
     error_tok(node->cas_old->tok,
               "invalid atomic compare-exchange expected type");
   node->cas_new = sema_assign_convert(value_ty, node->cas_new);
@@ -646,15 +643,14 @@ static void sema_comparison(BinaryExpr *node) {
   Type *lb = type_base(node->lhs->ty);
   Type *rb = type_base(node->rhs->ty);
   // Equality also permits an object pointer paired with void *.
-  if (equality && ((lb->kind == TY_VOID && is_object_type(rb)) ||
-                   (rb->kind == TY_VOID && is_object_type(lb))))
+  if (equality && ((type_kind(lb) == TY_VOID && is_object_type(rb)) ||
+                   (type_kind(rb) == TY_VOID && is_object_type(lb))))
     return;
   if (!is_compatible_unqualified(lb, rb))
     error_tok(node->base.tok,
               "invalid pointer comparison: incompatible pointer types");
   // Keep ordered comparisons of two void pointers for GNU compatibility.
-  if (!equality && (unwrap_atomic(lb)->kind == TY_FUNC ||
-                    unwrap_atomic(rb)->kind == TY_FUNC))
+  if (!equality && (type_kind(lb) == TY_FUNC || type_kind(rb) == TY_FUNC))
     error_tok(node->base.tok,
               "invalid pointer comparison: function pointer types");
 }
@@ -710,12 +706,14 @@ static Type *strip_top_cvr(Type *ty) {
 static void sema_cond_rules(CondExpr *node) {
   // C11 6.5.15p2: the first operand shall have scalar type.
   Type *cond_ty = node->cond->ty;
-  if (!is_scalar_type(cond_ty))
+  if (!is_scalar_type(cond_ty)) {
+    TypeKind kind = type_kind(cond_ty);
     error_tok(node->cond->tok, "used %s type where scalar is required",
-              unwrap_atomic(cond_ty)->kind == TY_STRUCT  ? "struct"
-              : unwrap_atomic(cond_ty)->kind == TY_UNION ? "union"
-              : unwrap_atomic(cond_ty)->kind == TY_ARRAY ? "array"
-                                                         : "aggregate");
+              kind == TY_STRUCT  ? "struct"
+              : kind == TY_UNION ? "union"
+              : kind == TY_ARRAY ? "array"
+                                 : "aggregate");
+  }
 
   Type *then_ty = node->then->ty;
   Type *else_ty = node->_else->ty;
@@ -723,8 +721,7 @@ static void sema_cond_rules(CondExpr *node) {
   // C11 6.5.15p5: both void -> void.  Accept one-sided void as a
   // practical extension (void expression can appear on either branch
   // with a non-void counterpart; result is void).
-  if (unwrap_atomic(then_ty)->kind == TY_VOID ||
-      unwrap_atomic(else_ty)->kind == TY_VOID) {
+  if (type_kind(then_ty) == TY_VOID || type_kind(else_ty) == TY_VOID) {
     node->base.ty = ty_void;
     return;
   }
@@ -748,10 +745,10 @@ static void sema_cond_rules(CondExpr *node) {
 
   // C11 6.5.15p6: two pointer operands.
   if (is_pointer_type(then_ty) && is_pointer_type(else_ty)) {
-    Type *t_base = unwrap_atomic(then_ty)->ptr.base;
-    Type *e_base = unwrap_atomic(else_ty)->ptr.base;
-    bool t_void = unwrap_atomic(t_base)->kind == TY_VOID;
-    bool e_void = unwrap_atomic(e_base)->kind == TY_VOID;
+    Type *t_base = type_base(then_ty);
+    Type *e_base = type_base(else_ty);
+    bool t_void = type_kind(t_base) == TY_VOID;
+    bool e_void = type_kind(e_base) == TY_VOID;
 
     bool t_atomic = false, e_atomic = false;
     int t_quals = qualifier_mask(t_base, &t_atomic);
@@ -760,7 +757,7 @@ static void sema_cond_rules(CondExpr *node) {
     Type *base;
     if (t_void || e_void) {
       Type *other = t_void ? e_base : t_base;
-      bool other_void = unwrap_atomic(other)->kind == TY_VOID;
+      bool other_void = type_kind(other) == TY_VOID;
       if (!other_void && !is_object_type(other))
         error_tok(node->base.tok,
                   "incompatible pointer types in conditional expression");
@@ -846,7 +843,7 @@ static void sema_unary(UnaryExpr *node) {
     Type *base = type_base(node->lhs->ty);
     if (!base)
       error_tok(node->base.tok, "invalid pointer dereference");
-    if (unwrap_atomic(base)->kind == TY_VOID)
+    if (type_kind(base) == TY_VOID)
       error_tok(node->base.tok, "dereferencing a void pointer");
     node->base.ty = base;
     return;
@@ -963,8 +960,7 @@ static ValueCategory sema_value_category(Expr *node) {
   switch (node->kind) {
   case ND_VAR: {
     VarExpr *var = as_var_expr(node);
-    if (var->var && var->var->ty &&
-        unwrap_atomic(var->var->ty)->kind == TY_FUNC)
+    if (var->var && var->var->ty && type_kind(var->var->ty) == TY_FUNC)
       return VC_FUNCTION;
     return VC_LVALUE;
   }
@@ -973,7 +969,7 @@ static ValueCategory sema_value_category(Expr *node) {
   case ND_UNARY: {
     UnaryExpr *unary = as_unary_expr(node);
     if (unary->base.unary_op == UO_DEREF) {
-      if (unary->base.ty && unwrap_atomic(unary->base.ty)->kind == TY_FUNC)
+      if (unary->base.ty && type_kind(unary->base.ty) == TY_FUNC)
         return VC_FUNCTION;
       return VC_LVALUE;
     }
@@ -1053,8 +1049,10 @@ void sema_expr(Expr *node) {
   case ND_MEMBER: {
     MemberExpr *member = as_member_expr(node);
     Type *ty = member->member->ty;
-    Type *base = member->lhs ? unwrap_atomic(member->lhs->ty) : NULL;
-    int quals = base ? (base->quals & (QUAL_CONST | QUAL_VOLATILE)) : 0;
+    int quals =
+        member->lhs
+            ? (type_quals(member->lhs->ty) & (QUAL_CONST | QUAL_VOLATILE))
+            : 0;
     member->base.ty = qualify_type(ty, quals);
     break;
   }
@@ -1108,14 +1106,12 @@ void sema_expr(Expr *node) {
   }
   case ND_VA_ARG: {
     VaArgExpr *va = as_va_arg_expr(node);
-    Type *ty = node->ty ? unwrap_atomic(node->ty) : NULL;
-    if (!is_complete_object_type(ty) || ty->kind == TY_ARRAY ||
-        ty->kind == TY_VLA)
+    if (!is_complete_object_type(node->ty) || type_kind(node->ty) == TY_ARRAY ||
+        type_kind(node->ty) == TY_VLA)
       error_tok(node->tok, "va_arg type must be a complete object type");
     va->lhs = sema_value(va->lhs);
-    Type *ap_ty = va->lhs ? unwrap_atomic(va->lhs->ty) : NULL;
-    Type *ap_base =
-        ap_ty && ap_ty->kind == TY_PTR ? unwrap_atomic(ap_ty->ptr.base) : NULL;
+    Type *ap_ty = va->lhs ? va->lhs->ty : NULL;
+    Type *ap_base = is_pointer_type(ap_ty) ? type_base(ap_ty) : NULL;
     if (!is_va_list_struct(ap_base))
       error_tok(va->lhs ? va->lhs->tok : node->tok,
                 "va_arg first argument must be va_list");

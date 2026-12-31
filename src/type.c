@@ -80,11 +80,15 @@ static Type *new_type(TypeKind kind) {
 
 bool is_atomic_type(Type *ty) { return ty && ty->kind == TY_ATOMIC; }
 
-Type *unwrap_atomic(Type *ty) {
+static Type *unwrap_atomic(Type *ty) {
   while (ty && ty->kind == TY_ATOMIC)
     ty = ty->atomic.value;
   return ty;
 }
+
+TypeKind type_kind(Type *ty) { return unwrap_atomic(ty)->kind; }
+
+int type_quals(Type *ty) { return unwrap_atomic(ty)->quals; }
 
 Type *type_base(Type *ty) {
   ty = unwrap_atomic(ty);
@@ -133,16 +137,19 @@ bool is_unsigned(Type *ty) {
 }
 
 bool is_flonum(Type *ty) {
-  ty = unwrap_atomic(ty);
-  return ty->kind == TY_FLOAT || ty->kind == TY_DOUBLE ||
-         ty->kind == TY_LDOUBLE;
+  if (!ty)
+    return false;
+  TypeKind kind = type_kind(ty);
+  return kind == TY_FLOAT || kind == TY_DOUBLE || kind == TY_LDOUBLE;
 }
 
 bool is_numeric(Type *ty) { return is_integer(ty) || is_flonum(ty); }
 
 bool is_agg_type(Type *ty) {
-  ty = unwrap_atomic(ty);
-  return ty && (ty->kind == TY_STRUCT || ty->kind == TY_UNION);
+  if (!ty)
+    return false;
+  TypeKind kind = type_kind(ty);
+  return kind == TY_STRUCT || kind == TY_UNION;
 };
 
 bool is_large_agg_type(Type *ty) {
@@ -219,9 +226,7 @@ Type *unqualified_type(Type *ty) {
 }
 
 /* Integer promotion and conversion rank helpers (C11 6.3.1.1). */
-static int type_rank(Type *ty) {
-  return basic_types[unwrap_atomic(ty)->kind].rank;
-}
+static int type_rank(Type *ty) { return basic_types[type_kind(ty)].rank; }
 
 Type *type_integer_promotion(Type *ty) {
   ty = unqualified_type(ty);
@@ -238,10 +243,6 @@ static Record *canonical_record(Record *record) {
   while (record && record->origin)
     record = record->origin;
   return record;
-}
-
-static int top_quals(Type *ty) {
-  return ty->kind == TY_ATOMIC ? ty->atomic.value->quals : ty->quals;
 }
 
 static bool is_array_like(Type *ty) {
@@ -280,7 +281,7 @@ static bool compare_type_impl(Type *t1, Type *t2, TypeComparison mode) {
     t2 = unwrap_atomic(t2);
     if (t1 == t2)
       return true;
-  } else if (top_quals(t1) != top_quals(t2)) {
+  } else if (type_quals(t1) != type_quals(t2)) {
     return false;
   }
 
@@ -704,6 +705,7 @@ Type *type_decay(Type *ty) {
 }
 
 bool is_pointer_type(Type *ty) {
-  ty = unwrap_atomic(ty);
-  return ty && ty->kind == TY_PTR;
+  if (!ty)
+    return false;
+  return type_kind(ty) == TY_PTR;
 }
