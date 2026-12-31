@@ -6,26 +6,43 @@ SCRIPT_DIR="$(dirname "$(realpath "$0")")"
 
 git_checkout v5.5.0
 
-echo "Applying patch to skip some tests that I don't want to check."
+echo "Treating only stat == -1 as system/pclose error"
 
 git apply << 'EOF'
-diff --git a/testes/files.lua b/testes/files.lua
-index 7146ac7c..86105c33 100644
---- a/testes/files.lua
-+++ b/testes/files.lua
-@@ -811,7 +811,7 @@ if not _port then
-     if v[2] == "ok" then
-       assert(x and y == 'exit' and z == 0)
-     else
--      assert(not x and y == v[2])   -- correct status and 'what'
-+      -- assert(not x and y == v[2])   -- correct status and 'what'
-       -- correct code if known (but always different from 0)
-       assert((v[3] == nil and z > 0) or v[3] == z)
-     end
+diff --git a/lauxlib.c b/lauxlib.c
+--- a/lauxlib.c
++++ b/lauxlib.c
+@@ -291,5 +291,5 @@
+ LUALIB_API int luaL_execresult (lua_State *L, int stat) {
+-  if (stat != 0 && errno != 0)  /* error with an 'errno'? */
++  if (stat == -1)  /* error with an 'errno'? */
+     return luaL_fileresult(L, 0, NULL);
+   else {
+     const char *what = "exit";  /* type of termination */
+EOF
+
+echo "Propagating make errors and BUG status from the all wrapper"
+
+git apply << 'EOF'
+diff --git a/all b/all
+--- a/all
++++ b/all
+@@ -1,9 +1,11 @@
++set -e
+ make -s -j
+ cd testes/libs; make -s
+ cd ..     # back to directory 'testes'
+ ulimit -S -s 1100
+ if { ../lua -W all.lua; } then
+   echo -e "\n\n    final OK!!!!\n\n"
+ else
+   echo -e "\n\n    >>>> BUG!!!!\n\n"
++  exit 1
+ fi
 EOF
 
 $rm testes/libs/*.so
 $make clean
 $make CC=$dcc TESTS='-DHARDSTACKTESTS -DLUA_USER_H=\"ltests.h\"'
 $make -C testes/libs/ CC=$dcc TESTS='-DHARDSTACKTESTS -DLUA_USER_H=\"ltests.h\"'
-PATH=$(pwd):$PATH ./all
+: | PATH=$(pwd):$PATH ./all

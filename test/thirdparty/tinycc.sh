@@ -26,4 +26,4 @@ EOF
 $make clean
 $make
 # CFLAGS="-fpermissive -fno-strict-aliasing" is needed to compile the test suite in gcc 16
-make CC=cc CFLAGS="-fpermissive -fno-strict-aliasing -I.." test
+make CC="cc -no-pie" CFLAGS="-fpermissive -fno-strict-aliasing -I.." test
