@@ -850,10 +850,12 @@ struct Obj {
   uint32_t is_inline : 1;
   // Preserve legacy internal codegen for bare inline functions.
   uint32_t is_inline_internal : 1;
+  // Function declared with the C11 _Noreturn specifier.
+  uint32_t is_noreturn : 1;
   // Backing object for a compound literal.
   uint32_t is_compound_literal : 1;
 
-  uint32_t __unused__ : 25;
+  uint32_t __unused__ : 24;
 
   int align; // alignment
 

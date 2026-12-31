@@ -1135,13 +1135,18 @@ static LLVMValueRef init_global_data(Type *ty, Initializer *init) {
   return init_val;
 }
 
+static void llvm_add_enum_attr(LLVMValueRef v, const char *name) {
+  unsigned kind = LLVMGetEnumAttributeKindForName(name, strlen(name));
+  LLVMAttributeRef attr = LLVMCreateEnumAttribute(C, kind, 0);
+  LLVMAddAttributeAtIndex(v, LLVMAttributeFunctionIndex, attr);
+}
+
 static void llvm_set_value_attr(Obj *o, LLVMValueRef v) {
   if (o->kind == OBJ_FUNCTION) {
-    if (o->is_inline) {
-      unsigned int kind_id = LLVMGetEnumAttributeKindForName("inlinehint", 10);
-      LLVMAttributeRef inline_attr = LLVMCreateEnumAttribute(C, kind_id, 0);
-      LLVMAddAttributeAtIndex(v, LLVMAttributeFunctionIndex, inline_attr);
-    }
+    if (o->is_inline)
+      llvm_add_enum_attr(v, "inlinehint");
+    if (o->is_noreturn)
+      llvm_add_enum_attr(v, "noreturn");
   } else {
     LLVMSetAlignment(v, obj_align(o));
     if (opt_fcommon && o->is_tentative) {
@@ -3338,6 +3343,10 @@ static void alloca_function_local_variable(Function *fn) {
 
 static void build_function_default_return(Obj *var) {
   if (!LLVMGetBasicBlockTerminator(LLVMGetInsertBlock(B))) {
+    if (var->is_noreturn) {
+      LLVMBuildUnreachable(B);
+      return;
+    }
     // If there isn't any terminator(return) in the last BB, create a new one
     ABIReturnDecision ret = decide_abi_return(var->ty->func.ret);
     if (var->ty->func.ret->kind == TY_VOID || ret.kind == ABI_RET_SRET) {

@@ -33,6 +33,7 @@ typedef struct {
   bool is_extern;
   bool is_inline;
   bool is_tls;
+  Token *noreturn_tok;
   int align;
 } VarAttr;
 
@@ -715,6 +716,11 @@ static int consume_quals(Parser *p) {
   }
 }
 
+static void reject_noreturn(Token *tok) {
+  if (tok)
+    error_tok(tok, "'_Noreturn' can only appear on functions");
+}
+
 // declspec = ("void" | "_Bool" | "char" | "short" | "int" | "long"
 //             | "typedef" | "static" | "extern" | "inline"
 //             | "_Thread_local" | "__thread"
@@ -802,9 +808,15 @@ static Type *declspec(Parser *p, VarAttr *attr) {
     }
 
     // These keywords are recognized but ignored.
-    if (consume(p, TK_AUTO) || consume(p, TK_REGISTER) ||
-        consume(p, TK__NORETURN))
+    if (consume(p, TK_AUTO) || consume(p, TK_REGISTER))
       continue;
+
+    if (consume(p, TK__NORETURN)) {
+      if (!attr)
+        error_tok(tok, "'_Noreturn' can only appear on functions");
+      attr->noreturn_tok = tok;
+      continue;
+    }
 
     if (tok->kind == TK__ATOMIC) {
       advance(p);
@@ -971,6 +983,9 @@ static Type *declspec(Parser *p, VarAttr *attr) {
 
     advance(p);
   }
+
+  if (attr && (attr->is_typedef || check(p, TK_SEMICOLON)))
+    reject_noreturn(attr->noreturn_tok);
 
   if (is_atomic && is_agg_type(ty))
     error_tok(peek(p), "Unsupported feature: atomic aggregate declaration");
@@ -1475,6 +1490,8 @@ static Stmt *declaration(Parser *p, Type *basety, VarAttr *attr,
       continue;
     }
     // variables
+    if (attr)
+      reject_noreturn(attr->noreturn_tok);
     if (unwrap_atomic(ty)->kind == TY_VOID)
       error_tok(peek(p), "variable declared void");
 
@@ -2253,6 +2270,8 @@ static Stmt *stmt(Parser *p) {
   if (tok->kind == TK_RETURN) {
     ReturnStmt *node = new_return_stmt(tok);
     advance(p);
+    if (p->fn->obj->is_noreturn)
+      warn_tok(tok, "function declared '_Noreturn' should not return");
     Type *ty = p->fn->obj->ty->func.ret;
     if (consume(p, TK_SEMICOLON)) {
       if (unwrap_atomic(ty)->kind != TY_VOID)
@@ -2918,6 +2937,7 @@ static void struct_members(Parser *p, Type *ty) {
     Token *start = peek(p);
     VarAttr attr = {};
     Type *basety = declspec(p, &attr);
+    reject_noreturn(attr.noreturn_tok);
     bool first = true;
 
     // Anonymous struct member
@@ -3979,6 +3999,8 @@ static bool parse_func_decl(Parser *p, VarAttr *attr, Declarator *decl) {
         attr->is_inline && !attr->is_extern && !attr->is_static;
     put_symbol(p, fn);
   }
+  if (attr->noreturn_tok)
+    fn->is_noreturn = true;
   bind_var(p, name_tok, name_str, fn);
   after_declaration(p, fn);
 
