@@ -187,6 +187,11 @@ Ty21 struct_test38(void) {
 
 inline int inline_fn(void) { return 3; }
 
+int inline_def_extern(void);
+int inline_decl_def(void);
+int inline_extern(void);
+int (*inline_fn_ext_ptr(void))(void);
+
 double to_double(long double x) { return x; }
 
 long double to_ldouble(int x) { return x; }
@@ -456,6 +461,13 @@ int main() {
   ASSERT(5, (***add2)(2, 3));
 
   ASSERT(3, inline_fn());
+  {
+    extern int inline_fn(void);
+    ASSERT(1, inline_fn == inline_fn_ext_ptr());
+  }
+  ASSERT(11, inline_def_extern());
+  ASSERT(12, inline_decl_def());
+  ASSERT(13, inline_extern());
 
   ASSERT(0, ({
            char buf[100];

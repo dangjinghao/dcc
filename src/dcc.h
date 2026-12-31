@@ -851,8 +851,9 @@ struct Obj {
   uint32_t is_tentative : 1;
   uint32_t is_tls : 1; // thread local
   uint32_t is_inline : 1;
-  // Preserve legacy internal codegen for bare inline functions.
-  uint32_t is_inline_internal : 1;
+  // A file-scope declaration requires the body to provide an external
+  // definition.
+  uint32_t requires_external_definition : 1;
   // Function declared with the C11 _Noreturn specifier.
   uint32_t is_noreturn : 1;
   // Backing object for a compound literal.
@@ -873,6 +874,12 @@ struct Obj {
   // __format, ...) __asm__ ("" "__isoc99_fscanf");
   char *asm_label;
 };
+
+// C11 6.7.4: only the complete set of file-scope declarations settles this.
+static inline bool is_inline_definition(Obj *fn) {
+  return fn->kind == OBJ_FUNCTION && fn->is_definition &&
+         fn->linkage == LINK_EXTERNAL && !fn->requires_external_definition;
+}
 
 typedef enum {
   CONST_INT,

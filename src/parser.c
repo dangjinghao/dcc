@@ -102,6 +102,13 @@ typedef struct {
 
 ARRAY_DEFINE(PendingGotoArray, PendingGoto, pending_goto_array_push, 8)
 
+typedef struct {
+  Obj *owner;
+  Obj *object;
+} InlineObject;
+
+ARRAY_DEFINE(InlineObjectArray, InlineObject, inline_object_push, 8)
+
 // Context for the function definition currently being parsed.
 typedef struct {
   Obj *obj;
@@ -118,6 +125,7 @@ struct Parser {
   Scope *scope;
   int unique_id;
   FunctionContext *fn;
+  InlineObjectArray inline_objects;
   // Parameter whose declarator is being parsed; nested parameter lists
   // temporarily replace it so their [*] does not attach to the outer one.
   ParamContext *param;
@@ -279,7 +287,8 @@ static Expr *primary(Parser *p);
 static void parse_typedef(Parser *p, Type *basety);
 static void parse_gvar_decl(Parser *p, VarAttr *attr, Declarator *decl,
                             bool is_global);
-static bool parse_func_decl(Parser *p, VarAttr *attr, Declarator *decl);
+static bool parse_func_decl(Parser *p, VarAttr *attr, Declarator *decl,
+                            bool is_global);
 static void attribute_list(Parser *p, Type *ty, bool record_definition);
 static void parse_asm_label(Parser *p, Obj *fn);
 static char *get_ident(Token *tok);
@@ -700,7 +709,10 @@ static char *new_unique_name(Parser *p) {
 }
 
 static Obj *new_anon_gvar(Parser *p, Type *ty) {
-  return new_gvar(p, new_unique_name(p), ty);
+  Obj *var = new_gvar(p, new_unique_name(p), ty);
+  if (p->fn && is_inline_definition(p->fn->obj))
+    inline_object_push(&p->inline_objects, (InlineObject){p->fn->obj, var});
+  return var;
 }
 
 static Obj *new_string_literal(Parser *p, char *str, Type *ty, Token *tok) {
@@ -1589,7 +1601,7 @@ static Stmt *declaration(Parser *p, Type *basety, VarAttr *attr,
       if (!is_global && attr && attr->is_static)
         error_tok(decl.name,
                   "static function declaration is not allowed in block scope");
-      if (!parse_func_decl(p, attr, &decl)) {
+      if (!parse_func_decl(p, attr, &decl, is_global)) {
         // Function definition — body already consumed, no trailing ';'.
         if (!is_global)
           error_tok(peek(p),
@@ -4194,7 +4206,8 @@ static void parse_asm_label(Parser *p, Obj *fn) {
 // Handle a single function declarator. If the declarator is followed by
 // '{' (a definition), parses the function body.
 // Returns false if a function definition was parsed.
-static bool parse_func_decl(Parser *p, VarAttr *attr, Declarator *decl) {
+static bool parse_func_decl(Parser *p, VarAttr *attr, Declarator *decl,
+                            bool is_global) {
   Type *ty = decl->ty;
   Token *tok = peek(p);
   Token *name_tok = decl->name;
@@ -4225,10 +4238,12 @@ static bool parse_func_decl(Parser *p, VarAttr *attr, Declarator *decl) {
     fn->is_definition = is_def;
     fn->linkage = linkage;
     fn->is_inline = attr->is_inline;
-    fn->is_inline_internal =
-        attr->is_inline && !attr->is_extern && !attr->is_static;
     put_symbol(p, fn);
   }
+  // C11 6.7.4: only file-scope declarations participate, even after the body.
+  if (is_global && linkage == LINK_EXTERNAL &&
+      (!attr->is_inline || attr->is_extern))
+    fn->requires_external_definition = true;
   if (attr->noreturn_tok)
     fn->is_noreturn = true;
   bind_var(p, name_tok, name_str, fn);
@@ -4363,4 +4378,13 @@ void parse(TranslationUnit *tu) {
   }
 
   finalize_tentative_definitions(tu);
+
+  // A later extern can still require the body. Otherwise its private
+  // initializers (including label addresses) must not reach code generation.
+  for (int i = 0; i < p->inline_objects.len; i++) {
+    InlineObject item = p->inline_objects.data[i];
+    if (is_inline_definition(item.owner))
+      item.object->is_live = false;
+  }
+  free(p->inline_objects.data);
 }

@@ -19,6 +19,17 @@ int ext_fn2(int x) { return x; }
 int common_ext2 = 3;
 static int common_local;
 
+inline int inline_def_extern(void) { return 11; }
+extern int inline_def_extern(void);
+
+inline int inline_decl_def(void);
+int inline_decl_def(void) { return 12; }
+
+extern inline int inline_extern(void) { return 13; }
+
+int inline_fn(void) { return 3; }
+int (*inline_fn_ext_ptr(void))(void) { return inline_fn; }
+
 int false_fn() { return 512; }
 int true_fn() { return 513; }
 int char_fn() { return (2 << 8) + 3; }

@@ -1155,8 +1155,7 @@ static void llvm_set_value_attr(Obj *o, LLVMValueRef v) {
   }
 
   if (o->linkage == LINK_INTERNAL ||
-      (o->kind == OBJ_GLOBAL && o->linkage == LINK_NONE) ||
-      (o->kind == OBJ_FUNCTION && o->is_inline_internal)) {
+      (o->kind == OBJ_GLOBAL && o->linkage == LINK_NONE)) {
     LLVMSetLinkage(v, LLVMInternalLinkage);
   }
   if (!o->is_definition) {
@@ -3399,7 +3398,7 @@ static void codegen_global_declare(Obj *var) {
       LLVMTypeRef ty = type_convert(var->ty);
       vr = LLVMAddFunction(M, get_var_real_name(var), ty);
     }
-    if (var->is_definition) {
+    if (var->is_definition && !is_inline_definition(var)) {
       // create entry block early to avoid some blocks that created in global
       // declare process be the first block. e.g. int F(){ static void
       // *p[]={&&v41,&&v42,&&v43}; int i=0; goto *p[0]; v41:i++; v42:i++;
@@ -3462,7 +3461,8 @@ static void codegen_global_init(Obj *prog) {
       }
       continue;
     }
-    if (var->kind == OBJ_FUNCTION && var->fn && var->fn->body) {
+    if (var->kind == OBJ_FUNCTION && var->is_definition &&
+        !is_inline_definition(var)) {
       build_function_body(var);
       continue;
     }
