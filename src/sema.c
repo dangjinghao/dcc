@@ -554,6 +554,11 @@ static void sema_atomic_store(AtomicStoreExpr *node) {
   node->base.ty = ty_void;
 }
 
+static void sema_atomic_fence(AtomicFenceExpr *node) {
+  sema_atomic_order(&node->order);
+  node->base.ty = ty_void;
+}
+
 static void sema_atomic_exchange(ExchExpr *node) {
   node->lhs = sema_value(node->lhs);
   node->rhs = sema_value(node->rhs);
@@ -1061,6 +1066,9 @@ void sema_expr(Expr *node) {
     break;
   case ND_ATOMIC_STORE:
     sema_atomic_store(as_atomic_store_expr(node));
+    break;
+  case ND_ATOMIC_FENCE:
+    sema_atomic_fence(as_atomic_fence_expr(node));
     break;
   case ND_ALLOCA: {
     AllocaExpr *alloca = as_alloca_expr(node);

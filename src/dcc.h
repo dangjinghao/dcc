@@ -323,6 +323,7 @@ Type *type_usual_arithmetic_conversion(Type *t1, Type *t2);
   X(ND_ATOMIC_FETCH, AtomicFetchExpr, atomic_fetch_expr)                       \
   X(ND_ATOMIC_LOAD, AtomicLoadExpr, atomic_load_expr)                          \
   X(ND_ATOMIC_STORE, AtomicStoreExpr, atomic_store_expr)                       \
+  X(ND_ATOMIC_FENCE, AtomicFenceExpr, atomic_fence_expr)                       \
   X(ND_ALLOCA, AllocaExpr, alloca_expr)                                        \
   X(ND_VA_ARG, VaArgExpr, va_arg_expr)                                         \
   X(ND_VA_START, VaStartExpr, va_start_expr)                                   \
@@ -596,6 +597,12 @@ struct AtomicStoreExpr {
   Expr base;
   Expr *lhs; // pointer to the atomic object
   Expr *rhs; // value operand
+  AtomicOrder order;
+};
+
+struct AtomicFenceExpr {
+  Expr base;
+  bool is_signal;
   AtomicOrder order;
 };
 

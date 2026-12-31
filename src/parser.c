@@ -3494,6 +3494,17 @@ static Expr *parse_atomic_store(Parser *p, Token *tok) {
   return &node->base;
 }
 
+static Expr *parse_atomic_fence(Parser *p, Token *tok, bool is_signal) {
+  AtomicFenceExpr *node = new_atomic_fence_expr(tok);
+  node->is_signal = is_signal;
+  advance(p);
+  expect(p, TK_LPAREN);
+  node->order.expr = assign(p);
+  expect(p, TK_RPAREN);
+  sema_expr(&node->base);
+  return &node->base;
+}
+
 static Expr *parse_atomic_exchange(Parser *p, Token *tok) {
   ExchExpr *node = new_exch_expr(tok);
   advance(p);
@@ -3685,6 +3696,11 @@ static Expr *primary(Parser *p) {
     return parse_atomic_compare_exchange(p, tok, true, true);
   if (token_equal(tok, "__builtin_atomic_compare_exchange_strong"))
     return parse_atomic_compare_exchange(p, tok, false, true);
+
+  if (token_equal(tok, "__builtin_atomic_thread_fence"))
+    return parse_atomic_fence(p, tok, false);
+  if (token_equal(tok, "__builtin_atomic_signal_fence"))
+    return parse_atomic_fence(p, tok, true);
 
   if (token_equal(tok, "__builtin_atomic_exchange"))
     return parse_atomic_exchange(p, tok);

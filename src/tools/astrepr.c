@@ -365,6 +365,11 @@ static char *expr_label(Expr *n) {
     label = format("%s %s", kind, BinaryOp_string[fetch->base.binary_op]);
     break;
   }
+  case ND_ATOMIC_FENCE: {
+    AtomicFenceExpr *fence = as_atomic_fence_expr(n);
+    label = format("%s %s", kind, fence->is_signal ? "signal" : "thread");
+    break;
+  }
   case ND_NUM:
     if (n->ty && is_flonum(n->ty)) {
       FloatExpr *num = as_float_expr(n);
@@ -515,6 +520,11 @@ static void write_expr(ReprCtx *ctx, Expr *n) {
     write_expr_child(ctx, &cl, store->lhs);
     write_expr_child(ctx, &cl, store->rhs);
     write_expr_child(ctx, &cl, store->order.expr);
+    break;
+  }
+  case ND_ATOMIC_FENCE: {
+    AtomicFenceExpr *fence = as_atomic_fence_expr(n);
+    write_expr_child(ctx, &cl, fence->order.expr);
     break;
   }
   case ND_VA_ARG: {

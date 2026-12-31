@@ -2656,6 +2656,14 @@ static LLVMValueRef gen_expr_atomic_store(AtomicStoreExpr *node) {
   return NULL;
 }
 
+static LLVMValueRef gen_expr_atomic_fence(AtomicFenceExpr *node) {
+  int order = eval_atomic_order(&node->order);
+  if (order == 0)
+    return NULL; // Relaxed fence emits no IR.
+  LLVMBuildFence(B, atomic_llvm_ordering(order), node->is_signal, "");
+  return NULL;
+}
+
 static LLVMValueRef gen_expr_exchange(ExchExpr *node) {
   Type *storage = unwrap_atomic(node->base.ty);
   if (storage->kind == TY_LDOUBLE)
@@ -2933,6 +2941,9 @@ static LLVMValueRef gen_expr(Expr *node) {
   }
   case ND_ATOMIC_STORE: {
     return gen_expr_atomic_store(as_atomic_store_expr(node));
+  }
+  case ND_ATOMIC_FENCE: {
+    return gen_expr_atomic_fence(as_atomic_fence_expr(node));
   }
   case ND_VA_ARG: {
     return gen_expr_va_arg(as_va_arg_expr(node));
