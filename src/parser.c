@@ -791,6 +791,7 @@ static Type *declspec(Parser *p, VarAttr *attr) {
   int counter = 0;
   int quals = 0;
   bool is_atomic = false;
+  Token *auto_register_tok = NULL;
 
   while (is_typename(p, peek(p))) {
     Token *tok = peek(p);
@@ -816,12 +817,20 @@ static Type *declspec(Parser *p, VarAttr *attr) {
         attr->is_extern = true;
       else if (tok->kind == TK_INLINE)
         attr->is_inline = true;
-      else
+      else {
+        // C11 6.7.1: at most one _Thread_local, and it may not be combined
+        // with auto or register in either order.
+        if (attr->is_tls)
+          error_tok(tok, "duplicate '_Thread_local'");
+        if (auto_register_tok)
+          error_tok(tok, "'_Thread_local' may not be used with '%s'",
+                    token_kind_str(auto_register_tok->kind));
         attr->is_tls = true;
+      }
 
       if (attr->is_typedef &&
-          attr->is_static + attr->is_extern + attr->is_inline + attr->is_tls >
-              1)
+          (attr->is_tls ||
+           attr->is_static + attr->is_extern + attr->is_inline > 1))
         error_tok(tok, "typedef may not be used together with static,"
                        " extern, inline, __thread or _Thread_local");
       advance(p);
@@ -834,9 +843,16 @@ static Type *declspec(Parser *p, VarAttr *attr) {
       continue;
     }
 
-    // These keywords are recognized but ignored.
-    if (consume(p, TK_AUTO) || consume(p, TK_REGISTER))
+    // These keywords are recognized but ignored unless paired with TLS.
+    if (check(p, TK_AUTO) || check(p, TK_REGISTER)) {
+      Token *storage = advance(p);
+      if (attr && attr->is_tls)
+        error_tok(storage, "'_Thread_local' may not be used with '%s'",
+                  token_kind_str(storage->kind));
+      if (!auto_register_tok)
+        auto_register_tok = storage;
       continue;
+    }
 
     if (consume(p, TK__NORETURN)) {
       if (!attr)
@@ -1535,6 +1551,19 @@ static void after_declaration(Parser *p, Obj *var) {
   }
 }
 
+// C11 6.7.1: _Thread_local declares objects with thread storage duration.
+// It may not declare functions, and block-scope objects also need static or
+// extern rather than automatic storage duration.
+static void check_tls_decl(Token *tok, Type *ty, VarAttr *attr,
+                           bool is_global) {
+  if (!attr || !attr->is_tls)
+    return;
+  if (ty->kind == TY_FUNC)
+    error_tok(tok, "_Thread_local may not be used on a function");
+  if (!is_global && !attr->is_static && !attr->is_extern)
+    error_tok(tok, "_Thread_local at block scope requires static or extern");
+}
+
 // declaration = declspec (declarator ("=" expr)? ("," declarator ("="
 // declaration = declspec declarator ("," declarator)* ";"
 // When is_global is true, object declarators produce global variables.
@@ -1554,6 +1583,7 @@ static Stmt *declaration(Parser *p, Type *basety, VarAttr *attr,
     Type *ty = decl.ty;
     if (!decl.name)
       error_tok(decl.name_pos, "name omitted");
+    check_tls_decl(decl.name, ty, attr, is_global);
 
     if (ty->kind == TY_FUNC) {
       if (!is_global && attr && attr->is_static)
@@ -1598,6 +1628,8 @@ static Stmt *declaration(Parser *p, Type *basety, VarAttr *attr,
       // parse_gvar_decl so we should not put this logic into parse_gvar_decl
       char *name = get_ident(decl.name);
       Obj *var = new_anon_gvar(p, ty);
+      // Local static TLS still needs an anonymous thread-local global.
+      var->is_tls = attr->is_tls;
       if (attr && attr->align > var->align)
         var->align = attr->align;
       after_declaration(p, var);
@@ -3098,6 +3130,9 @@ static void struct_members(Parser *p, Type *ty) {
     VarAttr attr = {};
     Type *basety = declspec(p, &attr);
     reject_noreturn(attr.noreturn_tok);
+    if (attr.is_tls)
+      error_tok(start,
+                "_Thread_local is not allowed on a struct or union member");
     bool first = true;
 
     // Anonymous struct member

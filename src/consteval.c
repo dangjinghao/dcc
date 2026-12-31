@@ -369,6 +369,8 @@ static EvalStatus eval_lval_addr(Expr *node, EvalCtx *ctx, ConstValue *out) {
     VarExpr *var = as_var_expr(node);
     if (!var->var || var->var->kind == OBJ_LOCAL)
       return fail_eval(ctx, node, EVAL_INVALID);
+    if (var->var->is_tls)
+      return fail_eval(ctx, node, EVAL_NOT_CONSTANT);
     if (out) {
       var->var->is_live = true;
       *out = make_addr(pointer_to(node->ty), node, 0);
@@ -1024,7 +1026,7 @@ static EvalStatus eval_node(Expr *node, EvalCtx *ctx, ConstValue *out) {
       return fail_eval(ctx, node, EVAL_NOT_CONSTANT);
     TypeKind var_kind = type_kind(var->var->ty);
     if ((var_kind != TY_ARRAY && var_kind != TY_FUNC) ||
-        var->var->kind == OBJ_LOCAL)
+        var->var->kind == OBJ_LOCAL || var->var->is_tls)
       return fail_eval(ctx, node, EVAL_NOT_CONSTANT);
     if (out) {
       var->var->is_live = true;
