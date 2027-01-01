@@ -4,10 +4,10 @@
 #define BUILTIN_ALIAS __builtin_clz
 
 #if !__has_attribute(packed) || !__has_attribute(__packed__) || \
+    !__has_attribute(aligned) || !__has_attribute(__aligned__) || \
     !__has_attribute(ATTR_ALIAS)
 #error "supported or aliased attribute missing"
-#elif __has_attribute(aligned) || __has_attribute(__aligned__) || \
-      __has_attribute(unused) || __has_attribute(format)
+#elif __has_attribute(unused) || __has_attribute(format)
 #error "unsupported attribute reported supported"
 #elif __has_attribute(__dcc_unknown__)
 #error "unknown attribute reported supported"

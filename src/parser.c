@@ -293,7 +293,7 @@ static Type *struct_decl(Parser *p);
 static Type *union_decl(Parser *p);
 static Expr *funcall(Parser *p, Expr *node);
 static Expr *primary(Parser *p);
-static void parse_typedef(Parser *p, Type *basety);
+static void parse_typedef(Parser *p, Type *basety, VarAttr *attr);
 static void parse_gvar_decl(Parser *p, VarAttr *attr, Declarator *decl,
                             bool is_global);
 static bool parse_func_decl(Parser *p, VarAttr *attr, Declarator *decl,
@@ -2746,7 +2746,7 @@ static Stmt *compound_stmt_body(Parser *p) {
       Type *basety = declspec(p, &attr);
 
       if (attr.is_typedef) {
-        parse_typedef(p, basety);
+        parse_typedef(p, basety, &attr);
         continue;
       }
 
@@ -3329,8 +3329,7 @@ static void attribute_list(Parser *p, Type *ty, bool record_definition,
       if (consume_text(p, "aligned") || consume_text(p, "__aligned__")) {
         // Declarator attributes raise object alignment, not the shared type.
         int align = 16; // Bare aligned: maximum useful x86-64 alignment.
-        bool has_arg = consume(p, TK_LPAREN);
-        if (has_arg) {
+        if (consume(p, TK_LPAREN)) {
           Token *align_tok = peek(p);
           align = check_alignment(const_expr(p), align_tok, false);
           expect(p, TK_RPAREN);
@@ -3338,11 +3337,10 @@ static void attribute_list(Parser *p, Type *ty, bool record_definition,
         if (attr) {
           if (attr->align < align)
             attr->align = align;
-        } else if (has_arg) {
-          if (record_definition)
-            type_set_align(ty, align);
-          else
-            ty->align_override = align;
+        } else if (record_definition) {
+          type_set_align(ty, align);
+        } else {
+          ty->align_override = align;
         }
         continue;
       }
@@ -4260,7 +4258,7 @@ static Expr *primary(Parser *p) {
   error_tok(tok, "expected a primary expression");
 }
 
-static void parse_typedef(Parser *p, Type *basety) {
+static void parse_typedef(Parser *p, Type *basety, VarAttr *attr) {
   bool first = true;
 
   while (!consume(p, TK_SEMICOLON)) {
@@ -4271,9 +4269,12 @@ static void parse_typedef(Parser *p, Type *basety) {
     Declarator decl = declarator(p, basety);
     if (!decl.name)
       error_tok(decl.name_pos, "typedef name omitted");
-    if (check(p, TK___ATTRIBUTE__)) {
+    VarAttr local = *attr;
+    if (check(p, TK___ATTRIBUTE__))
+      attribute_list(p, decl.ty, false, &local);
+    if (local.align) {
       decl.ty = copy_type(decl.ty);
-      attribute_list(p, decl.ty, false, NULL);
+      decl.ty->align_override = local.align;
     }
     char *name = get_ident(decl.name);
     reject_block_var_conflict(p, decl.name, name);
@@ -4564,7 +4565,7 @@ void parse(TranslationUnit *tu) {
     Type *basety = declspec(p, &attr);
 
     if (attr.is_typedef) {
-      parse_typedef(p, basety);
+      parse_typedef(p, basety, &attr);
       continue;
     }
 
