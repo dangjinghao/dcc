@@ -80,41 +80,7 @@ diff --git a/quickjs.c b/quickjs.c
  {
      switch(token->val) {
      case TOK_NUMBER:
-@@ -44679,6 +44681,9 @@
-     return JS_NewBool(ctx, is_safe_integer(d));
- }
-
-+/* NaN/infinity as IEEE binary64 bits (dcc rejects division by zero). */
-+#define JS_DBL_BITS(name, bits) { name, 0, JS_DEF_PROP_DOUBLE, 0, .u = { .i64 = bits } }
-+
- static const JSCFunctionListEntry js_number_funcs[] = {
-     /* global ParseInt and parseFloat should be defined already or delayed */
-     JS_ALIAS_BASE_DEF("parseInt", "parseInt", 0 ),
-@@ -44689,9 +44694,9 @@
-     JS_CFUNC_DEF("isSafeInteger", 1, js_number_isSafeInteger ),
-     JS_PROP_DOUBLE_DEF("MAX_VALUE", 1.7976931348623157e+308, 0 ),
-     JS_PROP_DOUBLE_DEF("MIN_VALUE", 5e-324, 0 ),
--    JS_PROP_DOUBLE_DEF("NaN", NAN, 0 ),
--    JS_PROP_DOUBLE_DEF("NEGATIVE_INFINITY", -INFINITY, 0 ),
--    JS_PROP_DOUBLE_DEF("POSITIVE_INFINITY", INFINITY, 0 ),
-+    JS_DBL_BITS("NaN", 0x7ff8000000000000ULL),
-+    JS_DBL_BITS("NEGATIVE_INFINITY", 0xfff0000000000000ULL),
-+    JS_DBL_BITS("POSITIVE_INFINITY", 0x7ff0000000000000ULL),
-     JS_PROP_DOUBLE_DEF("EPSILON", 2.220446049250313e-16, 0 ), /* ES6 */
-     JS_PROP_DOUBLE_DEF("MAX_SAFE_INTEGER", 9007199254740991.0, 0 ), /* ES6 */
-     JS_PROP_DOUBLE_DEF("MIN_SAFE_INTEGER", -9007199254740991.0, 0 ), /* ES6 */
-@@ -54776,8 +54781,8 @@
-     JS_CFUNC_MAGIC_DEF("encodeURIComponent", 1, js_global_encodeURI, 1 ),
-     JS_CFUNC_DEF("escape", 1, js_global_escape ),
-     JS_CFUNC_DEF("unescape", 1, js_global_unescape ),
--    JS_PROP_DOUBLE_DEF("Infinity", 1.0 / 0.0, 0 ),
--    JS_PROP_DOUBLE_DEF("NaN", NAN, 0 ),
-+    JS_DBL_BITS("Infinity", 0x7ff0000000000000ULL),
-+    JS_DBL_BITS("NaN", 0x7ff8000000000000ULL),
-     JS_PROP_UNDEFINED_DEF("undefined", 0 ),
-     JS_PROP_STRING_DEF("[Symbol.toStringTag]", "global", JS_PROP_CONFIGURABLE ),
-     JS_CFUNC_DEF("eval", 1, js_global_eval ),
-@@ -60597,7 +60602,9 @@
+@@ -60597,7 +60599,9 @@
  #elif defined(__x86_64) || defined(__i386__)
  static inline void cpu_pause(void)
  {

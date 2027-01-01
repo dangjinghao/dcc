@@ -1,5 +1,6 @@
 #include "dcc.h"
 #include <assert.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -687,9 +688,14 @@ static EvalStatus eval_binary(BinaryExpr *node, EvalCtx *ctx, ConstValue *out) {
       val = a * b;
       break;
     case BO_DIV:
-      if (b == 0)
-        return fail_eval_reason(ctx, self, EVAL_INVALID, EVAL_REASON_DIV_ZERO);
-      val = a / b;
+      // Avoid host division by zero; NAN is 0/0 during bootstrap, so use
+      // strtold.
+      if (b != 0)
+        val = a / b;
+      else if (a == 0 || a != a)
+        val = strtold("nan", NULL);
+      else
+        val = (a < 0) != !!signbit(b) ? -INFINITY : INFINITY;
       break;
     default:
       return fail_eval(ctx, self, EVAL_INVALID);
