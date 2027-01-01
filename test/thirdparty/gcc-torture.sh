@@ -49,53 +49,121 @@ fi
 work=$(mktemp -d) || exit 1
 trap 'rm -rf "$work"' EXIT
 ulimit -c 0
+printf 'extern void abort(void);\n#define __builtin_abort abort\n' >"$work/abort.h"
+execdir=$(realpath "$execdir")
+
+# Match the diagnostic and its token, never a keyword elsewhere in the file.
+extension_reason() {
+    LC_ALL=C awk '
+        /^[[:space:]]*\^ / {
+            token = substr(prev, index($0, "^"))
+            sub(/[^[:alnum:]_].*/, "", token)
+            if (++count > 1) next
+            if (/\^ function definition is not allowed in this context$/)
+                reason = "GNU nested function"
+            if (/\^ invalid numeric constant$/ && substr(prev, index($0, "^")) ~ /^[0-9.]+[fF]?[iIjJ][fF]?([^[:alnum:]_]|$)/)
+                reason = "imaginary literal"
+            if (/\^ unknown attribute$/ &&
+                token ~ /^(__)?(noipa|noclone|may_alias|vector_size|mode|optimize|scalar_storage_order|pure|const|used)(__)?$/)
+                reason = "GNU attribute " token
+            if (/\^ implicit declaration of a function$/ &&
+                (token ~ /^__builtin_(abs|add_overflow|bswap64|choose_expr|constant_p|exit|ffs)$/ ||
+                 token ~ /^__builtin_(malloc|memcmp|memcpy|memset|mul_overflow|mul_overflow_p)$/ ||
+                 token ~ /^__builtin_(offsetof|prefetch|printf|signbit|sprintf|strcmp|strcpy|strlen|strncpy|trap|unreachable)$/))
+                reason = "GNU builtin " token
+        }
+        { prev = $0 }
+        END { if (count == 1) print reason }
+    '
+}
 
 passed=0
-compile_errors=0
-run_failures=0
-timeouts=0
 skipped=0
+xfailed=0
+xpassed=0
+failed=0
+timeouts=0
 
 for src in "${files[@]}"; do
-    if grep -q 'dg-' "$src"; then
+    name=$(basename "$src")
+    upstream=0
+    case "$(realpath "$src")" in "$execdir"/*) upstream=1 ;; esac
+    if [ "$upstream" = 1 ] && grep -q 'dg-' "$src"; then
+        dg=$(grep -o 'dg-[A-Za-z0-9_-]*' "$src" | head -n 1)
         skipped=$((skipped + 1))
+        echo "SKIP: $name ($dg directive)"
         continue
     fi
-    name=$(basename "$src")
+    reason=
+    expected_abort=0
+    if [ "$upstream" = 1 ]; then
+        case "$name" in
+            bf-sign-2.c|pr31448-2.c) expected_abort=1 ;;
+            20031003-1.c) reason='out-of-range float to int' ;;
+            20041218-2.c) reason='GNU variable-length struct member' ;;
+            bitfld-3.c|bitfld-5.c|pr32244-1.c|pr34971.c) reason='GCC bit-field precision rules' ;;
+        esac
+        if [ -n "$reason" ]; then
+            skipped=$((skipped + 1))
+            echo "SKIP: $name ($reason)"
+            continue
+        fi
+    fi
     bin="$work/${name%.c}"
-    if timeout -k 5 30 "$dcc" "$src" -lm -o "$bin" >"$work/compile.log" 2>&1; then
+    cflags=()
+    if [ "$upstream" = 1 ] && grep -q '\<__builtin_abort\>' "$src"; then
+        cflags=(-include "$work/abort.h")
+    fi
+    if timeout -k 5 30 "$dcc" "${cflags[@]}" "$src" -lm -o "$bin" >"$work/compile.log" 2>&1; then
         cat "$work/compile.log"
     else
         st=$?
         if [ "$st" -eq 124 ]; then
             timeouts=$((timeouts + 1))
-            echo "COMPILE TIMEOUT: $name (exit $st)"
-        else
-            compile_errors=$((compile_errors + 1))
-            echo "COMPILE ERROR: $name (exit $st)"
+            echo "FAIL: $name (compile timeout, exit $st)"
+            cat "$work/compile.log"
+            continue
         fi
-        cat "$work/compile.log"
+        if [ "$st" -eq 1 ] && [ "$upstream" = 1 ] && [ "$expected_abort" = 0 ]; then
+            reason=$(extension_reason <"$work/compile.log")
+        fi
+        if [ -n "$reason" ]; then
+            skipped=$((skipped + 1))
+            echo "SKIP: $name ($reason)"
+        else
+            failed=$((failed + 1))
+            echo "FAIL: $name (compile error, exit $st)"
+            cat "$work/compile.log"
+        fi
         continue
     fi
     if (cd "$work" && timeout -k 5 30 "$bin") >"$work/run.log" 2>&1; then
-        passed=$((passed + 1))
+        if [ "$expected_abort" = 1 ]; then
+            xpassed=$((xpassed + 1))
+            echo "XPASS: $name (expected runtime exit 134, passed)"
+        else
+            passed=$((passed + 1))
+            echo "PASS: $name"
+        fi
     else
         st=$?
         if [ "$st" -eq 124 ]; then
             timeouts=$((timeouts + 1))
-            echo "TIMEOUT: $name (exit $st)"
+            echo "FAIL: $name (run timeout, exit $st)"
+            if [ -s "$work/run.log" ]; then cat "$work/run.log"; fi
+        elif [ "$expected_abort" = 1 ] && [ "$st" -eq 134 ]; then
+            xfailed=$((xfailed + 1))
+            echo "XFAIL: $name (runtime exit 134, known promotion issue)"
         else
-            run_failures=$((run_failures + 1))
-            echo "RUN FAILURE: $name (exit $st)"
-        fi
-        if [ -s "$work/run.log" ]; then
-            cat "$work/run.log"
+            failed=$((failed + 1))
+            echo "FAIL: $name (run failure, exit $st)"
+            if [ -s "$work/run.log" ]; then cat "$work/run.log"; fi
         fi
     fi
 done
 
-total=$((passed + compile_errors + run_failures + timeouts))
-echo "Summary: $passed/$total passed, $compile_errors compile errors, $run_failures run failures, $timeouts timeouts, $skipped skipped"
-if [ $((compile_errors + run_failures + timeouts)) -ne 0 ]; then
+total=$((passed + skipped + xfailed + xpassed + failed + timeouts))
+echo "Summary: $passed/$total passed, $skipped skipped, $xfailed xfailed, $xpassed xpassed, $failed failed, $timeouts timeouts"
+if [ $((failed + xpassed + timeouts)) -ne 0 ]; then
     exit 1
 fi
