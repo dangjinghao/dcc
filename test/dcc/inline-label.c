@@ -6,6 +6,13 @@ done:
   return 1;
 }
 
+__attribute__((always_inline)) inline int always_omitted(void) {
+  static void *const target = &&done;
+  goto *target;
+done:
+  return 3;
+}
+
 inline int retained(void) {
   static void *const target = &&done;
   goto *target;

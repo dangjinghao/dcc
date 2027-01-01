@@ -5,6 +5,7 @@
 #include <llvm-c/Core.h>
 #include <llvm-c/Target.h>
 #include <llvm-c/TargetMachine.h>
+#include <llvm-c/Transforms/PassBuilder.h>
 #include <llvm-c/Types.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -1140,7 +1141,12 @@ static void llvm_add_enum_attr(LLVMValueRef v, const char *name) {
 
 static void llvm_set_value_attr(Obj *o, LLVMValueRef v) {
   if (o->kind == OBJ_FUNCTION) {
-    if (o->is_inline)
+    // GNU policy overrides the C11 inline hint.
+    if (o->inline_policy == INLINE_ALWAYS)
+      llvm_add_enum_attr(v, "alwaysinline");
+    else if (o->inline_policy == INLINE_NEVER)
+      llvm_add_enum_attr(v, "noinline");
+    else if (o->is_inline)
       llvm_add_enum_attr(v, "inlinehint");
     if (o->is_noreturn)
       llvm_add_enum_attr(v, "noreturn");
@@ -1161,6 +1167,10 @@ static void llvm_set_value_attr(Obj *o, LLVMValueRef v) {
   if (!o->is_definition) {
     LLVMSetLinkage(v, LLVMExternalLinkage);
   }
+  // A pure inline always_inline body is only for inlining, not an external
+  // definition.
+  if (is_inline_definition(o) && !should_skip_inline_definition(o))
+    LLVMSetLinkage(v, LLVMAvailableExternallyLinkage);
   if (o->linkage == LINK_EXTERNAL && o->visibility != VISIBILITY_UNSPECIFIED) {
     LLVMSetVisibility(v, o->visibility == VISIBILITY_HIDDEN
                              ? LLVMHiddenVisibility
@@ -3424,7 +3434,7 @@ static void codegen_global_declare(Obj *var) {
       LLVMTypeRef ty = type_convert(var->ty);
       vr = LLVMAddFunction(M, get_var_real_name(var), ty);
     }
-    if (var->is_definition && !is_inline_definition(var)) {
+    if (var->is_definition && !should_skip_inline_definition(var)) {
       // create entry block early to avoid some blocks that created in global
       // declare process be the first block. e.g. int F(){ static void
       // *p[]={&&v41,&&v42,&&v43}; int i=0; goto *p[0]; v41:i++; v42:i++;
@@ -3442,8 +3452,11 @@ static void codegen_global_declare(Obj *var) {
   var->codegen_data = (intptr_t)vr;
 }
 
-// stage 2. initialize global variable
-static void codegen_global_init(Obj *prog) {
+// stage 2. initialize global variable. Returns whether any emitted function
+// definition uses always_inline, so the always-inline pass only runs when
+// needed.
+static bool codegen_global_init(Obj *prog) {
+  bool has_always_inline = false;
   for (Obj *var = prog; var; var = var->next) {
     if (!var->is_live) {
       continue;
@@ -3488,10 +3501,25 @@ static void codegen_global_init(Obj *prog) {
       continue;
     }
     if (var->kind == OBJ_FUNCTION && var->is_definition &&
-        !is_inline_definition(var)) {
+        !should_skip_inline_definition(var)) {
       build_function_body(var);
+      if (var->inline_policy == INLINE_ALWAYS)
+        has_always_inline = true;
       continue;
     }
+  }
+  return has_always_inline;
+}
+
+static void run_always_inline_pass(LLVMTargetMachineRef T) {
+  LLVMPassBuilderOptionsRef options = LLVMCreatePassBuilderOptions();
+  LLVMErrorRef err = LLVMRunPasses(M, "always-inline", T, options);
+  LLVMDisposePassBuilderOptions(options);
+  if (err) {
+    char *msg = LLVMGetErrorMessage(err);
+    char *detail = format("%s", msg);
+    LLVMDisposeErrorMessage(msg);
+    error("LLVM always-inline pass failed: %s", detail);
   }
 }
 
@@ -3526,7 +3554,8 @@ void codegen(TranslationUnit *tu, FILE *out, bool gen_asm) {
 
   codegen_global_declare(tu->globals);
 
-  codegen_global_init(tu->globals);
+  if (codegen_global_init(tu->globals))
+    run_always_inline_pass(T);
   if (!opt_skip_verify) {
     if (LLVMVerifyModule(M, LLVMPrintMessageAction, NULL)) {
       error("Failed to verify module %s", module_id);

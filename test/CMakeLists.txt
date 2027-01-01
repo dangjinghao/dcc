@@ -141,6 +141,20 @@ set_tests_properties(stage1/gnu-noreturn-ir PROPERTIES
 )
 add_dependencies(test_stage1 dcc)
 
+add_test(
+    NAME stage1/inline-attributes-ir
+    COMMAND "$<TARGET_FILE:dcc>" -S -emit-llvm -o -
+        "${CMAKE_CURRENT_SOURCE_DIR}/dcc/inline-attributes.c"
+)
+set_tests_properties(stage1/inline-attributes-ir PROPERTIES
+    LABELS stage1
+    PASS_REGULAR_EXPRESSION
+        "call i32 @never_sub[(].*call i32 @conflict_first[(].*call i32 @conflict_second[(].*attributes #[0-9]+ = [{] alwaysinline [}].*attributes #[0-9]+ = [{] noinline [}]"
+    FAIL_REGULAR_EXPRESSION
+        "call i32 @(always_add|always_alias|redecl_always|prefix_a|prefix_b|pure_inline_always)[(]|@(plain_function|postfix_b)[(][^)]*[)] #[0-9]+"
+)
+add_dependencies(test_stage1 dcc)
+
 function(_dcc_add_parser_error_test name pattern)
     add_test(
         NAME stage1/astrepr-${name}

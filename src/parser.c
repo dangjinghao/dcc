@@ -40,6 +40,8 @@ typedef struct {
   int align;
   Visibility visibility;
   Token *visibility_tok;
+  InlinePolicy inline_policy;
+  Token *inline_tok;
 } VarAttr;
 
 // Parameter declaration names belong to the declarator being parsed, not to
@@ -772,6 +774,38 @@ static void warn_ignored_noreturn(Parser *p, Token *tok) {
     warn_tok(tok, "'noreturn' attribute ignored");
 }
 
+static void warn_ignored_inline(Parser *p, InlinePolicy policy, Token *tok) {
+  if (!tok || p->trial_depth)
+    return;
+  warn_tok(tok, "'%s' attribute ignored",
+           policy == INLINE_ALWAYS ? "always_inline" : "noinline");
+}
+
+// Merge GNU inline attributes: same values are harmless, while a conflict
+// follows Clang and keeps noinline.
+static InlinePolicy merge_inline_policy(Parser *p, InlinePolicy old,
+                                        InlinePolicy policy, Token *tok) {
+  if (policy == INLINE_DEFAULT)
+    return old;
+  if (old == INLINE_DEFAULT || old == policy)
+    return policy;
+  if (!p->trial_depth)
+    warn_tok(tok, "'always_inline' and 'noinline' attributes conflict; "
+                  "using 'noinline'");
+  return INLINE_NEVER;
+}
+
+static void set_inline_policy(Parser *p, VarAttr *attr, InlinePolicy policy,
+                              Token *tok) {
+  if (!attr) {
+    warn_ignored_inline(p, policy, tok);
+    return;
+  }
+  attr->inline_policy =
+      merge_inline_policy(p, attr->inline_policy, policy, tok);
+  attr->inline_tok = tok;
+}
+
 // declspec = ("void" | "_Bool" | "char" | "short" | "int" | "long"
 //             | "typedef" | "static" | "extern" | "inline"
 //             | "_Thread_local" | "__thread"
@@ -1055,6 +1089,8 @@ static Type *declspec(Parser *p, VarAttr *attr) {
     reject_noreturn(attr->noreturn_tok);
     if (attr->is_typedef)
       warn_ignored_noreturn(p, attr->gnu_noreturn_tok);
+    if (attr->inline_policy != INLINE_DEFAULT)
+      warn_ignored_inline(p, attr->inline_policy, attr->inline_tok);
   }
 
   if (is_atomic && is_agg_type(ty))
@@ -1586,8 +1622,12 @@ static void after_declaration(Parser *p, Obj *var, VarAttr *prefix) {
   if (var->kind == OBJ_FUNCTION) {
     if (attr.noreturn_tok || attr.gnu_noreturn_tok)
       var->is_noreturn = true;
+    var->inline_policy = merge_inline_policy(
+        p, var->inline_policy, attr.inline_policy, attr.inline_tok);
   } else {
     warn_ignored_noreturn(p, attr.gnu_noreturn_tok);
+    if (attr.inline_policy != INLINE_DEFAULT)
+      warn_ignored_inline(p, attr.inline_policy, attr.inline_tok);
   }
   if (attr.visibility == VISIBILITY_UNSPECIFIED)
     return;
@@ -3135,6 +3175,8 @@ static Expr *parse_prefix(Parser *p, bool allow_cast) {
   if (tok->kind == TK_LOGAND) {
     if (!p->fn)
       error_tok(tok, "label address used outside of a function");
+    if (p->fn->obj->fn)
+      p->fn->obj->fn->has_label_address = true;
     LabelValExpr *node = new_label_val_expr(tok);
     advance(p);
     node->label = parse_label_ref(p, &node->unique_label, NULL);
@@ -3179,6 +3221,8 @@ static void struct_members(Parser *p, Type *ty) {
     Type *basety = declspec(p, &attr);
     reject_noreturn(attr.noreturn_tok);
     warn_ignored_noreturn(p, attr.gnu_noreturn_tok);
+    if (attr.inline_policy != INLINE_DEFAULT)
+      warn_ignored_inline(p, attr.inline_policy, attr.inline_tok);
     if (attr.is_tls)
       error_tok(start,
                 "_Thread_local is not allowed on a struct or union member");
@@ -3291,10 +3335,14 @@ static void attribute_list(Parser *p, Type *ty, bool record_definition,
 
       if (consume_text(p, "warn_unused_result") ||
           consume_text(p, "__warn_unused_result__") ||
-          consume_text(p, "unused") || consume_text(p, "__unused__") ||
-          consume_text(p, "always_inline") ||
-          consume_text(p, "__always_inline__")) {
-        // Diagnostics and inlining policy are not implemented yet.
+          consume_text(p, "unused") || consume_text(p, "__unused__")) {
+        continue;
+      }
+
+      if (check_text(p, "always_inline") ||
+          check_text(p, "__always_inline__")) {
+        Token *tok = advance(p);
+        set_inline_policy(p, attr, INLINE_ALWAYS, tok);
         continue;
       }
 
@@ -3318,7 +3366,9 @@ static void attribute_list(Parser *p, Type *ty, bool record_definition,
         continue;
       }
 
-      if (consume_text(p, "noinline") || consume_text(p, "__noinline__")) {
+      if (check_text(p, "noinline") || check_text(p, "__noinline__")) {
+        Token *tok = advance(p);
+        set_inline_policy(p, attr, INLINE_NEVER, tok);
         continue;
       }
 
@@ -4502,11 +4552,12 @@ void parse(TranslationUnit *tu) {
 
   finalize_tentative_definitions(tu);
 
-  // A later extern can still require the body. Otherwise its private
-  // initializers (including label addresses) must not reach code generation.
+  // A later extern can still require the body. Otherwise a skipped pure inline
+  // definition's private initializers (including label addresses) must not
+  // reach code generation.
   for (int i = 0; i < p->inline_objects.len; i++) {
     InlineObject item = p->inline_objects.data[i];
-    if (is_inline_definition(item.owner))
+    if (should_skip_inline_definition(item.owner))
       item.object->is_live = false;
   }
   free(p->inline_objects.data);

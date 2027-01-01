@@ -842,6 +842,13 @@ typedef enum {
   VISIBILITY_HIDDEN,
 } Visibility;
 
+// GNU always_inline/noinline policy, independent of C11 inline/linkage.
+typedef enum {
+  INLINE_DEFAULT = 0,
+  INLINE_ALWAYS,
+  INLINE_NEVER,
+} InlinePolicy;
+
 struct Function {
   Stmt *body;
   ObjArray locals;
@@ -849,6 +856,7 @@ struct Function {
   // Explicit alloca has an independent lifetime and computed goto can enter
   // VLA scopes; conservatively disable all VLA restores in such functions.
   bool disable_vla_restore;
+  bool has_label_address;
 };
 
 struct Obj {
@@ -878,8 +886,10 @@ struct Obj {
   uint32_t is_compound_literal : 1;
   // Explicit GNU visibility attribute; distinct from the default setting.
   Visibility visibility : 2;
+  // GNU always_inline/noinline policy; independent of C11 is_inline.
+  InlinePolicy inline_policy : 2;
 
-  uint32_t __unused__ : 22;
+  uint32_t __unused__ : 20;
 
   int align; // alignment
 
@@ -899,6 +909,14 @@ struct Obj {
 static inline bool is_inline_definition(Obj *fn) {
   return fn->kind == OBJ_FUNCTION && fn->is_definition &&
          fn->linkage == LINK_EXTERNAL && !fn->requires_external_definition;
+}
+
+// Pure C11 inline definitions are skipped unless GNU always_inline needs a
+// body available for the always-inline pass.
+static inline bool should_skip_inline_definition(Obj *fn) {
+  // Always_inline bodies with label addresses must not leave blockaddress.
+  return is_inline_definition(fn) && (fn->inline_policy != INLINE_ALWAYS ||
+                                      (fn->fn && fn->fn->has_label_address));
 }
 
 typedef enum {

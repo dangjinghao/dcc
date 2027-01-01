@@ -68,7 +68,7 @@ if(DCC_BACKEND STREQUAL "llvm")
         set(DCC_LLVM_LIBS LLVM)
     else()
         # https://llvm.org/docs/CMake.html#embedding-llvm-in-your-project
-        llvm_map_components_to_libnames(llvm_libs support core analysis native)
+        llvm_map_components_to_libnames(llvm_libs support core analysis native passes)
         set(DCC_LLVM_LIBS ${llvm_libs})
     endif()
     target_link_libraries(dcc PRIVATE ${DCC_LLVM_LIBS})
