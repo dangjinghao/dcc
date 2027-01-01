@@ -38,6 +38,7 @@ typedef struct {
   // the strict _Noreturn placement diagnostics.
   Token *gnu_noreturn_tok;
   int align;
+  bool is_packed;
   Visibility visibility;
   Token *visibility_tok;
   InlinePolicy inline_policy;
@@ -3084,6 +3085,11 @@ static Expr *size_or_align_of_node(Expr *node, bool is_sizeof, Token *tok) {
       align = var->align;
     return new_ulong(align, tok);
   }
+  if (node->kind == ND_MEMBER) {
+    Member *mem = as_member_expr(node)->member;
+    if (mem && mem->align > 0)
+      return new_ulong(mem->align, tok);
+  }
   return new_ulong(type_align(node->ty), tok);
 }
 
@@ -3204,9 +3210,13 @@ static void check_complete_member(Token *tok, Type *ty) {
 }
 
 static void set_member_align(Member *mem, VarAttr *attr) {
-  int natural = type_align(mem->ty);
-  mem->align = MAX(natural, attr->align);
-  mem->has_explicit_align = attr->align >= natural;
+  mem->align = attr->align;
+  mem->is_packed = attr->is_packed;
+}
+
+static int effective_member_align(Record *record, Member *mem) {
+  int base = record->is_packed || mem->is_packed ? 1 : type_align(mem->ty);
+  return MAX(mem->align, base);
 }
 
 // struct-members = (declspec declarator (","  declarator)* ";")*
@@ -3254,12 +3264,13 @@ static void struct_members(Parser *p, Type *ty) {
       Declarator decl = declarator(p, basety);
       mem->ty = decl.ty;
       check_complete_member(decl.name ? decl.name : start, mem->ty);
+      VarAttr mattr = attr;
       if (check(p, TK___ATTRIBUTE__)) {
-        attribute_list(p, ty, true, NULL);
+        attribute_list(p, mem->ty, false, &mattr);
       }
       mem->name = decl.name;
       mem->idx = idx++;
-      set_member_align(mem, &attr);
+      set_member_align(mem, &mattr);
 
       if (consume(p, TK_COLON)) {
         mem->is_bitfield = true;
@@ -3308,7 +3319,9 @@ static void attribute_list(Parser *p, Type *ty, bool record_definition,
       first = false;
 
       if (consume_text(p, "packed") || consume_text(p, "__packed__")) {
-        if (record_definition && is_agg_type(ty))
+        if (attr)
+          attr->is_packed = true;
+        else if (record_definition && is_agg_type(ty))
           ty->record->is_packed = true;
         continue;
       }
@@ -3572,11 +3585,11 @@ static Type *struct_decl(Parser *p) {
   // Assign offsets within the struct to members.
   int64_t bits = 0;
 
+  // Effective alignment is applied after the closing brace so a trailing
+  // packed attribute is accounted for.
   for (Member *mem = record->members; mem; mem = mem->next) {
+    mem->align = effective_member_align(record, mem);
     int mem_size = type_size(mem->ty);
-    // Packed suppresses natural member alignment, but not an explicit
-    // alignment such as _Alignas.
-    bool honor_align = !record->is_packed || mem->has_explicit_align;
     if (mem->is_bitfield && mem->bit_width == 0) {
       // Zero-width anonymous bitfield has a special meaning.
       // It affects only alignment.
@@ -3590,13 +3603,12 @@ static Type *struct_decl(Parser *p) {
       mem->bit_offset = (int)(bits % (sz * 8));
       bits += mem->bit_width;
     } else {
-      if (honor_align)
-        bits = align_to64(bits, (int64_t)mem->align * 8);
+      bits = align_to64(bits, (int64_t)mem->align * 8);
       mem->offset = (int)(bits / 8);
       bits += (int64_t)mem_size * 8;
     }
 
-    if (honor_align && align < mem->align)
+    if (align < mem->align)
       align = mem->align;
   }
 
@@ -3620,8 +3632,8 @@ static Type *union_decl(Parser *p) {
   int align = type_align(ty);
   int size = type_size(ty);
   for (Member *mem = record->members; mem; mem = mem->next) {
-    bool honor_align = !record->is_packed || mem->has_explicit_align;
-    if (honor_align && align < mem->align)
+    mem->align = effective_member_align(record, mem);
+    if (align < mem->align)
       align = mem->align;
     int mem_size = type_size(mem->ty);
     if (size < mem_size)

@@ -189,10 +189,10 @@ struct Member {
   int idx;
   int align;
   int offset;
+  bool is_packed;
 
   // Bitfield
   bool is_bitfield;
-  bool has_explicit_align;
   int bit_offset;
   int bit_width;
 };

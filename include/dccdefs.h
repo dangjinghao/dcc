@@ -4,7 +4,8 @@
 #define __DCC_PROBE_SECOND(_0, _1, ...) _1
 #define __DCC_PROBE(_x) __DCC_PROBE_SECOND(_x, 0, 0)
 
-// aligned is not reported yet: postfix aligned on a member is still broken.
+// aligned is not reported yet: bare aligned is ignored on record definitions
+// and typedefs.
 #define __DCC_ATTR_packed ~, 1
 #define __DCC_ATTR_visibility ~, 1
 #define __DCC_ATTR_noreturn ~, 1
