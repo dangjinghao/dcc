@@ -22,7 +22,8 @@ typedef enum {
 } memory_order;
 
 #define ATOMIC_FLAG_INIT 0
-#define atomic_init(addr, val) (*(addr) = (val))
+#define ATOMIC_VAR_INIT(value) (value)
+#define atomic_init(addr, val) ((void)(*(addr) = (val)))
 #define kill_dependency(x) (x)
 #define atomic_thread_fence(order) __builtin_atomic_thread_fence((order))
 #define atomic_signal_fence(order) __builtin_atomic_signal_fence((order))
