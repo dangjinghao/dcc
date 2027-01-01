@@ -2033,11 +2033,18 @@ static void array_initializer2(Parser *p, Initializer *init, int i) {
   }
 }
 
+// Unnamed bit-fields affect layout but consume no initializer.
+static Member *skip_unnamed_bitfields(Member *mem) {
+  while (mem && mem->is_bitfield && !mem->name)
+    mem = mem->next;
+  return mem;
+}
+
 // struct-initializer1 = "{" initializer ("," initializer)* ","? "}"
 static void struct_initializer1(Parser *p, Initializer *init) {
   expect(p, TK_LBRACE);
 
-  Member *mem = init->ty->record->members;
+  Member *mem = skip_unnamed_bitfields(init->ty->record->members);
   bool first = true;
 
   while (!consume_end(p)) {
@@ -2048,13 +2055,13 @@ static void struct_initializer1(Parser *p, Initializer *init) {
     if (check(p, TK_DOT)) {
       mem = struct_designator(p, init->ty);
       designation(p, init->children[mem->idx]);
-      mem = mem->next;
+      mem = skip_unnamed_bitfields(mem->next);
       continue;
     }
 
     if (mem) {
       initializer2(p, init->children[mem->idx]);
-      mem = mem->next;
+      mem = skip_unnamed_bitfields(mem->next);
     } else {
       skip_excess_element(p);
     }
@@ -2065,7 +2072,8 @@ static void struct_initializer1(Parser *p, Initializer *init) {
 static void struct_initializer2(Parser *p, Initializer *init, Member *mem) {
   bool first = true;
 
-  for (; mem && !is_end(p); mem = mem->next) {
+  for (mem = skip_unnamed_bitfields(mem); mem && !is_end(p);
+       mem = skip_unnamed_bitfields(mem->next)) {
     Token *start = peek(p);
 
     if (!first)
@@ -2103,14 +2111,15 @@ static void union_initializer(Parser *p, Initializer *init) {
     }
   }
 
-  init->mem = init->ty->record->members;
+  init->mem = skip_unnamed_bitfields(init->ty->record->members);
 
   if (consume(p, TK_LBRACE)) {
-    initializer2(p, init->children[0]);
+    if (init->mem)
+      initializer2(p, init->children[init->mem->idx]);
     consume(p, TK_COMMA);
     expect(p, TK_RBRACE);
-  } else {
-    initializer2(p, init->children[0]);
+  } else if (init->mem) {
+    initializer2(p, init->children[init->mem->idx]);
   }
 }
 
@@ -3226,6 +3235,10 @@ static int effective_member_align(Record *record, Member *mem) {
   return MAX(mem->align, base);
 }
 
+static bool is_zero_width_bitfield(Member *mem) {
+  return mem->is_bitfield && mem->bit_width == 0;
+}
+
 // struct-members = (declspec declarator (","  declarator)* ";")*
 static void struct_members(Parser *p, Type *ty) {
   Member head = {};
@@ -3608,10 +3621,11 @@ static Type *struct_decl(Parser *p) {
   for (Member *mem = record->members; mem; mem = mem->next) {
     mem->align = effective_member_align(record, mem);
     int mem_size = type_size(mem->ty);
-    if (mem->is_bitfield && mem->bit_width == 0) {
-      // Zero-width anonymous bitfield has a special meaning.
-      // It affects only alignment.
+    if (is_zero_width_bitfield(mem)) {
+      // Zero-width anonymous bitfield aligns the next bit position but does
+      // not contribute to the record's alignment.
       bits = align_to64(bits, (int64_t)mem_size * 8);
+      continue;
     } else if (mem->is_bitfield) {
       int sz = mem_size;
       if (bits / (sz * 8) != (bits + mem->bit_width - 1) / (sz * 8))
@@ -3650,6 +3664,8 @@ static Type *union_decl(Parser *p) {
   int align = type_align(ty);
   int size = type_size(ty);
   for (Member *mem = record->members; mem; mem = mem->next) {
+    if (is_zero_width_bitfield(mem))
+      continue;
     mem->align = effective_member_align(record, mem);
     if (align < mem->align)
       align = mem->align;
