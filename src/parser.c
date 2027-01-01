@@ -34,6 +34,9 @@ typedef struct {
   bool is_inline;
   bool is_tls;
   Token *noreturn_tok;
+  // GNU noreturn/__noreturn__ is tracked separately so it does not widen
+  // the strict _Noreturn placement diagnostics.
+  Token *gnu_noreturn_tok;
   int align;
   Visibility visibility;
   Token *visibility_tok;
@@ -764,6 +767,11 @@ static void reject_noreturn(Token *tok) {
     error_tok(tok, "'_Noreturn' can only appear on functions");
 }
 
+static void warn_ignored_noreturn(Parser *p, Token *tok) {
+  if (tok && !p->trial_depth)
+    warn_tok(tok, "'noreturn' attribute ignored");
+}
+
 // declspec = ("void" | "_Bool" | "char" | "short" | "int" | "long"
 //             | "typedef" | "static" | "extern" | "inline"
 //             | "_Thread_local" | "__thread"
@@ -1043,8 +1051,11 @@ static Type *declspec(Parser *p, VarAttr *attr) {
     advance(p);
   }
 
-  if (attr && (attr->is_typedef || check(p, TK_SEMICOLON)))
+  if (attr && (attr->is_typedef || check(p, TK_SEMICOLON))) {
     reject_noreturn(attr->noreturn_tok);
+    if (attr->is_typedef)
+      warn_ignored_noreturn(p, attr->gnu_noreturn_tok);
+  }
 
   if (is_atomic && is_agg_type(ty))
     error_tok(peek(p), "Unsupported feature: atomic aggregate declaration");
@@ -1568,6 +1579,15 @@ static void after_declaration(Parser *p, Obj *var, VarAttr *prefix) {
       continue;
     }
     break;
+  }
+  // Merge prefix and postfix _Noreturn/GNU noreturn into the existing object
+  // flag before visibility can return early. GNU noreturn on non-functions is
+  // diagnosed and ignored rather than changing the type.
+  if (var->kind == OBJ_FUNCTION) {
+    if (attr.noreturn_tok || attr.gnu_noreturn_tok)
+      var->is_noreturn = true;
+  } else {
+    warn_ignored_noreturn(p, attr.gnu_noreturn_tok);
   }
   if (attr.visibility == VISIBILITY_UNSPECIFIED)
     return;
@@ -2412,7 +2432,7 @@ static Stmt *stmt(Parser *p) {
     ReturnStmt *node = new_return_stmt(tok);
     advance(p);
     if (p->fn->obj->is_noreturn)
-      warn_tok(tok, "function declared '_Noreturn' should not return");
+      warn_tok(tok, "function declared 'noreturn' should not return");
     Type *ty = p->fn->obj->ty->func.ret;
     if (consume(p, TK_SEMICOLON)) {
       if (type_kind(ty) != TY_VOID)
@@ -3158,6 +3178,7 @@ static void struct_members(Parser *p, Type *ty) {
     VarAttr attr = {};
     Type *basety = declspec(p, &attr);
     reject_noreturn(attr.noreturn_tok);
+    warn_ignored_noreturn(p, attr.gnu_noreturn_tok);
     if (attr.is_tls)
       error_tok(start,
                 "_Thread_local is not allowed on a struct or union member");
@@ -3277,7 +3298,12 @@ static void attribute_list(Parser *p, Type *ty, bool record_definition,
         continue;
       }
 
-      if (consume_text(p, "__noreturn__")) {
+      if (check_text(p, "noreturn") || check_text(p, "__noreturn__")) {
+        Token *tok = advance(p);
+        if (attr)
+          attr->gnu_noreturn_tok = tok;
+        else
+          warn_ignored_noreturn(p, tok);
         continue;
       }
 
@@ -3303,10 +3329,6 @@ static void attribute_list(Parser *p, Type *ty, bool record_definition,
         // parse.
         if (!p->trial_depth)
           warn_tok(tok, "'stdcall' attribute ignored on x86-64");
-        continue;
-      }
-
-      if (consume_text(p, "noreturn")) {
         continue;
       }
 
@@ -4347,8 +4369,6 @@ static bool parse_func_decl(Parser *p, VarAttr *attr, Declarator *decl,
   if (is_global && linkage == LINK_EXTERNAL &&
       (!attr->is_inline || attr->is_extern))
     fn->requires_external_definition = true;
-  if (attr->noreturn_tok)
-    fn->is_noreturn = true;
   bind_var(p, name_tok, name_str, fn);
   after_declaration(p, fn, attr);
 

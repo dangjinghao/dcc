@@ -127,6 +127,20 @@ set_tests_properties(stage1/visibility-ir PROPERTIES
 )
 add_dependencies(test_stage1 dcc)
 
+add_test(
+    NAME stage1/gnu-noreturn-ir
+    COMMAND "$<TARGET_FILE:dcc>" -S -emit-llvm -o -
+        "${CMAKE_CURRENT_SOURCE_DIR}/dcc/gnu-noreturn.c"
+)
+set_tests_properties(stage1/gnu-noreturn-ir PROPERTIES
+    LABELS stage1
+    PASS_REGULAR_EXPRESSION
+        "define void @gnu_marked[(][)] #[0-9]+.*attributes #[0-9]+ = [{] noreturn [}]"
+    FAIL_REGULAR_EXPRESSION
+        "define void @gnu_postfix_plain[(][)] #|define i32 @gnu_plain_params[(][^)]*[)] #|define void @gnu_(late_decl|block|prefix_a|prefix_b|postfix_marked|repeated)[(][)] [{]"
+)
+add_dependencies(test_stage1 dcc)
+
 function(_dcc_add_parser_error_test name pattern)
     add_test(
         NAME stage1/astrepr-${name}
