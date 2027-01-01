@@ -3069,6 +3069,13 @@ static bool is_flexible_member_ref(Expr *node) {
 }
 
 static Expr *size_or_align_of_node(Expr *node, bool is_sizeof, Token *tok) {
+  if (node->kind == ND_MEMBER) {
+    Member *mem = as_member_expr(node)->member;
+    if (mem && mem->is_bitfield)
+      error_tok(tok, is_sizeof
+                         ? "invalid application of 'sizeof' to bit-field"
+                         : "invalid application of '_Alignof' to bit-field");
+  }
   if (is_sizeof && is_flexible_member_ref(node))
     error_tok(tok, "invalid application of 'sizeof' to flexible array "
                    "member of incomplete type");
@@ -3274,7 +3281,20 @@ static void struct_members(Parser *p, Type *ty) {
 
       if (consume(p, TK_COLON)) {
         mem->is_bitfield = true;
-        mem->bit_width = const_expr(p);
+        Token *width_tok = peek(p);
+        int64_t width = const_expr(p);
+        if (is_atomic_type(mem->ty) || !is_integer(mem->ty))
+          error_tok(mem->name ? mem->name : start,
+                    "bit-field has invalid type");
+        if (width < 0)
+          error_tok(width_tok, "negative width in bit-field");
+        if (width == 0 && mem->name)
+          error_tok(width_tok, "zero width for bit-field");
+        int64_t max_width =
+            type_kind(mem->ty) == TY_BOOL ? 1 : (int64_t)type_size(mem->ty) * 8;
+        if (width > max_width)
+          error_tok(width_tok, "width of bit-field exceeds its type");
+        mem->bit_width = (int)width;
       }
 
       cur = cur->next = mem;
