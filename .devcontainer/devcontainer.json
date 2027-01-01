@@ -23,5 +23,5 @@
 
       // Uncomment to connect as root instead. More info: https://aka.ms/dev-containers-non-root.
       // "remoteUser": "root"
-      "postCreateCommand": "sudo apt update && sudo apt install llvm-dev clangd clang cmake gdb clang-format pre-commit file tcl-dev -y && pre-commit install"
+      "postCreateCommand": "sudo apt update && sudo apt install llvm-dev clangd clang cmake gdb clang-format pre-commit file tcl-dev tzdata-legacy -y && pre-commit install"
     }

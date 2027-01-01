@@ -19,21 +19,6 @@ diff --git a/Tools/peg_generator/pegen/build.py b/Tools/peg_generator/pegen/buil
 +    extra_link_args.append("-Wl,-Bsymbolic-functions")
      if keep_asserts:
          extra_compile_args.append("-UNDEBUG")
-diff --git a/Lib/test/test_email/test_utils.py b/Lib/test/test_email/test_utils.py
---- a/Lib/test/test_email/test_utils.py
-+++ b/Lib/test/test_email/test_utils.py
-@@ -129,5 +129,10 @@
-     @unittest.skipUnless(os.path.exists('/usr/share/zoneinfo') or
-                          os.path.exists('/usr/lib/zoneinfo'),
-                          "Can't find the Olson's TZ database")
--    @test.support.run_with_tz('Europe/Kiev')
-+    @test.support.run_with_tz(
-+        'Europe/Kyiv'
-+        if (os.path.exists('/usr/share/zoneinfo/Europe/Kyiv') or
-+            os.path.exists('/usr/lib/zoneinfo/Europe/Kyiv'))
-+        else 'Europe/Kiev'
-+    )
-     def test_variable_tzname(self):
 PATCH
 
 # Use libmpdec without extended inline assembly.
