@@ -69,17 +69,6 @@ diff --git a/quickjs.c b/quickjs.c
  }
 
  static inline BOOL js_check_stack_overflow(JSRuntime *rt, size_t alloca_size)
-@@ -22097,8 +22099,8 @@
-     }
- }
-
--static void __attribute((unused)) dump_token(JSParseState *s,
--                                             const JSToken *token)
-+static void dump_token(JSParseState *s,
-+                       const JSToken *token)
- {
-     switch(token->val) {
-     case TOK_NUMBER:
 @@ -60597,7 +60599,9 @@
  #elif defined(__x86_64) || defined(__i386__)
  static inline void cpu_pause(void)

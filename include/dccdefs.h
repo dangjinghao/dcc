@@ -48,5 +48,4 @@
 #define __PRETTY_FUNCTION__ __FUNCTION__
 #define linux 1
 #define unix 1
-#define __TINYC__ 1
 #define __dcc__ 1

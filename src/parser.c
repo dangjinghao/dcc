@@ -3268,7 +3268,12 @@ static void attribute_list(Parser *p, Type *ty, bool record_definition,
         continue;
       }
 
-      if (consume_text(p, "__warn_unused_result__")) {
+      if (consume_text(p, "warn_unused_result") ||
+          consume_text(p, "__warn_unused_result__") ||
+          consume_text(p, "unused") || consume_text(p, "__unused__") ||
+          consume_text(p, "always_inline") ||
+          consume_text(p, "__always_inline__")) {
+        // Diagnostics and inlining policy are not implemented yet.
         continue;
       }
 

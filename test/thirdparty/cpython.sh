@@ -7,17 +7,6 @@ SCRIPT_DIR="$(dirname "$(realpath "$0")")"
 git_checkout c75330605d4795850ec74fdc4d69aa5d92f76c00
 
 git apply <<'PATCH'
-diff --git a/Modules/selectmodule.c b/Modules/selectmodule.c
---- a/Modules/selectmodule.c
-+++ b/Modules/selectmodule.c
-@@ -1248,3 +1248,7 @@
- #ifdef HAVE_SYS_EPOLL_H
-+// Some glibc headers erase packed even when __TINYC__ is defined.
-+#pragma push_macro("__attribute__")
-+#undef __attribute__
- #include <sys/epoll.h>
-+#pragma pop_macro("__attribute__")
- #endif
 diff --git a/Tools/peg_generator/pegen/build.py b/Tools/peg_generator/pegen/build.py
 --- a/Tools/peg_generator/pegen/build.py
 +++ b/Tools/peg_generator/pegen/build.py

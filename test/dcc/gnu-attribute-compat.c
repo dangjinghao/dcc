@@ -31,6 +31,19 @@ int apply_nested_parens(
     int (__attribute__((__format__(__printf__, 1, 2))) int));
 int apply_nested_parens(int (*fn)(int)) { return fn(2); }
 
+int __attribute__((warn_unused_result)) warn_unused_result_spelling(void) {
+  return 10;
+}
+int __attribute__((unused)) unused_spelling(void) { return 11; }
+int __attribute__((__unused__)) underscored_unused_spelling(void) { return 12; }
+static inline int __attribute__((always_inline)) always_inline_spelling(void) {
+  return 13;
+}
+static inline int __attribute__((__always_inline__))
+underscored_always_inline_spelling(void) {
+  return 14;
+}
+
 static int add_one(int x) { return x + 1; }
 
 int main(void) {
@@ -47,6 +60,12 @@ int main(void) {
   ASSERT(42, apply_before_attr(add_one));
   ASSERT(2, apply_nested_attrs(add_one));
   ASSERT(3, apply_nested_parens(add_one));
+
+  ASSERT(10, warn_unused_result_spelling());
+  ASSERT(11, unused_spelling());
+  ASSERT(12, underscored_unused_spelling());
+  ASSERT(13, always_inline_spelling());
+  ASSERT(14, underscored_always_inline_spelling());
 
   stdcall_trailing();
   stdcall_leading();
