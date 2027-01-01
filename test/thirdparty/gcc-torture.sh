@@ -95,10 +95,10 @@ for src in "${files[@]}"; do
         continue
     fi
     reason=
+    # Keep expected-abort classification support; no XFAILs remain.
     expected_abort=0
     if [ "$upstream" = 1 ]; then
         case "$name" in
-            bf-sign-2.c|pr31448-2.c) expected_abort=1 ;;
             20031003-1.c) reason='out-of-range float to int' ;;
             20041218-2.c) reason='GNU variable-length struct member' ;;
             bitfld-3.c|bitfld-5.c|pr32244-1.c|pr34971.c) reason='GCC bit-field precision rules' ;;
@@ -125,7 +125,11 @@ for src in "${files[@]}"; do
             continue
         fi
         if [ "$st" -eq 1 ] && [ "$upstream" = 1 ] && [ "$expected_abort" = 0 ]; then
-            reason=$(extension_reason <"$work/compile.log")
+            # Compilation errors in these regression tests must not become skips.
+            case "$name" in
+                bf-sign-2.c|pr31448-2.c) ;;
+                *) reason=$(extension_reason <"$work/compile.log") ;;
+            esac
         fi
         if [ -n "$reason" ]; then
             skipped=$((skipped + 1))

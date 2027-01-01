@@ -84,9 +84,13 @@ static Member *bitfield_member(Expr *node) {
 
 static Type *integer_promoted_type(Expr *node) {
   Member *mem = bitfield_member(node);
-  if (mem && is_compatible_unqualified(mem->ty, ty_uint) &&
-      mem->bit_width < type_size(ty_int) * 8)
-    return ty_int;
+  if (mem) {
+    int int_bits = type_size(ty_int) * 8;
+    if (mem->bit_width < int_bits)
+      return ty_int;
+    if (mem->bit_width == int_bits)
+      return is_unsigned(mem->ty) ? ty_uint : ty_int;
+  }
   return type_integer_promotion(node->ty);
 }
 
