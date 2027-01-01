@@ -2900,6 +2900,11 @@ static LLVMValueRef gen_expr(Expr *node) {
     return LLVMBuildArrayAlloca(B, LLVMInt8TypeInContext(C), sz,
                                 "builtin_alloca");
   }
+  case ND_FRAME_ADDRESS: {
+    LLVMValueRef level = LLVMConstInt(LLVMInt32TypeInContext(C), 0, false);
+    return llvm_intrinsic("llvm.frameaddress", LLVMPointerTypeInContext(C, 0),
+                          &level, 1, "frameaddress");
+  }
   case ND_EXPECT: {
     ExpectExpr *expect = as_expect_expr(node);
     int64_t folded;

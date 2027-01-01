@@ -10,18 +10,7 @@ git apply << 'EOF'
 diff --git a/quickjs.c b/quickjs.c
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -2053,7 +2053,9 @@
- /* Note: OS and CPU dependent */
- static inline uintptr_t js_get_stack_pointer(void)
- {
--    return (uintptr_t)__builtin_frame_address(0);
-+    int local;
-+
-+    return (uintptr_t)&local;
- }
-
- static inline BOOL js_check_stack_overflow(JSRuntime *rt, size_t alloca_size)
-@@ -60597,7 +60599,9 @@
+@@ -60597,7 +60597,9 @@
  #elif defined(__x86_64) || defined(__i386__)
  static inline void cpu_pause(void)
  {

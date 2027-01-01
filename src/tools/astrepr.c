@@ -475,6 +475,7 @@ static void write_expr(ReprCtx *ctx, Expr *n) {
 
   switch (n->kind) {
   case ND_NULL_EXPR:
+  case ND_FRAME_ADDRESS:
   case ND_NUM:
   case ND_LABEL_VAL:
     // label/unique_label/parent_fn are not syntax-tree children.

@@ -1035,6 +1035,7 @@ void sema_expr(Expr *node) {
     break;
   }
   case ND_LABEL_VAL:
+  case ND_FRAME_ADDRESS:
     node->ty = pointer_to(ty_void);
     break;
   case ND_BINARY:

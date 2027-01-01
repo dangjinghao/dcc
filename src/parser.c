@@ -3820,21 +3820,42 @@ static Expr *parse_atomic_fence(Parser *p, Token *tok, bool is_signal) {
   return &node->base;
 }
 
+static Expr *parse_single_builtin_arg(Parser *p) {
+  advance(p);
+  expect(p, TK_LPAREN);
+  if (check(p, TK_RPAREN))
+    error_tok(peek(p), "too few arguments");
+  Expr *arg = assign(p);
+  if (check(p, TK_COMMA))
+    error_tok(peek(p), "too many arguments");
+  expect(p, TK_RPAREN);
+  return arg;
+}
+
 // Shared parser for __builtin_clz/__builtin_ctz and their l/ll variants.
 // The argument is converted to the selected unsigned width in the call.
 static Expr *parse_bit_count(Parser *p, Token *tok, Type *arg_ty,
                              bool trailing) {
   BitCountExpr *node = new_bit_count_expr(tok);
   node->trailing = trailing;
-  advance(p);
-  expect(p, TK_LPAREN);
-  if (check(p, TK_RPAREN))
-    error_tok(peek(p), "too few arguments");
-  node->arg = assign(p);
-  if (check(p, TK_COMMA))
-    error_tok(peek(p), "too many arguments");
-  expect(p, TK_RPAREN);
-  node->arg = sema_assign_convert(arg_ty, node->arg);
+  node->arg = sema_assign_convert(arg_ty, parse_single_builtin_arg(p));
+  sema_expr(&node->base);
+  return &node->base;
+}
+
+static Expr *parse_frame_address(Parser *p, Token *tok) {
+  Expr *arg = parse_single_builtin_arg(p);
+  int64_t level;
+  EvalFailure failure = {};
+  if (eval_ice(arg, &level, &failure) != EVAL_OK) {
+    if (failure.reason != EVAL_REASON_NONE)
+      eval_error_reason(failure.node ? failure.node : arg, failure.reason);
+    error_tok(arg->tok, "argument to '__builtin_frame_address' must be an "
+                        "integer constant expression");
+  }
+  if (level != 0)
+    error_tok(arg->tok, "argument to '__builtin_frame_address' must be 0");
+  FrameAddressExpr *node = new_frame_address_expr(tok);
   sema_expr(&node->base);
   return &node->base;
 }
@@ -3888,6 +3909,7 @@ static Expr *parse_atomic_compare_exchange(Parser *p, Token *tok, bool weak,
 //         | "__builtin_va_start" "(" assign, assign ")"
 //         | "__builtin_va_end" "(" assign ")"
 //         | "__builtin_expect" "(" assign, assign ")"
+//         | "__builtin_frame_address" "(" assign ")"
 //         | "__builtin_(clz|ctz)(l|ll)?(" assign ")"
 //         | ident
 //         | str
@@ -4058,6 +4080,9 @@ static Expr *primary(Parser *p) {
     return parse_atomic_fetch(p, tok, BO_BITOR);
   if (token_equal(tok, "__builtin_atomic_fetch_xor"))
     return parse_atomic_fetch(p, tok, BO_BITXOR);
+
+  if (token_equal(tok, "__builtin_frame_address"))
+    return parse_frame_address(p, tok);
 
   if (token_equal(tok, "__builtin_expect")) {
     ExpectExpr *node = new_expect_expr(tok);

@@ -334,6 +334,7 @@ Type *type_usual_arithmetic_conversion(Type *t1, Type *t2);
   X(ND_VA_COPY, VaCopyExpr, va_copy_expr)                                      \
   X(ND_EXPECT, ExpectExpr, expect_expr)                                        \
   X(ND_BIT_COUNT, BitCountExpr, bit_count_expr)                                \
+  X(ND_FRAME_ADDRESS, FrameAddressExpr, frame_address_expr)                    \
   X(ND__SEQ, SeqExpr, seq_expr)
 
 typedef enum {
@@ -636,6 +637,10 @@ struct VaCopyExpr {
   Expr base;
   Expr *lhs;
   Expr *rhs;
+};
+
+struct FrameAddressExpr {
+  Expr base;
 };
 
 struct ExpectExpr {
