@@ -1610,12 +1610,14 @@ static void after_declaration(Parser *p, Obj *var, VarAttr *prefix) {
       parse_asm_label(p, var);
       continue;
     } else if (check(p, TK___ATTRIBUTE__)) {
-      var->ty = copy_type(var->ty);
       attribute_list(p, var->ty, false, &attr);
       continue;
     }
     break;
   }
+  // Object alignment includes _Alignas and GNU aligned from both positions.
+  if (var->kind != OBJ_FUNCTION && attr.align > var->align)
+    var->align = attr.align;
   // Merge prefix and postfix _Noreturn/GNU noreturn into the existing object
   // flag before visibility can return early. GNU noreturn on non-functions is
   // diagnosed and ignored rather than changing the type.
@@ -1718,8 +1720,6 @@ static Stmt *declaration(Parser *p, Type *basety, VarAttr *attr,
       Obj *var = new_anon_gvar(p, ty);
       // Local static TLS still needs an anonymous thread-local global.
       var->is_tls = attr->is_tls;
-      if (attr && attr->align > var->align)
-        var->align = attr->align;
       after_declaration(p, var, attr);
       bind_var(p, decl.name, name, var);
       if (consume(p, TK_ASSIGN))
@@ -1757,8 +1757,6 @@ static Stmt *declaration(Parser *p, Type *basety, VarAttr *attr,
 
     Obj *var = new_lvar(p, decl.name, ty);
     after_declaration(p, var, attr);
-    if (attr && attr->align > var->align)
-      var->align = attr->align;
 
     if (consume(p, TK_ASSIGN)) {
       Expr *expr = lvar_initializer(p, var);
@@ -3079,6 +3077,13 @@ static Expr *size_or_align_of_node(Expr *node, bool is_sizeof, Token *tok) {
       return new_var_node(node->ty->vla.size, tok);
     return new_ulong(type_size(node->ty), tok);
   }
+  if (node->kind == ND_VAR) {
+    Obj *var = as_var_expr(node)->var;
+    int align = type_align(node->ty);
+    if (var->align > align)
+      align = var->align;
+    return new_ulong(align, tok);
+  }
   return new_ulong(type_align(node->ty), tok);
 }
 
@@ -3309,10 +3314,18 @@ static void attribute_list(Parser *p, Type *ty, bool record_definition,
       }
 
       if (consume_text(p, "aligned") || consume_text(p, "__aligned__")) {
-        if (consume(p, TK_LPAREN)) {
+        // Declarator attributes raise object alignment, not the shared type.
+        int align = 16; // Bare aligned: maximum useful x86-64 alignment.
+        bool has_arg = consume(p, TK_LPAREN);
+        if (has_arg) {
           Token *align_tok = peek(p);
-          int align = check_alignment(const_expr(p), align_tok, false);
+          align = check_alignment(const_expr(p), align_tok, false);
           expect(p, TK_RPAREN);
+        }
+        if (attr) {
+          if (attr->align < align)
+            attr->align = align;
+        } else if (has_arg) {
           if (record_definition)
             type_set_align(ty, align);
           else
@@ -4323,16 +4336,12 @@ static void parse_gvar_decl(Parser *p, VarAttr *attr, Declarator *decl,
                      "non-thread-local "
                      "declaration");
     var->ty = composite;
-    if (attr->align && attr->align > var->align)
-      var->align = attr->align;
   } else {
     var = new_gvar(p, name_str, ty);
     var->is_definition = false;
     var->linkage = linkage;
     var->is_tls = attr->is_tls;
     var->tok = tok;
-    if (attr->align > var->align)
-      var->align = attr->align;
     put_symbol(p, var);
   }
 

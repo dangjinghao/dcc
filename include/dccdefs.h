@@ -4,8 +4,7 @@
 #define __DCC_PROBE_SECOND(_0, _1, ...) _1
 #define __DCC_PROBE(_x) __DCC_PROBE_SECOND(_x, 0, 0)
 
-// aligned is not reported yet: aligned(16) on a prefix variable still emits
-// align 4.
+// aligned is not reported yet: postfix aligned on a member is still broken.
 #define __DCC_ATTR_packed ~, 1
 #define __DCC_ATTR_visibility ~, 1
 #define __DCC_ATTR_noreturn ~, 1
