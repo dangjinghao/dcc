@@ -1,7 +1,60 @@
-#define __has_attribute(x) 0
+// Feature probes: __DCC_ whitelist only, never forwarded to the host cpp.
+// Known entries expand to "~, 1"; the probe helper keeps the second item and
+// supplies 0 so unknown identifiers still preprocess to the literal 0.
+#define __DCC_PROBE_SECOND(_0, _1, ...) _1
+#define __DCC_PROBE(_x) __DCC_PROBE_SECOND(_x, 0, 0)
+
+// aligned is not reported yet: aligned(16) on a prefix variable still emits
+// align 4.
+#define __DCC_ATTR_packed ~, 1
+#define __DCC_ATTR_visibility ~, 1
+#define __DCC_ATTR_noreturn ~, 1
+#define __DCC_ATTR_always_inline ~, 1
+#define __DCC_ATTR_noinline ~, 1
+#define __DCC_ATTR___packed__ ~, 1
+#define __DCC_ATTR___visibility__ ~, 1
+#define __DCC_ATTR___noreturn__ ~, 1
+#define __DCC_ATTR___always_inline__ ~, 1
+#define __DCC_ATTR___noinline__ ~, 1
+
+// Attributes expand macro arguments before pasting, as Clang does.
+#define __has_attribute(x) __DCC_HAS_ATTRIBUTE(x)
+#define __DCC_HAS_ATTRIBUTE(x) __DCC_PROBE(__DCC_ATTR_##x)
+
+#define __DCC_BUILTIN___builtin_types_compatible_p ~, 1
+#define __DCC_BUILTIN___builtin_alloca ~, 1
+#define __DCC_BUILTIN___builtin_va_arg ~, 1
+#define __DCC_BUILTIN___builtin_va_start ~, 1
+#define __DCC_BUILTIN___builtin_va_end ~, 1
+#define __DCC_BUILTIN___builtin_va_copy ~, 1
+#define __DCC_BUILTIN___builtin_compare_and_swap ~, 1
+#define __DCC_BUILTIN___builtin_atomic_compare_exchange_weak ~, 1
+#define __DCC_BUILTIN___builtin_atomic_compare_exchange_strong ~, 1
+#define __DCC_BUILTIN___builtin_atomic_thread_fence ~, 1
+#define __DCC_BUILTIN___builtin_atomic_signal_fence ~, 1
+#define __DCC_BUILTIN___builtin_atomic_exchange ~, 1
+#define __DCC_BUILTIN___builtin_atomic_is_lock_free ~, 1
+#define __DCC_BUILTIN___builtin_atomic_load ~, 1
+#define __DCC_BUILTIN___builtin_atomic_store ~, 1
+#define __DCC_BUILTIN___builtin_atomic_fetch_add ~, 1
+#define __DCC_BUILTIN___builtin_atomic_fetch_sub ~, 1
+#define __DCC_BUILTIN___builtin_atomic_fetch_and ~, 1
+#define __DCC_BUILTIN___builtin_atomic_fetch_or ~, 1
+#define __DCC_BUILTIN___builtin_atomic_fetch_xor ~, 1
+#define __DCC_BUILTIN___builtin_frame_address ~, 1
+#define __DCC_BUILTIN___builtin_expect ~, 1
+#define __DCC_BUILTIN___builtin_clz ~, 1
+#define __DCC_BUILTIN___builtin_ctz ~, 1
+#define __DCC_BUILTIN___builtin_clzl ~, 1
+#define __DCC_BUILTIN___builtin_ctzl ~, 1
+#define __DCC_BUILTIN___builtin_clzll ~, 1
+#define __DCC_BUILTIN___builtin_ctzll ~, 1
+
+// Builtins paste the raw token directly, without expanding argument macros.
+#define __has_builtin(x) __DCC_PROBE(__DCC_BUILTIN_##x)
+
 #define __has_c_attribute(x) 0
 #define __has_cpp_attribute(x) 0
-#define __has_builtin(x) 0
 #define __has_include(x) 0
 #define __has_include_next(x) 0
 #define __has_embed(x) 0
