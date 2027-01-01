@@ -370,6 +370,11 @@ static char *expr_label(Expr *n) {
     label = format("%s %s", kind, fence->is_signal ? "signal" : "thread");
     break;
   }
+  case ND_BIT_COUNT: {
+    BitCountExpr *bit_count = as_bit_count_expr(n);
+    label = format("%s %s", kind, bit_count->trailing ? "ctz" : "clz");
+    break;
+  }
   case ND_NUM:
     if (n->ty && is_flonum(n->ty)) {
       FloatExpr *num = as_float_expr(n);
@@ -548,6 +553,11 @@ static void write_expr(ReprCtx *ctx, Expr *n) {
     ExpectExpr *expect = as_expect_expr(n);
     write_expr_child(ctx, &cl, expect->value);
     write_expr_child(ctx, &cl, expect->expected);
+    break;
+  }
+  case ND_BIT_COUNT: {
+    BitCountExpr *bit_count = as_bit_count_expr(n);
+    write_expr_child(ctx, &cl, bit_count->arg);
     break;
   }
   case ND_UNARY: {

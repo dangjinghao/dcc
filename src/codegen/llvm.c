@@ -2914,6 +2914,22 @@ static LLVMValueRef gen_expr(Expr *node) {
     LLVMValueRef args[] = {value, expected};
     return llvm_intrinsic("llvm.expect", LLVMTypeOf(value), args, 2, "expect");
   }
+  case ND_BIT_COUNT: {
+    BitCountExpr *bit_count = as_bit_count_expr(node);
+    int64_t folded;
+    if (try_fold_integer(node, &folded))
+      return LLVMConstInt(type_convert(node->ty), folded,
+                          !is_unsigned(node->ty));
+    LLVMValueRef arg = gen_expr(bit_count->arg);
+    LLVMValueRef zero_poison = LLVMConstInt(LLVMInt1TypeInContext(C), 1, false);
+    LLVMValueRef args[] = {arg, zero_poison};
+    LLVMValueRef count = llvm_intrinsic(
+        bit_count->trailing ? "llvm.cttz" : "llvm.ctlz", LLVMTypeOf(arg), args,
+        2, bit_count->trailing ? "cttz" : "ctlz");
+    if (LLVMTypeOf(count) != type_convert(node->ty))
+      count = LLVMBuildTrunc(B, count, type_convert(node->ty), "bit_count");
+    return count;
+  }
   case ND_FUNCALL: {
     FuncallExpr *call = as_funcall_expr(node);
     assert(is_pointer_type(call->lhs->ty));

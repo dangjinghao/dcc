@@ -3820,6 +3820,25 @@ static Expr *parse_atomic_fence(Parser *p, Token *tok, bool is_signal) {
   return &node->base;
 }
 
+// Shared parser for __builtin_clz/__builtin_ctz and their l/ll variants.
+// The argument is converted to the selected unsigned width in the call.
+static Expr *parse_bit_count(Parser *p, Token *tok, Type *arg_ty,
+                             bool trailing) {
+  BitCountExpr *node = new_bit_count_expr(tok);
+  node->trailing = trailing;
+  advance(p);
+  expect(p, TK_LPAREN);
+  if (check(p, TK_RPAREN))
+    error_tok(peek(p), "too few arguments");
+  node->arg = assign(p);
+  if (check(p, TK_COMMA))
+    error_tok(peek(p), "too many arguments");
+  expect(p, TK_RPAREN);
+  node->arg = sema_assign_convert(arg_ty, node->arg);
+  sema_expr(&node->base);
+  return &node->base;
+}
+
 static Expr *parse_atomic_exchange(Parser *p, Token *tok) {
   ExchExpr *node = new_exch_expr(tok);
   advance(p);
@@ -3869,6 +3888,7 @@ static Expr *parse_atomic_compare_exchange(Parser *p, Token *tok, bool weak,
 //         | "__builtin_va_start" "(" assign, assign ")"
 //         | "__builtin_va_end" "(" assign ")"
 //         | "__builtin_expect" "(" assign, assign ")"
+//         | "__builtin_(clz|ctz)(l|ll)?(" assign ")"
 //         | ident
 //         | str
 //         | num
@@ -4055,6 +4075,19 @@ static Expr *primary(Parser *p) {
     sema_expr(&node->base);
     return &node->base;
   }
+
+  if (token_equal(tok, "__builtin_clz"))
+    return parse_bit_count(p, tok, ty_uint, false);
+  if (token_equal(tok, "__builtin_ctz"))
+    return parse_bit_count(p, tok, ty_uint, true);
+  if (token_equal(tok, "__builtin_clzl"))
+    return parse_bit_count(p, tok, ty_ulong, false);
+  if (token_equal(tok, "__builtin_ctzl"))
+    return parse_bit_count(p, tok, ty_ulong, true);
+  if (token_equal(tok, "__builtin_clzll"))
+    return parse_bit_count(p, tok, ty_ullong, false);
+  if (token_equal(tok, "__builtin_ctzll"))
+    return parse_bit_count(p, tok, ty_ullong, true);
 
   if (tok->kind == TK_IDENT) {
     // Variable or enum constant

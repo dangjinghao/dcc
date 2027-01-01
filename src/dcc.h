@@ -333,6 +333,7 @@ Type *type_usual_arithmetic_conversion(Type *t1, Type *t2);
   X(ND_VA_END, VaEndExpr, va_end_expr)                                         \
   X(ND_VA_COPY, VaCopyExpr, va_copy_expr)                                      \
   X(ND_EXPECT, ExpectExpr, expect_expr)                                        \
+  X(ND_BIT_COUNT, BitCountExpr, bit_count_expr)                                \
   X(ND__SEQ, SeqExpr, seq_expr)
 
 typedef enum {
@@ -641,6 +642,12 @@ struct ExpectExpr {
   Expr base;
   Expr *value;
   Expr *expected;
+};
+
+struct BitCountExpr {
+  Expr base;
+  Expr *arg; // already converted to the builtin's unsigned argument type
+  bool trailing;
 };
 
 struct SeqExpr {
@@ -971,6 +978,7 @@ typedef enum {
   EVAL_REASON_MOD_ZERO,
   EVAL_REASON_SHIFT_COUNT,
   EVAL_REASON_LEFT_SHIFT,
+  EVAL_REASON_BIT_COUNT_ZERO,
 } EvalReason;
 
 typedef struct {

@@ -74,6 +74,8 @@ static char *eval_reason_message(EvalReason reason) {
     return "invalid shift count";
   case EVAL_REASON_LEFT_SHIFT:
     return "invalid left shift";
+  case EVAL_REASON_BIT_COUNT_ZERO:
+    return "bit count of zero is undefined";
   default:
     return "not a compile-time constant";
   }
@@ -1014,6 +1016,34 @@ static EvalStatus eval_node(Expr *node, EvalCtx *ctx, ConstValue *out) {
 
   case ND_EXPECT:
     return eval_node(as_expect_expr(node)->value, ctx, out);
+
+  case ND_BIT_COUNT: {
+    BitCountExpr *bit_count = as_bit_count_expr(node);
+    ConstValue v;
+    EvalStatus st = eval_node(bit_count->arg, ctx, out ? &v : NULL);
+    if (st != EVAL_OK)
+      return st;
+    // Unevaluated branches still check the argument tree but do not diagnose
+    // the zero argument's undefined result.
+    if (!out)
+      return EVAL_OK;
+    if (v.kind != CONST_INT)
+      return fail_eval(ctx, node, EVAL_INVALID);
+    if (!v.integer)
+      return fail_eval_reason(ctx, node, EVAL_INVALID,
+                              EVAL_REASON_BIT_COUNT_ZERO);
+    uint64_t mask = bit_count->trailing
+                        ? 1
+                        : 1ULL << (int_bit_width(bit_count->arg->ty) - 1);
+    int count = 0;
+    // Count leading/trailing zero bits within the argument's unsigned width.
+    while (!(v.integer & mask)) {
+      mask = bit_count->trailing ? mask << 1 : mask >> 1;
+      count++;
+    }
+    *out = make_int(node->ty, (uint64_t)count);
+    return EVAL_OK;
+  }
 
   case ND_LABEL_VAL: {
     LabelValExpr *label = as_label_val_expr(node);

@@ -1104,6 +1104,11 @@ void sema_expr(Expr *node) {
     expect->base.ty = ty_long;
     break;
   }
+  case ND_BIT_COUNT:
+    // Parser converted the argument to the selected unsigned type; the
+    // builtin itself always returns int.
+    node->ty = ty_int;
+    break;
   case ND_VA_ARG: {
     VaArgExpr *va = as_va_arg_expr(node);
     if (!is_complete_object_type(node->ty) || type_kind(node->ty) == TY_ARRAY ||
