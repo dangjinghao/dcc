@@ -10,7 +10,7 @@
 #error "user __attribute__ macro was not restored"
 #endif
 
-#if defined(__dcc__) && defined(__TINYC__)
+#if defined(__DCC__) && defined(__TINYC__)
 #error "__TINYC__ must not be defined for dcc"
 #endif
 
