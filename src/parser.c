@@ -321,6 +321,23 @@ static int check_alignment(int64_t val, Token *tok, bool allow_zero) {
   return (int)val;
 }
 
+static int checked_size(int64_t size, Token *tok, char *what) {
+  if (size < 0 || size > INT_MAX)
+    error_tok(tok, "%s is too large", what);
+  return (int)size;
+}
+
+static int checked_array_len(int64_t len, Type *elem, Expr *expr) {
+  Token *tok = expr->tok;
+  if (len < 0 && !is_unsigned(expr->ty))
+    error_tok(tok, "negative array size");
+  checked_size(len, tok, "array");
+  int elem_size = type_size(elem);
+  if (elem_size > 0 && len > INT_MAX / elem_size)
+    error_tok(tok, "array is too large");
+  return (int)len;
+}
+
 static void enter_scope(Parser *p) {
   Scope *sc = calloc(1, sizeof(Scope));
   sc->next = p->scope;
@@ -1255,11 +1272,12 @@ static Declarator array_dimensions(Parser *p, Declarator decl) {
   Declarator base = type_suffix(p, decl);
   Type *ty = base.ty;
 
-  int64_t len;
+  int64_t raw_len = 0;
   EvalFailure failure = {};
-  EvalStatus st = eval_array_len(expr, &len, &failure);
+  EvalStatus st = eval_array_len(expr, &raw_len, &failure);
   if (st == EVAL_INVALID)
     eval_error_reason(failure.node ? failure.node : expr, failure.reason);
+  int len = st == EVAL_OK ? checked_array_len(raw_len, ty, expr) : -1;
   Type *arr;
   if (ty->kind == TY_VLA || st == EVAL_NOT_CONSTANT)
     arr = vla_of(ty, expr);
@@ -2184,7 +2202,7 @@ static bool is_char_type(Type *ty) {
 }
 
 // Only the initializer needs a layout with a concrete trailing array.
-static Type *flexible_storage_type(Type *ty, Type *tail_ty) {
+static Type *flexible_storage_type(Type *ty, Type *tail_ty, Token *tok) {
   Record *original = ty->record->origin ? ty->record->origin : ty->record;
   ty = copy_type(ty);
 
@@ -2200,7 +2218,9 @@ static Type *flexible_storage_type(Type *ty, Type *tail_ty) {
   }
 
   cur->ty = tail_ty;
-  record->size = MAX(record->size, cur->offset + type_size(tail_ty));
+  int64_t size =
+      MAX((int64_t)record->size, (int64_t)cur->offset + type_size(tail_ty));
+  record->size = checked_size(size, tok, "type");
   record->members = head.next;
   ty->record = record;
   return ty;
@@ -2238,7 +2258,7 @@ static Initializer *initializer(Parser *p, Obj *var) {
               "initialization of flexible array member in a compound literal");
   if (var->kind == OBJ_LOCAL)
     error_tok(start, "non-static initialization of a flexible array member");
-  init->ty = flexible_storage_type(ty, tail_ty);
+  init->ty = flexible_storage_type(ty, tail_ty, start);
   return init;
 }
 
@@ -3606,6 +3626,7 @@ static Type *struct_union_decl(Parser *p, TypeKind kind, bool *defined) {
 
 // struct-decl = struct-union-decl
 static Type *struct_decl(Parser *p) {
+  Token *tok = peek(p);
   bool defined = false;
   Type *ty = struct_union_decl(p, TY_STRUCT, &defined);
   if (!defined)
@@ -3631,12 +3652,13 @@ static Type *struct_decl(Parser *p) {
       if (bits / (sz * 8) != (bits + mem->bit_width - 1) / (sz * 8))
         bits = align_to64(bits, (int64_t)sz * 8);
 
-      mem->offset = align_down((int)(bits / 8), sz);
+      int offset = checked_size(bits / 8, tok, "type");
+      mem->offset = align_down(offset, sz);
       mem->bit_offset = (int)(bits % (sz * 8));
       bits += mem->bit_width;
     } else {
       bits = align_to64(bits, (int64_t)mem->align * 8);
-      mem->offset = (int)(bits / 8);
+      mem->offset = checked_size(bits / 8, tok, "type");
       bits += (int64_t)mem_size * 8;
     }
 
@@ -3645,13 +3667,15 @@ static Type *struct_decl(Parser *p) {
   }
 
   record->align = align;
-  record->size = (int)(align_to64(bits, (int64_t)align * 8) / 8);
+  int64_t size = align_to64(bits, (int64_t)align * 8) / 8;
+  record->size = checked_size(size, tok, "type");
   record->state = TAG_COMPLETE;
   return ty;
 }
 
 // union-decl = struct-union-decl
 static Type *union_decl(Parser *p) {
+  Token *tok = peek(p);
   bool defined = false;
   Type *ty = struct_union_decl(p, TY_UNION, &defined);
   if (!defined)
@@ -3662,7 +3686,7 @@ static Type *union_decl(Parser *p) {
   // are already initialized to zero. We need to compute the
   // alignment and the size though.
   int align = type_align(ty);
-  int size = type_size(ty);
+  int64_t size = type_size(ty);
   for (Member *mem = record->members; mem; mem = mem->next) {
     if (is_zero_width_bitfield(mem))
       continue;
@@ -3674,7 +3698,7 @@ static Type *union_decl(Parser *p) {
       size = mem_size;
   }
   record->align = align;
-  record->size = (int)align_to64(size, align);
+  record->size = checked_size(align_to64(size, align), tok, "type");
   record->state = TAG_COMPLETE;
   return ty;
 }

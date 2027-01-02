@@ -106,14 +106,12 @@ for src in "${files[@]}"; do
     fi
     reason=
     xfail_compile=0
-    xfail_run=0
     if [ "$upstream" = 1 ]; then
         case "$name" in
             20031003-1.c) reason='out-of-range float to int' ;;
             20041218-2.c) reason='GNU variable-length struct member' ;;
             bitfld-3.c|bitfld-5.c|pr32244-1.c|pr34971.c) reason='GCC bit-field precision rules' ;;
             20020320-1.c) xfail_compile=1 ;;
-            991014-1.c) xfail_run=1 ;;
         esac
         if [ -n "$reason" ]; then
             skipped=$((skipped + 1))
@@ -145,7 +143,11 @@ for src in "${files[@]}"; do
             fi
             case "$name" in
                 # Keep regression tests from becoming skips.
-                bf-sign-2.c|pr31448-2.c|991014-1.c|20020320-1.c) ;;
+                bf-sign-2.c|pr31448-2.c|20020320-1.c) ;;
+                991014-1.c)
+                    if diag '\^ array is too large$'; then
+                        reason='array size exceeds implementation limit'
+                    fi ;;
                 # K&R old-style definitions; 960512-1.c is complex below.
                 20000112-1.c|20000808-1.c|20001026-1.c|20000815-1.c|20000914-1.c)
                     if diag "\^ expected ','$"; then reason='K&R old-style definition'; fi ;;
@@ -231,7 +233,7 @@ for src in "${files[@]}"; do
         continue
     fi
     if (cd "$work" && timeout -k 5 30 "$bin") >"$work/run.log" 2>&1; then
-        if [ "$xfail_compile" = 1 ] || [ "$xfail_run" = 1 ]; then
+        if [ "$xfail_compile" = 1 ]; then
             xpassed=$((xpassed + 1))
             echo "XPASS: $name (unexpectedly passed)"
         else
@@ -244,9 +246,6 @@ for src in "${files[@]}"; do
             timeouts=$((timeouts + 1))
             echo "FAIL: $name (run timeout, exit $st)"
             if [ -s "$work/run.log" ]; then cat "$work/run.log"; fi
-        elif [ "$xfail_run" = 1 ] && [ "$st" -eq 134 ]; then
-            xfailed=$((xfailed + 1))
-            echo "XFAIL: $name (runtime exit 134, known huge object issue)"
         else
             failed=$((failed + 1))
             echo "FAIL: $name (run failure, exit $st)"
