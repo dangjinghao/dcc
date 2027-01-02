@@ -1639,6 +1639,7 @@ static LLVMValueRef gen_addr(Expr *node) {
     }
     break;
   }
+  case ND_STMT_EXPR:
   case ND_COND:
     if (is_agg_type(node->ty)) {
       if (!is_large_agg_type(node->ty)) {

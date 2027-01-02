@@ -105,13 +105,11 @@ for src in "${files[@]}"; do
         continue
     fi
     reason=
-    xfail_compile=0
     if [ "$upstream" = 1 ]; then
         case "$name" in
             20031003-1.c) reason='out-of-range float to int' ;;
             20041218-2.c) reason='GNU variable-length struct member' ;;
             bitfld-3.c|bitfld-5.c|pr32244-1.c|pr34971.c) reason='GCC bit-field precision rules' ;;
-            20020320-1.c) xfail_compile=1 ;;
         esac
         if [ -n "$reason" ]; then
             skipped=$((skipped + 1))
@@ -135,12 +133,6 @@ for src in "${files[@]}"; do
             continue
         fi
         if [ "$st" -eq 1 ] && [ "$upstream" = 1 ]; then
-            if [ "$xfail_compile" = 1 ] &&
-                diag '\^ not an lvalue$' 'struct large temp[34]'; then
-                xfailed=$((xfailed + 1))
-                echo "XFAIL: $name (compile error, known aggregate statement expression issue)"
-                continue
-            fi
             case "$name" in
                 # Keep regression tests from becoming skips.
                 bf-sign-2.c|pr31448-2.c|20020320-1.c) ;;
@@ -233,13 +225,8 @@ for src in "${files[@]}"; do
         continue
     fi
     if (cd "$work" && timeout -k 5 30 "$bin") >"$work/run.log" 2>&1; then
-        if [ "$xfail_compile" = 1 ]; then
-            xpassed=$((xpassed + 1))
-            echo "XPASS: $name (unexpectedly passed)"
-        else
-            passed=$((passed + 1))
-            echo "PASS: $name"
-        fi
+        passed=$((passed + 1))
+        echo "PASS: $name"
     else
         st=$?
         if [ "$st" -eq 124 ]; then
